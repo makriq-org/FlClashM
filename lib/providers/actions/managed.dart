@@ -16,7 +16,10 @@ class ManagedSettingsAction extends _$ManagedSettingsAction {
 
   /// Asks before the user takes [key] over from the subscription; true once
   /// it is theirs to change.
-  Future<bool> confirmTakeOver(String key) async {
+  Future<bool> confirmTakeOver(
+    String key, {
+    Future<bool> Function()? apply,
+  }) async {
     if (!ref.read(settingLockedProvider(key))) {
       return true;
     }
@@ -27,6 +30,9 @@ class ManagedSettingsAction extends _$ManagedSettingsAction {
     );
     if (agreed != true || !ref.mounted) {
       return false;
+    }
+    if (apply != null) {
+      return apply();
     }
     takeOver(key);
     return true;

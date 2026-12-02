@@ -240,7 +240,7 @@ Order: defaults → `preset` → explicit fields. Durations are strings with uni
 | `preset` | Duplication (upload / download / upload-setup / download-setup) | Compression |
 |----------|------------------------------------------------------------------|-------------|
 | `messenger` (default) | 1 / 7 / 3 / 8 | `lz4` |
-| `balanced` | 2 / 5 / 3 / 6 | `lz4` |
+| `balanced` | Rejects known disallowed apps and unattributed TCP/UDP from the tunnel address. Allows ICMP and unattributed traffic from other addresses. |
 | `bulk` | 3 / 3 / 4 / 4 | `zstd` |
 
 ```yaml
@@ -415,6 +415,29 @@ tun:
 ```
 
 While the VPN runs, the UI shows rules from the last successful tunnel creation. Reloading mihomo alone does not change them. If the snapshot is unavailable, the UI explicitly shows the profile declaration instead of confirmed state.
+
+## 🛡️ App isolation inside the tunnel
+
+Android's per-app VPN routing is the first boundary. `tun.app-isolation` adds a second check inside the client: the client looks up the UID and packages for traffic inside the tunnel and compares identified owners with the VPN’s access policy.
+
+```yaml
+tun:
+  app-isolation: balanced
+```
+
+| Value | Behavior |
+|---|---|
+| `off` | Only Android's per-app routing applies. |
+| `balanced` (default) | Rejects known disallowed apps and unattributed TCP/UDP from the tunnel address. Allows ICMP and unattributed traffic from other addresses. |
+| `strict` | Also rejects unattributable TCP, UDP and ICMP from any source. May break calls, ping and VPN hotspot sharing. |
+
+Android may withhold the socket UID when its owner is excluded from the VPN. `balanced` allows unattributed traffic from other addresses to support tethering. Apps may lose connectivity even in `balanced` if Android cannot identify their sockets.
+
+Precedence: the profile value applies until you take the setting over in the app (the same lock as other `tun.*` keys) or enable overriding network settings. Without a profile value the local setting is used; without either the default is `balanced`. An unknown profile value fails the profile with a diagnostic when that value applies. If you own the setting or network overrides are enabled, the profile value is ignored without a diagnostic. The profile text is never rewritten.
+
+The check runs before DNS hijacking and rule routing, so it does not depend on the mode (rule/global/direct), `find-process-mode`, rules or scripts, and works with the system, mixed and gVisor TUN stacks. Ownership comes from Android's connection-owner API (Android 10+) or `/proc/net` on older releases; shared UIDs use every package of the UID. A few system services (netd/DNS, NetworkStack, telephony, VPN, tethering, mDNS) are exempt because blocking them breaks the OS. The settings page shows the applied mode and its source, and reports when owner lookup is limited or fails.
+
+ICMP replies for the tunnel's own address are produced locally by the TUN stack and grant no access to the tunnel.
 
 <a id="headers"></a>
 

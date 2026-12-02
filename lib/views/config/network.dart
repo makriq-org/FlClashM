@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flclashx/clash/clash.dart';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/features/form/form.dart';
+import 'package:flclashx/l10n/l10n.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/providers/config.dart';
 import 'package:flclashx/providers/providers.dart';
@@ -17,8 +20,10 @@ typedef _VpnUpdate<T> = VpnProps Function(VpnProps state, T value);
 
 typedef _NetworkUpdate<T> = NetworkProps Function(NetworkProps state, T value);
 
-typedef _TunUpdate<T> =
-    PatchClashConfig Function(PatchClashConfig state, T value);
+typedef _TunUpdate<T> = PatchClashConfig Function(
+  PatchClashConfig state,
+  T value,
+);
 
 ConfigWriter<T> _vpnWriter<T>(_VpnUpdate<T> update) {
   return (ref, value) => ref
@@ -188,6 +193,128 @@ class DNSHijackingItem extends ConsumerWidget {
     );
   }
 }
+
+String _appIsolationLabel(AppLocalizations l, AppIsolationMode mode) =>
+    switch (mode) {
+      AppIsolationMode.off => l.appIsolationOff,
+      AppIsolationMode.balanced => l.appIsolationBalanced,
+      AppIsolationMode.strict => l.appIsolationStrict,
+    };
+
+const appIsolationSettingKey = 'clash.tun.app-isolation';
+
+/// Poll the live state while the network settings are visible.
+final appliedAppIsolationProvider =
+    FutureProvider.autoDispose<AppliedAppIsolation?>((ref) async {
+      ref.watch(isStartProvider);
+      ref.watch(currentProfileProvider.select(profileSettingsSourceOf));
+      ref.watch(settingLockedProvider(appIsolationSettingKey));
+      ref.watch(
+        patchClashConfigProvider.select((state) => state.tun.appIsolation),
+      );
+      final raw = await (clashLib?.readAndroidVpnOptions() ?? Future.value(''));
+      if (ref.mounted) {
+        final timer = Timer(const Duration(seconds: 2), ref.invalidateSelf);
+        ref.onDispose(timer.cancel);
+      }
+      return AppliedAppIsolation.parse(raw);
+    });
+
+final appIsolationViewProvider = Provider<AppIsolationMode>((ref) {
+  final locked = ref.watch(settingLockedProvider(appIsolationSettingKey));
+  final local = ref.watch(
+    patchClashConfigProvider.select((state) => state.tun.appIsolation),
+  );
+  if (!locked) return local;
+  final profileId = ref.watch(
+    currentProfileProvider.select((profile) => profile?.id),
+  );
+  final applied = ref.watch(appliedAppIsolationProvider).value;
+  if (applied != null &&
+      applied.profileId == profileId &&
+      applied.mode != null) {
+    return applied.mode!;
+  }
+  return ref.watch(profileAppIsolationProvider) ?? local;
+});
+
+class AppIsolationItem extends ConsumerWidget {
+  const AppIsolationItem({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final appLocalizations = context.appLocalizations;
+    return ManagedSetting(
+      settingKey: appIsolationSettingKey,
+      onTakeOver: () => ref
+          .read(profileSettingsActionProvider.notifier)
+          .takeOverAppIsolation(appIsolationSettingKey),
+      child: ConfigOptionsItem<AppIsolationMode>(
+        title: (l) => l.appIsolation,
+        options: AppIsolationMode.values,
+        textBuilder: (mode) => _appIsolationLabel(appLocalizations, mode),
+        selector: appIsolationViewProvider,
+        onChanged: _tunWriter(
+          (state, value) => state.copyWith.tun(appIsolation: value),
+        ),
+      ),
+    );
+  }
+}
+
+/// Shows the mode the guard actually uses and warns when it cannot be applied
+/// in full. Both the mode and the status come from Go.
+class AppIsolationStatus extends ConsumerWidget {
+  const AppIsolationStatus({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final status = ref.watch(appliedAppIsolationProvider).value;
+    if (status == null) {
+      return const SizedBox.shrink();
+    }
+    final appLocalizations = context.appLocalizations;
+    final warning =
+        status.status == 'unavailable' ||
+        status.status == 'degraded' ||
+        status.status == 'limited';
+    final lines = <String>[
+      if (status.status != 'inactive')
+        '${appLocalizations.appIsolationApplied}: '
+            '${_appIsolationLabel(appLocalizations, status.mode ?? AppIsolationMode.balanced)} '
+            '(${_sourceLabel(appLocalizations, status.source)})',
+      if (status.status == 'limited') appLocalizations.appIsolationLimited,
+      if (status.status == 'degraded')
+        [
+          appLocalizations.appIsolationDegraded,
+          if (status.detail.isNotEmpty) status.detail,
+        ].join(' '),
+      if (status.status == 'unavailable')
+        [
+          appLocalizations.appIsolationUnavailable,
+          if (status.detail.isNotEmpty) status.detail,
+        ].join(' '),
+      if (status.status == 'inactive') appLocalizations.appIsolationInactive,
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Text(
+        lines.join('\n'),
+        style: warning
+            ? context.listCaptionStyle.copyWith(
+                color: context.colorScheme.error,
+              )
+            : context.listCaptionStyle,
+      ),
+    );
+  }
+}
+
+String _sourceLabel(AppLocalizations l, String source) => switch (source) {
+  'profile' => l.appIsolationSourceProfile,
+  'user' => l.appIsolationSourceUser,
+  _ => l.appIsolationSourceDefault,
+};
 
 class TunStackItem extends ConsumerWidget {
   const TunStackItem({super.key});
@@ -569,6 +696,17 @@ class VpnSections extends ConsumerWidget {
             appLocalizations.ipv6InboundDesc,
           ].join('\n'),
         ),
+        generateSection(
+          title: appLocalizations.appIsolation,
+          items: const [AppIsolationItem()],
+          footer: [
+            appLocalizations.appIsolationDesc,
+            '${appLocalizations.appIsolationOff}: ${appLocalizations.appIsolationOffDesc}',
+            '${appLocalizations.appIsolationBalanced}: ${appLocalizations.appIsolationBalancedDesc}',
+            '${appLocalizations.appIsolationStrict}: ${appLocalizations.appIsolationStrictDesc}',
+          ].join('\n'),
+        ),
+        const AppIsolationStatus(),
       ],
     );
   }
@@ -627,9 +765,8 @@ class NetworkListView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.symmetric(
-        horizontal: 16,
-      ).copyWith(top: context.contentTopPadding, bottom: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 16)
+          .copyWith(top: context.contentTopPadding, bottom: 16),
       children: [
         const ManagedSettingsHint(keys: networkPageKeys),
         if (system.isAndroid) const VpnSections(),

@@ -37,9 +37,67 @@ class ProfileSettingsAction extends _$ProfileSettingsAction {
     return null;
   }
 
+  Future<void> takeOverAppIsolation(String key) async {
+    final source = profileSettingsSourceOf(ref.read(currentProfileProvider));
+    final id = source.id;
+    if (id == null) return;
+    await ref
+        .read(managedSettingsActionProvider.notifier)
+        .confirmTakeOver(
+          key,
+          apply: () async =>
+              await globalState.safeRun(
+                () => _saveIsolationOwnership(key, id, source),
+              ) ??
+              false,
+        );
+  }
+
+  Future<bool> _saveIsolationOwnership(
+    String key,
+    String id,
+    ProfileSettingsSource source,
+  ) async {
+    await frontendSettingsStore.flush();
+    await backendClient.refresh();
+    final revision = backendClient.catalogRevision;
+    final settings = backendClient.sourceSettings;
+    if (!ref.mounted || revision == 0 || settings['currentProfileId'] != id) {
+      return false;
+    }
+    final base = (await _core.getProfileBase(id)).base;
+    if (!ref.mounted ||
+        source != profileSettingsSourceOf(ref.read(currentProfileProvider)) ||
+        !base.present.contains('tun.app-isolation')) {
+      return false;
+    }
+    final app = settings['appSetting'];
+    final owned = app is Map ? app['ownedSettings'] : null;
+    final override = app is Map && app['overrideNetworkSettings'] == true;
+    final local = ref.read(patchClashConfigProvider).tun.appIsolation;
+    final mode = override
+        ? local
+        : profileAppIsolationMode(base.config) ?? local;
+    await backendClient.command('settings.patch', {
+      'expectedRevision': revision,
+      'patch': {
+        'appSetting': {
+          'ownedSettings': [
+            ...{if (owned is List) ...owned.whereType<String>(), key},
+          ],
+        },
+        'patchClashConfig': {
+          'tun': {'app-isolation': mode.name},
+        },
+      },
+    });
+    return true;
+  }
+
   Future<void> apply(ProfileSettingsSource source) async {
     final generation = ++_generation;
     state = null;
+    ref.read(profileAppIsolationProvider.notifier).set(null);
     final id = source.id;
     if (id == null ||
         source.type == ProfileType.custom ||
@@ -64,5 +122,8 @@ class ProfileSettingsAction extends _$ProfileSettingsAction {
     ref
         .read(managedClashKeysProvider.notifier)
         .set(managedClashKeysOf(base.present));
+    ref
+        .read(profileAppIsolationProvider.notifier)
+        .set(profileAppIsolationMode(base.config));
   }
 }
