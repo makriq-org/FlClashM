@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
-	"time"
 )
 
 type fakeResolver struct {
@@ -108,8 +107,11 @@ func TestBalancedUnknownOwners(t *testing.T) {
 	if !guard.Check("tcp", fromClient, remote) {
 		t.Fatal("forwarded client TCP was denied in balanced mode")
 	}
-	if !guard.Check("udp", fromTun, remote) {
-		t.Fatal("UDP was denied in balanced mode")
+	if guard.Check("udp", fromTun, remote) || guard.Check("udp", fromTun6, remote) {
+		t.Fatal("unattributable UDP from a tunnel address was allowed")
+	}
+	if !guard.Check("udp", fromClient, remote) {
+		t.Fatal("forwarded client UDP was denied in balanced mode")
 	}
 	if !guard.Check("icmp", fromTun, remote) {
 		t.Fatal("ICMP was denied in balanced mode")
@@ -159,35 +161,23 @@ func TestResolverErrorsFailClosedForUnknownChecks(t *testing.T) {
 	}
 }
 
-func TestUDPDecisionCacheLifecycle(t *testing.T) {
+func TestUDPRechecksUnknownAndReusedSockets(t *testing.T) {
 	source := netip.MustParseAddrPort("172.19.0.1:5300")
-	key := "udp " + source.String() + " " + remote.String()
-	resolver := &fakeResolver{owners: map[string]Owner{
-		key: {Known: true, UID: 10123, Packages: []string{"com.blocked"}},
-	}}
+	flow := "udp " + source.String() + " " + remote.String()
+	resolver := &fakeResolver{owners: map[string]Owner{}}
 	guard := NewGuard(tunPolicy(Balanced, Access{Enabled: true, Reject: []string{"com.blocked"}}), resolver)
-	now := time.Unix(100, 0)
-	guard.SetNow(func() time.Time { return now })
-	for range 3 {
-		if guard.Check("udp", source, remote) {
-			t.Fatal("cached rejection was lost")
-		}
-	}
-	if calls := resolver.count(key); calls != 1 {
-		t.Fatalf("resolver calls = %d, want 1", calls)
-	}
-	now = now.Add(udpCacheTTL + time.Second)
 	if guard.Check("udp", source, remote) {
-		t.Fatal("expired entry kept the rejection")
+		t.Fatal("unknown UDP was allowed")
 	}
-	if calls := resolver.count(key); calls != 2 {
-		t.Fatalf("resolver calls = %d, want 2", calls)
-	}
-	guard.Update(tunPolicy(Balanced, Access{Enabled: true}))
+	resolver.owners[flow] = Owner{Known: true, UID: 10123, Packages: []string{"com.allowed"}}
 	if !guard.Check("udp", source, remote) {
-		t.Fatal("policy update reused the expired decision")
+		t.Fatal("the previous unknown decision was reused")
 	}
-	if calls := resolver.count(key); calls != 3 {
+	resolver.owners[flow] = Owner{Known: true, UID: 10124, Packages: []string{"com.blocked"}}
+	if guard.Check("udp", source, remote) {
+		t.Fatal("the decision for a different socket owner was reused")
+	}
+	if calls := resolver.count(flow); calls != 3 {
 		t.Fatalf("resolver calls = %d, want 3", calls)
 	}
 }
@@ -206,36 +196,11 @@ func TestTCPIsNeverCached(t *testing.T) {
 	}
 }
 
-func TestPolicyUpdateInvalidatesAnInFlightUDPDecision(t *testing.T) {
-	source := netip.MustParseAddrPort("172.19.0.1:5300")
-	cacheKey := "udp " + source.String() + " " + remote.String()
-	resolver := &fakeResolver{owners: map[string]Owner{
-		cacheKey: {Known: true, UID: 10123, Packages: []string{"com.allowed"}},
-	}}
-	guard := NewGuard(tunPolicy(Balanced, Access{Enabled: true}), resolver)
-	oldGeneration := guard.current.Load().generation
-	guard.Update(tunPolicy(Balanced, Access{Enabled: true, Reject: []string{"com.allowed"}}))
-	// A check that started before the update may insert its decision after the
-	// cache was cleared; the generation must keep that entry inert.
-	guard.mu.Lock()
-	guard.cache[key{protocol: "udp", source: source, dest: remote}] = entry{
-		allow:      true,
-		expires:    time.Now().Add(time.Minute),
-		generation: oldGeneration,
-	}
-	guard.mu.Unlock()
-	if guard.Check("udp", source, remote) {
-		t.Fatal("an old-generation allow survived the policy update")
-	}
-}
-
 func TestQUICFlowsFollowTheUDPPolicy(t *testing.T) {
 	source := netip.MustParseAddrPort("172.19.0.1:5555")
 	quic := netip.MustParseAddrPort("203.0.113.9:443")
-	// An unattributable QUIC flow is UDP: balanced keeps it for calls/sharing,
-	// strict rejects it like any other unknown UDP flow.
-	if !NewGuard(tunPolicy(Balanced, Access{Enabled: true}), &fakeResolver{}).Check("udp", source, quic) {
-		t.Fatal("balanced denied unattributable QUIC")
+	if NewGuard(tunPolicy(Balanced, Access{Enabled: true}), &fakeResolver{}).Check("udp", source, quic) {
+		t.Fatal("balanced allowed unattributable local QUIC")
 	}
 	if NewGuard(tunPolicy(Strict, Access{Enabled: true}), &fakeResolver{}).Check("udp", source, quic) {
 		t.Fatal("strict allowed unattributable QUIC")
@@ -255,8 +220,8 @@ func TestQUICFlowsFollowTheUDPPolicy(t *testing.T) {
 func TestDNSPacketsUseTheUDPPolicy(t *testing.T) {
 	source := netip.MustParseAddrPort("172.19.0.1:5353")
 	dns := netip.MustParseAddrPort("172.19.0.2:53")
-	if !NewGuard(tunPolicy(Balanced, Access{Enabled: true}), &fakeResolver{}).Check("udp", source, dns) {
-		t.Fatal("balanced denied unattributable DNS")
+	if NewGuard(tunPolicy(Balanced, Access{Enabled: true}), &fakeResolver{}).Check("udp", source, dns) {
+		t.Fatal("balanced allowed unattributable local DNS")
 	}
 	if NewGuard(tunPolicy(Strict, Access{Enabled: true}), &fakeResolver{}).Check("udp", source, dns) {
 		t.Fatal("strict allowed unattributable DNS")

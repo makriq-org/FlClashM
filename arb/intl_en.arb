@@ -1289,7 +1289,7 @@
   "appIsolationBalanced": "Balanced",
   "appIsolationStrict": "Strict",
   "appIsolationOffDesc": "Only Android's per-app VPN routing applies.",
-  "appIsolationBalancedDesc": "Blocks excluded apps and unattributed TCP from the tunnel address. UDP, ICMP and tethered devices keep working.",
+  "appIsolationBalancedDesc": "Blocks known disallowed apps and unattributed TCP or UDP from the tunnel address. Allows unattributed traffic from other addresses and ICMP.",
   "appIsolationStrictDesc": "Also blocks unattributed UDP, ICMP and tethered traffic. Can break calls, ping and VPN hotspot sharing.",
   "appIsolationApplied": "Applied",
   "appIsolationSourceProfile": "from the subscription",

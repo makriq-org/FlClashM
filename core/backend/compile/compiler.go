@@ -432,6 +432,7 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	}
 	state := Object{"vpn-props": vpn, "current-profile-name": name, "bypass-domain": bypass}
 	if android {
+		appIsolation["profileId"] = profileID
 		state["app-isolation"] = appIsolation
 	}
 	if profileAccess != nil {

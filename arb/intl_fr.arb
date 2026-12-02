@@ -1052,7 +1052,7 @@
   "appIsolationBalanced": "Équilibrée",
   "appIsolationStrict": "Stricte",
   "appIsolationOffDesc": "Seul le routage VPN par application d'Android s'applique.",
-  "appIsolationBalancedDesc": "Bloque les applications exclues et le TCP sans propriétaire provenant de l'adresse du tunnel. UDP, ICMP et les appareils partagés continuent de fonctionner.",
+  "appIsolationBalancedDesc": "Bloque les applications exclues identifiées et le TCP ou UDP sans propriétaire provenant de l’adresse du tunnel. Autorise le trafic sans propriétaire provenant des autres adresses et l’ICMP.",
   "appIsolationStrictDesc": "Bloque aussi l'UDP, l'ICMP et le trafic partagé sans propriétaire. Peut perturber les appels, le ping et le partage du VPN.",
   "appIsolationApplied": "Appliquée",
   "appIsolationSourceProfile": "depuis l'abonnement",

@@ -211,9 +211,8 @@ class FlVpnService : VpnService(), BackendForegroundResource {
                 // threw: the unwind's ACTION_STOP → handleStop early-returns
                 // (runTime==0 && !tunActive) without ever reaching releaseWakeLock().
                 acquireWakeLock()
-                fdHandedToCore = true
-
                 val ownerResolver = ConnectionOwnerResolver(this)
+                fdHandedToCore = true
                 val started = com.follow.clashx.core.Core.startTun(
                     fd = fd,
                     protect = { fdToProtect -> protect(fdToProtect) },

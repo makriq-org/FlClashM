@@ -240,7 +240,7 @@ Order: defaults → `preset` → explicit fields. Durations are strings with uni
 | `preset` | Duplication (upload / download / upload-setup / download-setup) | Compression |
 |----------|------------------------------------------------------------------|-------------|
 | `messenger` (default) | 1 / 7 / 3 / 8 | `lz4` |
-| `balanced` | 2 / 5 / 3 / 6 | `lz4` |
+| `balanced` | Rejects known disallowed apps and unattributed TCP/UDP from the tunnel address. Allows ICMP and unattributed traffic from other addresses. |
 | `bulk` | 3 / 3 / 4 / 4 | `zstd` |
 
 ```yaml
@@ -418,7 +418,7 @@ While the VPN runs, the UI shows rules from the last successful tunnel creation.
 
 ## 🛡️ App isolation inside the tunnel
 
-Android's per-app VPN routing is the first boundary. `tun.app-isolation` adds a second check inside the client: every flow entering the tunnel is attributed to its owning UID and packages, then compared with the same access policy the VPN applied.
+Android's per-app VPN routing is the first boundary. `tun.app-isolation` adds a second check inside the client: the client looks up the UID and packages for traffic inside the tunnel and compares identified owners with the VPN’s access policy.
 
 ```yaml
 tun:
@@ -428,8 +428,10 @@ tun:
 | Value | Behavior |
 |---|---|
 | `off` | Only Android's per-app routing applies. |
-| `balanced` (default) | Rejects known apps the policy excludes, and unattributable TCP arriving from the tunnel's own address. UDP and ICMP flows without an identifiable owner, and VPN-hotspot clients, keep working; known excluded apps are still rejected. |
+| `balanced` (default) | Rejects known disallowed apps and unattributed TCP/UDP from the tunnel address. Allows ICMP and unattributed traffic from other addresses. |
 | `strict` | Also rejects unattributable TCP, UDP and ICMP from any source. May break calls, ping and VPN hotspot sharing. |
+
+Android may withhold the socket UID when its owner is excluded from the VPN. `balanced` allows unattributed traffic from other addresses to support tethering. Apps may lose connectivity even in `balanced` if Android cannot identify their sockets.
 
 Precedence: the profile value applies until you take the setting over in the app (the same lock as other `tun.*` keys) or enable overriding network settings. Without a profile value the local setting is used; without either the default is `balanced`. An unknown profile value fails the profile with a diagnostic when that value applies. If you own the setting or network overrides are enabled, the profile value is ignored without a diagnostic. The profile text is never rewritten.
 

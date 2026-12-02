@@ -418,7 +418,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIsolationApplied": MessageLookupByLibrary.simpleMessage("Applied"),
     "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("Balanced"),
     "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
-      "Blocks excluded apps and unattributed TCP from the tunnel address. UDP, ICMP and tethered devices keep working.",
+      "Blocks known disallowed apps and unattributed TCP or UDP from the tunnel address. Allows unattributed traffic from other addresses and ICMP.",
     ),
     "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
       "Some owner lookups failed; flows whose owner stays unknown follow the selected mode\'s rules.",

@@ -55,11 +55,11 @@ func TestIsolationOptionsStates(t *testing.T) {
 		status     string
 		detail     string
 	}{
-		{"inactive", "balanced", nil, "full", "inactive", ""},
+		{"inactive", "balanced", nil, "android", "inactive", ""},
 		{"unavailable without a guard", "balanced", nil, "none", "unavailable", ""},
-		{"off without guard", "off", nil, "full", "off", ""},
-		{"applied", "strict", isolation.NewGuard(isolation.Policy{Mode: isolation.Strict}, nil), "full", "applied", ""},
-		{"off guard", "balanced", isolation.NewGuard(isolation.Policy{Mode: isolation.Off}, nil), "full", "off", ""},
+		{"off without guard", "off", nil, "android", "off", ""},
+		{"applied", "strict", isolation.NewGuard(isolation.Policy{Mode: isolation.Strict}, nil), "android", "applied", ""},
+		{"off guard", "balanced", isolation.NewGuard(isolation.Policy{Mode: isolation.Off}, nil), "android", "off", ""},
 		{"procfs", "balanced", isolation.NewGuard(isolation.Policy{Mode: isolation.Balanced}, nil), "procfs", "limited", ""},
 		{"none", "balanced", isolation.NewGuard(isolation.Policy{Mode: isolation.Balanced}, nil), "none", "unavailable", ""},
 	}
@@ -83,7 +83,7 @@ func TestIsolationOptionsStates(t *testing.T) {
 
 func TestIsolationOptionsReconstructsAnInvalidStoredMode(t *testing.T) {
 	withState(t, state.AppIsolationOptions{Mode: "sometimes"}, nil)
-	options := isolationOptions("full")
+	options := isolationOptions("android")
 	if options.Mode != "balanced" || options.Source != "default" {
 		t.Fatalf("options = %#v", options)
 	}
@@ -92,10 +92,10 @@ func TestIsolationOptionsReconstructsAnInvalidStoredMode(t *testing.T) {
 func TestIsolationOptionsReportsResolverFailures(t *testing.T) {
 	withState(t, state.AppIsolationOptions{Mode: "strict", Source: "profile"}, nil)
 	guard := isolation.NewGuard(isolation.Policy{Mode: isolation.Strict}, failingResolver{})
-	guard.SetCapability("full")
+	guard.SetCapability("android")
 	activeIsolationGuard.Store(guard)
 	guard.Check("tcp", netip.MustParseAddrPort("172.19.0.1:1000"), netip.MustParseAddrPort("1.1.1.1:443"))
-	options := isolationOptions("full")
+	options := isolationOptions("android")
 	if options.Status != "degraded" || options.Detail != "SecurityException" {
 		t.Fatalf("options = %#v", options)
 	}

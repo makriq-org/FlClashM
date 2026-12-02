@@ -22,37 +22,43 @@ func TestAppIsolationOwnershipAndLocalValueReapplyRuntime(t *testing.T) {
 	request(t, app, "start", "runtime.start", nil)
 	waitRuntime(t, app, "start")
 
-	assertMode := func(want string) {
+	assertMode := func(wantMode, wantSource string) {
 		t.Helper()
 		engine.mu.Lock()
 		defer engine.mu.Unlock()
 		var plan struct {
 			CoreState struct {
 				AppIsolation struct {
-					Mode   string `json:"mode"`
-					Source string `json:"source"`
+					ProfileID string `json:"profileId"`
+					Mode      string `json:"mode"`
+					Source    string `json:"source"`
 				} `json:"app-isolation"`
 			} `json:"coreState"`
 		}
 		if err := json.Unmarshal(engine.payload, &plan); err != nil {
 			t.Fatalf("plan: %v", err)
 		}
-		if plan.CoreState.AppIsolation.Mode != want {
-			t.Fatalf("mode = %s, want %s; payload %s", plan.CoreState.AppIsolation.Mode, want, engine.payload)
+		isolation := plan.CoreState.AppIsolation
+		if isolation.ProfileID != "p" || isolation.Mode != wantMode || isolation.Source != wantSource {
+			t.Fatalf("isolation = %+v, want p/%s/%s", isolation, wantMode, wantSource)
 		}
 	}
-	assertMode("strict")
+	assertMode("strict", "profile")
 
-	// Taking the setting over hands control back to the local value.
-	request(t, app, "take", "settings.patch", map[string]any{"patch": map[string]any{
-		"appSetting": map[string]any{"ownedSettings": []string{"clash.tun.app-isolation"}},
-	}})
+	// The UI writes ownership and the captured profile value in one patch.
+	request(t, app, "take", "settings.patch", map[string]any{
+		"expectedRevision": app.profiles.Snapshot().Revision,
+		"patch": map[string]any{
+			"appSetting":       map[string]any{"ownedSettings": []string{"clash.tun.app-isolation"}},
+			"patchClashConfig": map[string]any{"tun": map[string]any{"app-isolation": "strict"}},
+		},
+	})
 	receipt := waitDomain(t, app, "take")
 	if receipt.RuntimeOperationID == "" {
 		t.Fatal("taking the setting over did not schedule a runtime update")
 	}
 	waitRuntime(t, app, receipt.RuntimeOperationID)
-	assertMode("off")
+	assertMode("strict", "user")
 
 	// A local change while owned applies immediately.
 	request(t, app, "local-change", "settings.patch", map[string]any{"patch": map[string]any{
@@ -60,7 +66,7 @@ func TestAppIsolationOwnershipAndLocalValueReapplyRuntime(t *testing.T) {
 	}})
 	receipt = waitDomain(t, app, "local-change")
 	waitRuntime(t, app, receipt.RuntimeOperationID)
-	assertMode("balanced")
+	assertMode("balanced", "user")
 
 	// Returning it to the subscription restores the profile value.
 	request(t, app, "release", "settings.patch", map[string]any{"patch": map[string]any{
@@ -71,5 +77,5 @@ func TestAppIsolationOwnershipAndLocalValueReapplyRuntime(t *testing.T) {
 		t.Fatal("returning the setting did not schedule a runtime update")
 	}
 	waitRuntime(t, app, receipt.RuntimeOperationID)
-	assertMode("strict")
+	assertMode("strict", "profile")
 }

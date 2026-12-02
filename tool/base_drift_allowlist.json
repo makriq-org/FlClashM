@@ -3296,6 +3296,26 @@
       "reason": "Тесты компиляции проверяют допустимые значения, приоритеты и перехват настройки подпиской."
     },
     {
+      "path": "core/isolation/packets.go",
+      "bucket": "budget",
+      "reason": "Ограниченная очередь отделяет определение владельца UDP от чтения TUN."
+    },
+    {
+      "path": "core/isolation/packets_test.go",
+      "bucket": "budget",
+      "reason": "Тест проверяет перегрузку и освобождение пакетов при остановке TUN."
+    },
+    {
+      "path": "core/platform/procfs_owner.go",
+      "bucket": "budget",
+      "reason": "На старых Android проверка доступа требует однозначного UID по обоим концам соединения."
+    },
+    {
+      "path": "core/platform/procfs_owner_test.go",
+      "bucket": "budget",
+      "reason": "Тест проверяет совпадение обоих адресов и неоднозначность UDP-правил."
+    },
+    {
       "path": "core/isolation/isolation.go",
       "bucket": "budget",
       "reason": "Политика изоляции приложений внутри TUN живёт в Go-бэкенде и не зависит от движка."

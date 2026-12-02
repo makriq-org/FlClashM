@@ -429,7 +429,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIsolationApplied": MessageLookupByLibrary.simpleMessage("Применено"),
     "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("Базовая"),
     "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
-      "Блокирует исключённые приложения и TCP без известного владельца с адреса туннеля. UDP, ICMP и подключённые по точке доступа устройства работают.",
+      "Блокирует известные запрещённые приложения, а также TCP и UDP с адреса туннеля, если владелец неизвестен. Пропускает ICMP и трафик неизвестных владельцев с других адресов.",
     ),
     "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
       "Часть запросов владельца завершилась ошибкой; к потокам с неизвестным владельцем применяются правила выбранного режима.",

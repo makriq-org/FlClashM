@@ -1052,7 +1052,7 @@
   "appIsolationBalanced": "균형",
   "appIsolationStrict": "엄격",
   "appIsolationOffDesc": "Android의 앱별 VPN 라우팅만 적용됩니다.",
-  "appIsolationBalancedDesc": "제외된 앱과 터널 주소에서 온 소유자 불명 TCP를 차단합니다. UDP, ICMP, 테더링 기기는 계속 작동합니다.",
+  "appIsolationBalancedDesc": "식별된 제외 앱과 터널 주소에서 온 소유자 불명 TCP 및 UDP를 차단합니다. 다른 주소에서 온 소유자 불명 트래픽과 ICMP는 허용합니다.",
   "appIsolationStrictDesc": "소유자 불명 UDP, ICMP, 테더링 트래픽도 차단합니다. 통화, ping, VPN 핫스팟 공유가 중단될 수 있습니다.",
   "appIsolationApplied": "적용됨",
   "appIsolationSourceProfile": "구독에서",

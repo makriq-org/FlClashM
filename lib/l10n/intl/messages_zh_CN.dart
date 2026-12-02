@@ -335,7 +335,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIsolationApplied": MessageLookupByLibrary.simpleMessage("已应用"),
     "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("均衡"),
     "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
-      "阻止被排除的应用以及来自隧道地址且所有者未知的 TCP。UDP、ICMP 和热点共享设备不受影响。",
+      "阻止已识别的排除应用，以及来自隧道地址且所有者未知的 TCP 和 UDP。允许来自其他地址的未知流量及 ICMP。",
     ),
     "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
       "部分所有者查询失败；所有者仍未知的流量按所选模式的规则处理。",

@@ -324,7 +324,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIsolationApplied": MessageLookupByLibrary.simpleMessage("적용됨"),
     "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("균형"),
     "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
-      "제외된 앱과 터널 주소에서 온 소유자 불명 TCP를 차단합니다. UDP, ICMP, 테더링 기기는 계속 작동합니다.",
+      "식별된 제외 앱과 터널 주소에서 온 소유자 불명 TCP 및 UDP를 차단합니다. 다른 주소에서 온 소유자 불명 트래픽과 ICMP는 허용합니다.",
     ),
     "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
       "일부 소유자 조회가 실패했습니다. 소유자를 알 수 없는 흐름에는 선택한 모드의 규칙이 적용됩니다.",

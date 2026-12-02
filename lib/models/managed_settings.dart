@@ -221,7 +221,6 @@ PatchClashConfig keepOwnedSettings(
   return next;
 }
 
-
 /// The isolation mode a profile declares, if it names a valid one.
 AppIsolationMode? profileAppIsolationMode(Map<String, dynamic> config) {
   final tun = config['tun'];
@@ -240,12 +239,14 @@ class AppliedAppIsolation {
     required this.source,
     required this.status,
     required this.detail,
+    this.profileId,
   });
 
   final AppIsolationMode? mode;
   final String source;
   final String status;
   final String detail;
+  final String? profileId;
 
   static AppliedAppIsolation? parse(String raw) {
     try {
@@ -255,10 +256,10 @@ class AppliedAppIsolation {
         return null;
       }
       final mode = value['mode'];
+      final profileId = value['profileId'];
       return AppliedAppIsolation(
-        mode: mode is String
-            ? AppIsolationMode.values.asNameMap()[mode]
-            : null,
+        profileId: profileId is String ? profileId : null,
+        mode: mode is String ? AppIsolationMode.values.asNameMap()[mode] : null,
         source: value['source'] is String
             ? value['source'] as String
             : 'default',
@@ -269,31 +270,4 @@ class AppliedAppIsolation {
       return null;
     }
   }
-}
-
-
-/// Row value for app isolation. The profile's effective mode wins only while
-/// the subscription actually owns it; otherwise the local setting is shown.
-AppIsolationMode effectiveAppIsolationMode({
-  required bool locked,
-  required AppliedAppIsolation? applied,
-  required AppIsolationMode local,
-}) {
-  if (locked && applied?.source == 'profile' && applied?.mode != null) {
-    return applied!.mode!;
-  }
-  return local;
-}
-
-
-/// The mode a takeover must write locally. The applied profile mode is the
-/// source of truth even if ownership has already flipped by callback time.
-AppIsolationMode takeoverAppIsolationMode({
-  required AppliedAppIsolation? applied,
-  required AppIsolationMode displayed,
-}) {
-  if (applied?.source == 'profile' && applied?.mode != null) {
-    return applied!.mode!;
-  }
-  return displayed;
 }

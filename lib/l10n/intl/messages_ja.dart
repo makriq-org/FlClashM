@@ -348,7 +348,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIsolationApplied": MessageLookupByLibrary.simpleMessage("適用中"),
     "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("バランス"),
     "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
-      "除外アプリと、トンネルアドレスからの所有者不明の TCP を遮断します。UDP、ICMP、テザリング端末は影響を受けません。",
+      "特定できた除外アプリと、トンネルアドレスからの所有者不明の TCP・UDP を遮断します。他のアドレスからの所有者不明の通信と ICMP は許可します。",
     ),
     "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
       "所有者の照会に失敗しました。所有者が不明なままの通信には、選択したモードの規則が適用されます。",

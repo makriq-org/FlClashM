@@ -56,6 +56,7 @@ class ManagedSetting extends ConsumerWidget {
     required this.settingKey,
     required this.child,
     this.onTakenOver,
+    this.onTakeOver,
     this.dimsWhenLocked = true,
     this.showsLock = true,
   });
@@ -63,6 +64,7 @@ class ManagedSetting extends ConsumerWidget {
   final String settingKey;
   final Widget child;
   final VoidCallback? onTakenOver;
+  final Future<void> Function()? onTakeOver;
 
   /// False for a control that asks before its own change, so a tap both
   /// takes the setting over and makes the change.
@@ -72,6 +74,10 @@ class ManagedSetting extends ConsumerWidget {
   final bool showsLock;
 
   Future<void> _takeOver(WidgetRef ref) async {
+    if (onTakeOver case final action?) {
+      await action();
+      return;
+    }
     final taken = await ref
         .read(managedSettingsActionProvider.notifier)
         .confirmTakeOver(settingKey);

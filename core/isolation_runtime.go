@@ -78,7 +78,12 @@ func isolationOptions(capability string) *state.AppIsolationOptions {
 	if source == "" {
 		source = "default"
 	}
-	options := &state.AppIsolationOptions{Mode: mode, Source: source, Capability: capability}
+	options := &state.AppIsolationOptions{
+		ProfileID:  state.CurrentState.AppIsolation.ProfileID,
+		Mode:       mode,
+		Source:     source,
+		Capability: capability,
+	}
 	guard := activeIsolationGuard.Load()
 	if guard == nil {
 		switch {

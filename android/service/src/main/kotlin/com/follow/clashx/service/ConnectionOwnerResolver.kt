@@ -3,6 +3,7 @@ package com.follow.clashx.service
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
+import android.os.SystemClock
 import android.system.OsConstants
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -19,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 internal class ConnectionOwnerResolver(context: Context) {
     private val appContext = context.applicationContext
+    private val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
 
     private data class Packages(val names: List<String>, val expiresAt: Long)
 
@@ -55,8 +57,7 @@ internal class ConnectionOwnerResolver(context: Context) {
         // through /proc/net before the callback runs.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
         if (protocol != OsConstants.IPPROTO_TCP && protocol != OsConstants.IPPROTO_UDP) return -1
-        val connectivity = appContext.getSystemService(ConnectivityManager::class.java) ?: return -1
-        return connectivity.getConnectionOwnerUid(protocol, source, target)
+        return connectivity?.getConnectionOwnerUid(protocol, source, target) ?: -1
     }
 
     /** Returns null when an app UID's packages cannot be read. */
@@ -64,17 +65,15 @@ internal class ConnectionOwnerResolver(context: Context) {
         // Root/system daemons own sockets but no package; the guard exempts the
         // system UIDs it knows and applies the app policy to the rest.
         if (uid <= 0) return emptyList()
-        if (uid % PER_USER_RANGE < FIRST_APPLICATION_UID) return emptyList()
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         packageCache[uid]?.let { if (now < it.expiresAt) return it.names }
-        val names = runCatching {
-            appContext.packageManager.getPackagesForUid(uid)?.toList()
-        }.getOrNull()
-        if (names.isNullOrEmpty()) return null
+        val names = appContext.packageManager.getPackagesForUid(uid)?.toList()
+        if (names.isNullOrEmpty()) {
+            return if (uid % PER_USER_RANGE < FIRST_APPLICATION_UID) emptyList() else null
+        }
         if (packageCache.size >= MAX_CACHED_UIDS) packageCache.clear()
-        // Install and uninstall change a UID's package set. Keep the cache no
-        // longer than the guard's own UDP decision lifetime so a changed set
-        // takes effect for new flows without a package-change receiver.
+        // Package membership can change without a new VPN session.
+        // Bound its cache independently from socket ownership lookups.
         packageCache[uid] = Packages(names, now + PACKAGE_CACHE_TTL_MS)
         return names
     }

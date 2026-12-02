@@ -400,7 +400,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIsolationApplied": MessageLookupByLibrary.simpleMessage("Aplicado"),
     "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("Equilibrado"),
     "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
-      "Bloquea las aplicaciones excluidas y el TCP sin propietario desde la dirección del túnel. UDP, ICMP y los dispositivos compartidos siguen funcionando.",
+      "Bloquea las apps identificadas que están excluidas y el TCP o UDP sin propietario desde la dirección del túnel. Permite el tráfico sin propietario desde otras direcciones y el ICMP.",
     ),
     "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
       "Algunas consultas de propietario fallaron; los flujos cuyo propietario sigue siendo desconocido siguen las reglas del modo elegido.",

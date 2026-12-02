@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flclashx/clash/clash.dart';
@@ -19,8 +20,10 @@ typedef _VpnUpdate<T> = VpnProps Function(VpnProps state, T value);
 
 typedef _NetworkUpdate<T> = NetworkProps Function(NetworkProps state, T value);
 
-typedef _TunUpdate<T> =
-    PatchClashConfig Function(PatchClashConfig state, T value);
+typedef _TunUpdate<T> = PatchClashConfig Function(
+  PatchClashConfig state,
+  T value,
+);
 
 ConfigWriter<T> _vpnWriter<T>(_VpnUpdate<T> update) {
   return (ref, value) => ref
@@ -200,48 +203,39 @@ String _appIsolationLabel(AppLocalizations l, AppIsolationMode mode) =>
 
 const appIsolationSettingKey = 'clash.tun.app-isolation';
 
-/// The live `appIsolation` block from Go, shared by the row and its status.
+/// Poll the live state while the network settings are visible.
 final appliedAppIsolationProvider =
     FutureProvider.autoDispose<AppliedAppIsolation?>((ref) async {
-      // Re-read when the VPN starts, the saved mode changes or a profile
-      // switch changes which settings the subscription owns.
       ref.watch(isStartProvider);
-      ref.watch(managedSettingsProvider);
+      ref.watch(currentProfileProvider.select(profileSettingsSourceOf));
+      ref.watch(settingLockedProvider(appIsolationSettingKey));
       ref.watch(
-        currentProfileProvider.select((profile) => profile?.lastUpdateDate),
-      );
-      final locked = ref.watch(settingLockedProvider(appIsolationSettingKey));
-      final declared = ref.watch(profileAppIsolationProvider);
-      final local = ref.watch(
         patchClashConfigProvider.select((state) => state.tun.appIsolation),
       );
-      final expected = locked ? (declared ?? local) : local;
-      Future<AppliedAppIsolation?> read() async {
-        final raw =
-            await (clashLib?.readAndroidVpnOptions() ?? Future.value(''));
-        return AppliedAppIsolation.parse(raw);
+      final raw = await (clashLib?.readAndroidVpnOptions() ?? Future.value(''));
+      if (ref.mounted) {
+        final timer = Timer(const Duration(seconds: 2), ref.invalidateSelf);
+        ref.onDispose(timer.cancel);
       }
-
-      var applied = await read();
-      // The settings commit and the plan apply reach Go asynchronously. Poll
-      // briefly so the status line names the new mode, not the previous one.
-      for (var attempt = 0; attempt < 16 && applied?.mode != expected; attempt++) {
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-        applied = await read();
-      }
-      return applied;
+      return AppliedAppIsolation.parse(raw);
     });
 
-/// The value the row shows. While the subscription owns the mode, Go's
-/// effective mode is authoritative; otherwise the local setting is.
 final appIsolationViewProvider = Provider<AppIsolationMode>((ref) {
-  return effectiveAppIsolationMode(
-    locked: ref.watch(settingLockedProvider(appIsolationSettingKey)),
-    applied: ref.watch(appliedAppIsolationProvider).value,
-    local: ref.watch(
-      patchClashConfigProvider.select((state) => state.tun.appIsolation),
-    ),
+  final locked = ref.watch(settingLockedProvider(appIsolationSettingKey));
+  final local = ref.watch(
+    patchClashConfigProvider.select((state) => state.tun.appIsolation),
   );
+  if (!locked) return local;
+  final profileId = ref.watch(
+    currentProfileProvider.select((profile) => profile?.id),
+  );
+  final applied = ref.watch(appliedAppIsolationProvider).value;
+  if (applied != null &&
+      applied.profileId == profileId &&
+      applied.mode != null) {
+    return applied.mode!;
+  }
+  return ref.watch(profileAppIsolationProvider) ?? local;
 });
 
 class AppIsolationItem extends ConsumerWidget {
@@ -250,20 +244,11 @@ class AppIsolationItem extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final appLocalizations = context.appLocalizations;
-    // Capture the value before takeover: writing ownedSettings first would
-    // make the provider read the local default instead of the applied mode.
-    final displayed = ref.watch(appIsolationViewProvider);
     return ManagedSetting(
       settingKey: appIsolationSettingKey,
-      onTakenOver: () {
-        final mode = takeoverAppIsolationMode(
-          applied: ref.read(appliedAppIsolationProvider).value,
-          displayed: displayed,
-        );
-        ref
-            .read(patchClashConfigProvider.notifier)
-            .update((state) => state.copyWith.tun(appIsolation: mode));
-      },
+      onTakeOver: () => ref
+          .read(profileSettingsActionProvider.notifier)
+          .takeOverAppIsolation(appIsolationSettingKey),
       child: ConfigOptionsItem<AppIsolationMode>(
         title: (l) => l.appIsolation,
         options: AppIsolationMode.values,
@@ -780,9 +765,8 @@ class NetworkListView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.symmetric(
-        horizontal: 16,
-      ).copyWith(top: context.contentTopPadding, bottom: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 16)
+          .copyWith(top: context.contentTopPadding, bottom: 16),
       children: [
         const ManagedSettingsHint(keys: networkPageKeys),
         if (system.isAndroid) const VpnSections(),

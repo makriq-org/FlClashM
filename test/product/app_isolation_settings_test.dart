@@ -54,51 +54,16 @@ void main() {
 
   test('applied isolation parsing keeps mode, source and failures apart', () {
     final applied = AppliedAppIsolation.parse(
-      '{"appIsolation":{"mode":"strict","source":"profile",'
+      '{"appIsolation":{"mode":"strict","source":"profile","profileId":"profile-a",'
       '"status":"applied","detail":""}}',
     );
     expect(applied?.mode, AppIsolationMode.strict);
     expect(applied?.source, 'profile');
+    expect(applied?.profileId, 'profile-a');
     expect(applied?.status, 'applied');
     expect(AppliedAppIsolation.parse('{"enable":true}'), isNull);
     expect(AppliedAppIsolation.parse(''), isNull);
     expect(AppliedAppIsolation.parse('not json'), isNull);
-  });
-
-  test('the locked row shows the profile mode, but takeover keeps it local', () {
-    const local = AppIsolationMode.balanced;
-    const applied = AppliedAppIsolation(
-      mode: AppIsolationMode.strict,
-      source: 'profile',
-      status: 'applied',
-      detail: '',
-    );
-    expect(
-      effectiveAppIsolationMode(locked: true, applied: applied, local: local),
-      AppIsolationMode.strict,
-    );
-    // Local settings win when the subscription does not own the mode.
-    expect(
-      effectiveAppIsolationMode(
-        locked: true,
-        applied: const AppliedAppIsolation(
-          mode: AppIsolationMode.strict,
-          source: 'user',
-          status: 'applied',
-          detail: '',
-        ),
-        local: local,
-      ),
-      local,
-    );
-    expect(
-      effectiveAppIsolationMode(locked: false, applied: applied, local: local),
-      local,
-    );
-    expect(
-      effectiveAppIsolationMode(locked: true, applied: null, local: local),
-      local,
-    );
   });
 
   test('profile isolation parsing trims and rejects invalid values', () {
@@ -116,41 +81,6 @@ void main() {
     );
     expect(profileAppIsolationMode({'tun': {}}), isNull);
     expect(profileAppIsolationMode(const {}), isNull);
-  });
-
-  test('takeover keeps a profile-owned mode and otherwise the row value', () {
-    const applied = AppliedAppIsolation(
-      mode: AppIsolationMode.strict,
-      source: 'profile',
-      status: 'applied',
-      detail: '',
-    );
-    expect(
-      takeoverAppIsolationMode(
-        applied: applied,
-        displayed: AppIsolationMode.balanced,
-      ),
-      AppIsolationMode.strict,
-    );
-    expect(
-      takeoverAppIsolationMode(
-        applied: const AppliedAppIsolation(
-          mode: AppIsolationMode.strict,
-          source: 'user',
-          status: 'applied',
-          detail: '',
-        ),
-        displayed: AppIsolationMode.off,
-      ),
-      AppIsolationMode.off,
-    );
-    expect(
-      takeoverAppIsolationMode(
-        applied: null,
-        displayed: AppIsolationMode.off,
-      ),
-      AppIsolationMode.off,
-    );
   });
 
   test('the setting is an owned clash key for the network page', () {

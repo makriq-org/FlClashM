@@ -10,18 +10,33 @@
  	if h.ShouldHijackDns(metadata.Destination.AddrPort()) {
  		log.Debugln("[DNS] hijack tcp:%s", metadata.Destination.String())
  		return resolver.RelayDnsConn(ctx, conn, resolver.DefaultDnsReadTimeout)
-@@ -36,6 +39,10 @@
+@@ -36,6 +39,25 @@
  }
  
  func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buffer *buf.Buffer, metadata M.Metadata, init func(natConn network.PacketConn) network.PacketWriter) {
-+	if !allowConnection(network.NetworkUDP, metadata.Source, metadata.Destination) {
-+		buffer.Release()
++	if schedule := SchedulePacketGuard; schedule != nil {
++		// The system stack's initializer borrows the current IP header.
++		// Snapshot the writer while that packet is still on the reader.
++		writer := init(nil)
++		schedule(ctx, metadata.Source, metadata.Destination, func(allow bool) {
++			if !allow {
++				buffer.Release()
++				return
++			}
++			h.handleDatagram(ctx, key, buffer, metadata, func(network.PacketConn) network.PacketWriter {
++				return writer
++			})
++		})
 +		return
 +	}
++	h.handleDatagram(ctx, key, buffer, metadata, init)
++}
++
++func (h *ListenerHandler) handleDatagram(ctx context.Context, key netip.AddrPort, buffer *buf.Buffer, metadata M.Metadata, init func(natConn network.PacketConn) network.PacketWriter) {
  	if h.ShouldHijackDns(metadata.Destination.AddrPort()) {
  		log.Debugln("[DNS] hijack udp:%s from %s", metadata.Destination.String(), metadata.Source.String())
  		writer := init(nil)
-@@ -51,6 +58,10 @@
+@@ -51,6 +73,10 @@
  }
  
  func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.PacketConn, metadata M.Metadata) error {
@@ -48,20 +63,24 @@ diff --git a/vendor/github.com/metacubex/mihomo/listener/sing_tun/guard.go b/ven
 new file mode 100644
 --- /dev/null
 +++ b/vendor/github.com/metacubex/mihomo/listener/sing_tun/guard.go
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,25 @@
 +package sing_tun
 +
 +import (
++	"context"
 +	"errors"
 +
 +	M "github.com/metacubex/sing/common/metadata"
 +)
 +
 +// ConnectionGuard is installed by an embedding application to enforce its own
-+// per-flow TUN policy. It runs before DNS hijack, ICMP forwarding and rule
-+// routing, and must not block: the packet path calls it synchronously.
++// per-flow TUN policy before DNS hijack, ICMP forwarding and rule routing.
 +// A nil guard allows every flow.
 +var ConnectionGuard func(network string, source, destination M.Socksaddr) bool
++
++// SchedulePacketGuard hands datagrams off from the TUN reader. It calls
++// complete exactly once, synchronously or after an asynchronous decision.
++var SchedulePacketGuard func(ctx context.Context, source, destination M.Socksaddr, complete func(bool))
 +
 +// errConnectionRejected closes a guarded flow without entering the tunnel.
 +var errConnectionRejected = errors.New("tun connection rejected by the app isolation policy")
@@ -70,3 +89,14 @@ new file mode 100644
 +	guard := ConnectionGuard
 +	return guard == nil || guard(network, source, destination)
 +}
+--- a/vendor/github.com/metacubex/sing-tun/stack_system.go
++++ b/vendor/github.com/metacubex/sing-tun/stack_system.go
+@@ -158,7 +158,7 @@
+ 	if s.inet6NextAddress.IsValid() {
+ 		address := net.JoinHostPort(s.inet6Address.String(), "0")
+ 		if s.enforceBind {
+-			address = "[:]:0"
++			address = "[::]:0"
+ 		}
+ 		for i := 0; i < 3; i++ {
+ 			tcpListener, err = listener.Listen(s.ctx, "tcp6", address)

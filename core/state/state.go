@@ -11,11 +11,12 @@ var DefaultIpv6Address = "fdfe:dcba:9876::1/126"
 // status, detail and capability are filled by the running guard so the UI can
 // report a policy it could not apply in full.
 type AppIsolationOptions struct {
+	ProfileID  string `json:"profileId,omitempty"`
 	Mode       string `json:"mode"`
 	Source     string `json:"source"`
 	Status     string `json:"status,omitempty"`     // off, applied, limited, unavailable
 	Detail     string `json:"detail,omitempty"`     // first actionable reason
-	Capability string `json:"capability,omitempty"` // full, procfs, none
+	Capability string `json:"capability,omitempty"` // android, procfs, none
 }
 
 type AndroidVpnOptions struct {

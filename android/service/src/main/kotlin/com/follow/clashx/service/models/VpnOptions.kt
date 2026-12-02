@@ -18,6 +18,7 @@ private const val DEFAULT_IPV6_ADDRESS = "fdfe:dcba:9876::1/126"
 /** Effective in-TUN app isolation plus how the running guard applies it. */
 @Parcelize
 data class AppIsolationOptions(
+    val profileId: String? = null,
     val mode: String = "balanced",
     val source: String = "default",
     val status: String = "",

@@ -10848,10 +10848,10 @@ class AppLocalizations {
     );
   }
 
-  /// `Blocks excluded apps and unattributed TCP from the tunnel address. UDP, ICMP and tethered devices keep working.`
+  /// `Blocks known disallowed apps and unattributed TCP or UDP from the tunnel address. Allows unattributed traffic from other addresses and ICMP.`
   String get appIsolationBalancedDesc {
     return Intl.message(
-      'Blocks excluded apps and unattributed TCP from the tunnel address. UDP, ICMP and tethered devices keep working.',
+      'Blocks known disallowed apps and unattributed TCP or UDP from the tunnel address. Allows unattributed traffic from other addresses and ICMP.',
       name: 'appIsolationBalancedDesc',
       desc: '',
       args: [],

@@ -1239,7 +1239,7 @@
   "appIsolationBalanced": "バランス",
   "appIsolationStrict": "厳格",
   "appIsolationOffDesc": "Android のアプリ別 VPN ルーティングのみを使用します。",
-  "appIsolationBalancedDesc": "除外アプリと、トンネルアドレスからの所有者不明の TCP を遮断します。UDP、ICMP、テザリング端末は影響を受けません。",
+  "appIsolationBalancedDesc": "特定できた除外アプリと、トンネルアドレスからの所有者不明の TCP・UDP を遮断します。他のアドレスからの所有者不明の通信と ICMP は許可します。",
   "appIsolationStrictDesc": "所有者不明の UDP、ICMP、テザリング通信も遮断します。通話、ping、VPN ホットスポット共有が妨げられる場合があります。",
   "appIsolationApplied": "適用中",
   "appIsolationSourceProfile": "サブスクリプションから",

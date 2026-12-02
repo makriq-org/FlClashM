@@ -402,7 +402,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIsolationApplied": MessageLookupByLibrary.simpleMessage("Appliquée"),
     "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("Équilibrée"),
     "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
-      "Bloque les applications exclues et le TCP sans propriétaire provenant de l\'adresse du tunnel. UDP, ICMP et les appareils partagés continuent de fonctionner.",
+      "Bloque les applications exclues identifiées et le TCP ou UDP sans propriétaire provenant de l’adresse du tunnel. Autorise le trafic sans propriétaire provenant des autres adresses et l’ICMP.",
     ),
     "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
       "Certaines identifications ont échoué ; les flux dont le propriétaire reste inconnu suivent les règles du mode choisi.",

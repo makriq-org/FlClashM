@@ -1239,7 +1239,7 @@
   "appIsolationBalanced": "均衡",
   "appIsolationStrict": "严格",
   "appIsolationOffDesc": "仅使用 Android 的分应用 VPN 路由。",
-  "appIsolationBalancedDesc": "阻止被排除的应用以及来自隧道地址且所有者未知的 TCP。UDP、ICMP 和热点共享设备不受影响。",
+  "appIsolationBalancedDesc": "阻止已识别的排除应用，以及来自隧道地址且所有者未知的 TCP 和 UDP。允许来自其他地址的未知流量及 ICMP。",
   "appIsolationStrictDesc": "同时阻止所有者未知的 UDP、ICMP 和热点共享流量。可能影响通话、ping 和 VPN 热点共享。",
   "appIsolationApplied": "已应用",
   "appIsolationSourceProfile": "来自订阅",
