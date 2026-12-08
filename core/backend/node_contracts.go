@@ -45,6 +45,7 @@ type NodeActivation struct {
 	ContainingGroups      []string `json:"containing-groups"`
 	SelectorGroups        []string `json:"selector-groups,omitempty"`
 	DefaultSelectedGroups []string `json:"default-selected-groups,omitempty"`
+	ResetSelectedGroups   []string `json:"reset-selected-groups,omitempty"`
 	WatchGroup            string   `json:"watch-group"`
 }
 type NodeLaunch struct {

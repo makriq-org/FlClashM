@@ -111,17 +111,23 @@ func (c *runtimeCoordinator) persistedNodes() map[string]NodePersisted {
 	return out
 }
 
-// nodeSelectedInMap сообщает, выбран ли узел в selectedMap явно либо стоит
-// первым (по умолчанию) в select-группе без переопределения в selectedMap.
-func nodeSelectedInMap(plan NodePlan, selected map[string]string) bool {
+// nodeSelectedInMap сообщает, выбран ли узел в selectedMap явно, либо по
+// умолчанию в select-группе (DefaultSelectedGroups при отсутствии записи,
+// ResetSelectedGroups при сбросе существующей записи через ForceSet("")).
+func nodeSelectedInMap(plan NodePlan, selected, priorSelected map[string]string) bool {
 	for _, name := range selected {
 		if name == plan.Name {
 			return true
 		}
 	}
 	if plan.Activation != nil {
+		for _, group := range plan.Activation.ResetSelectedGroups {
+			if priorSelected[group] != "" && selected[group] == "" {
+				return true
+			}
+		}
 		for _, group := range plan.Activation.DefaultSelectedGroups {
-			if selected[group] == "" {
+			if selected[group] == "" && priorSelected[group] == "" {
 				return true
 			}
 		}
@@ -138,7 +144,7 @@ func (c *runtimeCoordinator) hasSelectedSleepingNode(plan *RuntimePlan) bool {
 	}
 	_ = json.Unmarshal(plan.Payload(), &data)
 	for _, node := range c.nodes {
-		if !node.awake && node.plan.Activation != nil && node.plan.Activation.Mode == "auto" && nodeSelectedInMap(node.plan, data.Selected) {
+		if !node.awake && node.plan.Activation != nil && node.plan.Activation.Mode == "auto" && nodeSelectedInMap(node.plan, data.Selected, nil) {
 			return true
 		}
 	}
@@ -187,7 +193,7 @@ func (c *runtimeCoordinator) prepareNodes(ctx context.Context, plan *RuntimePlan
 		}
 		n := &nodeRuntime{plan: node.Clone(), observed: "stopped", nextCheck: c.now()}
 		n.awake = node.Activation == nil || node.Activation.Mode != "auto" || persisted[node.ID].Awake
-		if !n.awake && nodeSelectedInMap(node, data.Selected) {
+		if !n.awake && nodeSelectedInMap(node, data.Selected, nil) {
 			n.awake = true
 		}
 		if node.Type == "byedpi" {

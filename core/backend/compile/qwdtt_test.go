@@ -163,10 +163,51 @@ proxy-groups:
 	}
 	selectors, _ := nodes[0].Activation["selector-groups"].([]string)
 	defaultsList, _ := nodes[0].Activation["default-selected-groups"].([]string)
+	resetsList, _ := nodes[0].Activation["reset-selected-groups"].([]string)
 	if len(selectors) != 1 || selectors[0] != "Main" {
 		t.Fatalf("selector-groups=%v", nodes[0].Activation["selector-groups"])
 	}
 	if len(defaultsList) != 1 || defaultsList[0] != "Main" {
 		t.Fatalf("default-selected-groups=%v", nodes[0].Activation["default-selected-groups"])
+	}
+	if len(resetsList) != 1 || resetsList[0] != "Main" {
+		t.Fatalf("reset-selected-groups=%v", nodes[0].Activation["reset-selected-groups"])
+	}
+}
+
+func TestSelectGroupDefaultsRespectDefaultSelectedFiltersAndSort(t *testing.T) {
+	// default-selected: DIRECT не должен будить Qw при старте, но сброс
+	// ForceSet("") вернёт первый элемент Qw (reset-selected-groups).
+	// include-all-proxies с filter: '^S$' исключает Qw; без фильтра mihomo
+	// сортирует имена (A-Other < Z-Qw).
+	config := mustProfile(t, `
+proxies:
+  - {name: Z-Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret}
+  - {name: A-Other, type: direct}
+  - {name: S, type: direct}
+proxy-groups:
+  - {name: WithDefault, type: select, proxies: [Z-Qw, DIRECT], default-selected: DIRECT}
+  - {name: Filtered, type: select, include-all-proxies: true, filter: '^S$'}
+  - {name: Sorted, type: select, include-all-proxies: true}
+  - {name: Excluded, type: select, proxies: [Z-Qw, DIRECT], exclude-filter: '^Z-Qw$'}
+`)
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "https://example.com/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	selectors, _ := nodes[0].Activation["selector-groups"].([]string)
+	defaultsList, _ := nodes[0].Activation["default-selected-groups"].([]string)
+	resetsList, _ := nodes[0].Activation["reset-selected-groups"].([]string)
+	if len(defaultsList) != 0 {
+		t.Fatalf("Z-Qw must not be default-selected in any group, got %v", defaultsList)
+	}
+	if len(resetsList) != 1 || resetsList[0] != "WithDefault" {
+		t.Fatalf("expected only WithDefault in reset-selected-groups, got %v", resetsList)
+	}
+	if len(selectors) != 2 || selectors[0] != "WithDefault" || selectors[1] != "Sorted" {
+		t.Fatalf("expected [WithDefault Sorted] in selector-groups, got %v", selectors)
 	}
 }

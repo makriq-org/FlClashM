@@ -116,14 +116,28 @@ func (c *runtimeCoordinator) reconcileReserve(ctx context.Context, node *nodeRun
 		}
 		if selErr == nil && selected {
 			// Ручной выбор в select-группе: намерение пользователя будит узел
-			// без гейта TestGroup и 5-минутного штрафа retryUntil.
+			// без гейта TestGroup и 5-минутного штрафа retryUntil. При ошибке
+			// обязательной проверки или записи журнала процесс останавливается,
+			// чтобы не оставлять висящий сокет при awake=false.
 			return c.nodeOperation(ctx, node.plan.ID, "node.wake", func(operation context.Context) error {
-				if err := c.launchSelectedNode(operation, node); err != nil {
-					return err
+				wakeErr := c.launchSelectedNode(operation, node)
+				if wakeErr == nil {
+					node.failures = 0
+					node.timeIdle = time.Time{}
+					wakeErr = c.commitNodeState(generation)
+					if wakeErr == nil {
+						return nil
+					}
 				}
-				node.failures = 0
-				node.timeIdle = time.Time{}
-				return c.commitNodeState(generation)
+				cleanup, done := context.WithTimeout(context.Background(), c.cleanupTimeout)
+				defer done()
+				stopErr := c.nodeOptions.Adapter.Stop(cleanup, node.plan.ID)
+				node.awake = false
+				node.observed = "sleeping"
+				if stopErr != nil {
+					node.observed = "unknown"
+				}
+				return errors.Join(wakeErr, stopErr)
 			})
 		}
 	}

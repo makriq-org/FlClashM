@@ -432,7 +432,8 @@ func TestSelectedSleepingReserveWakesWithoutPolling(t *testing.T) {
 
 		node := reservePlan()
 		node.Activation.SelectorGroups = []string{"Main"}
-		node.Activation.DefaultSelectedGroups = []string{"Main"}
+		node.Activation.DefaultSelectedGroups = nil
+		node.Activation.ResetSelectedGroups = []string{"Main"}
 		makeInput := func(selected map[string]string) string {
 			raw, _ := json.Marshal(map[string]any{"nodes": []NodePlan{node}, "selected-map": selected})
 			return string(raw)
@@ -464,11 +465,11 @@ func TestSelectedSleepingReserveWakesWithoutPolling(t *testing.T) {
 			t.Fatal("idle reserve did not sleep", snapshot)
 		}
 
-		// Сброс selected-map (DELETE /proxies/Main): узел первый в select-группе
-		// (DefaultSelectedGroups) — снова просыпается немедленно.
+		// Сброс selected-map (DELETE /proxies/Main -> ForceSet("")): узел первый
+		// в select-группе (ResetSelectedGroups) — снова просыпается немедленно.
 		run(t, b, "reset-main", "apply", makeInput(map[string]string{}))
 		if snapshot := b.Snapshot(); !snapshot.Nodes[0].Awake {
-			t.Fatal("default-selected reserve did not wake on reset", snapshot)
+			t.Fatal("reset-selected reserve did not wake on reset", snapshot)
 		}
 	})
 
@@ -493,6 +494,83 @@ func TestSelectedSleepingReserveWakesWithoutPolling(t *testing.T) {
 			t.Fatal("selector-chosen reserve did not wake on reconcile", snapshot)
 		}
 	})
+
+	// 4. При ошибке обязательной проверки после запуска процесса в selector-пути
+	// процесс обязан быть остановлен, а состояние узла восстановлено в sleeping.
+	t.Run("selector wake stops process on required connectivity failure", func(t *testing.T) {
+		store := newStore(t)
+		mechanism := newNodeHost()
+		mechanism.groupHealthy = true
+		mechanism.goodStrategy = "never-matches"
+		b := openNodeHost(t, store, mechanism)
+		node := reservePlan()
+		node.Check.Required = true
+		node.Check.URLs = []string{"https://example.com/check"}
+		node.Activation.SelectorGroups = []string{"Main"}
+		run(t, b, "configure", "apply", nodeInput(node))
+		run(t, b, "start", "start", "")
+		mechanism.mu.Lock()
+		mechanism.selected["Main"] = node.Name
+		mechanism.mu.Unlock()
+		_ = b.ReconcileNodes(context.Background())
+		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake || snapshot.Nodes[0].State != "sleeping" {
+			t.Fatalf("failed selector wake left bad state: %+v", snapshot.Nodes[0])
+		}
+		mechanism.mu.Lock()
+		running := len(mechanism.processes)
+		mechanism.mu.Unlock()
+		if running != 0 {
+			t.Fatalf("failed selector wake leaked %d running processes", running)
+		}
+	})
+
+	// 5. При ошибке записи журнала (commitNodeState) после успешного запуска
+	// процесс останавливается, а узел возвращается в sleeping.
+	t.Run("selector wake stops process on commit failure", func(t *testing.T) {
+		backing := newStore(t)
+		failOn := &failingCommitStore{Store: backing}
+		mechanism := newNodeHost()
+		mechanism.groupHealthy = true
+		b := openNodeHost(t, failOn, mechanism)
+		node := reservePlan()
+		node.Activation.SelectorGroups = []string{"Main"}
+		run(t, b, "configure", "apply", nodeInput(node))
+		run(t, b, "start", "start", "")
+		mechanism.mu.Lock()
+		mechanism.selected["Main"] = node.Name
+		mechanism.mu.Unlock()
+		// Первое Save — запись pending в nodeOperation, второе — commitNodeState.
+		failOn.failSaveAt = 2
+		_ = b.ReconcileNodes(context.Background())
+		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake || snapshot.Nodes[0].State != "sleeping" {
+			t.Fatalf("failed commit left inconsistent state: %+v", snapshot.Nodes[0])
+		}
+		mechanism.mu.Lock()
+		running := len(mechanism.processes)
+		mechanism.mu.Unlock()
+		if running != 0 {
+			t.Fatalf("failed commit leaked %d running processes", running)
+		}
+	})
+}
+
+type failingCommitStore struct {
+	Store
+	mu         sync.Mutex
+	saves      int
+	failSaveAt int
+}
+
+func (s *failingCommitStore) Save(doc Document) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failSaveAt > 0 {
+		s.saves++
+		if s.saves == s.failSaveAt {
+			return errors.New("injected save failure")
+		}
+	}
+	return s.Store.Save(doc)
 }
 
 func TestNodeWakeCancelledByStop(t *testing.T) {
