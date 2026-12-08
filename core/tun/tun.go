@@ -24,7 +24,7 @@ type Props struct {
 	Dns6     string `json:"dns6"`
 }
 
-func Start(fd int, cfg LC.Tun, trafficTunnel constant.Tunnel) (listener *sing_tun.Listener, err error) {
+func Start(fd int, cfg LC.Tun, ipv6Address string, trafficTunnel constant.Tunnel) (listener *sing_tun.Listener, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Errorln("startTUN panic recovered: %v", r)
@@ -40,6 +40,15 @@ func Start(fd int, cfg LC.Tun, trafficTunnel constant.Tunnel) (listener *sing_tu
 	}
 	prefix4 = append(prefix4, tempPrefix4)
 
+	var prefix6 []netip.Prefix
+	if ipv6Address != "" {
+		prefix, err := netip.ParsePrefix(ipv6Address)
+		if err != nil {
+			return nil, fmt.Errorf("invalid TUN IPv6 address: %w", err)
+		}
+		prefix6 = append(prefix6, prefix)
+	}
+
 	var dnsHijack []string
 	if len(cfg.DNSHijack) > 0 {
 		dnsHijack = cfg.DNSHijack
@@ -53,6 +62,7 @@ func Start(fd int, cfg LC.Tun, trafficTunnel constant.Tunnel) (listener *sing_tu
 		Stack:                  cfg.Stack,
 		DNSHijack:              dnsHijack,
 		Inet4Address:           prefix4,
+		Inet6Address:           prefix6,
 		EndpointIndependentNat: cfg.EndpointIndependentNat,
 		UDPTimeout:             cfg.UDPTimeout,
 		DisableICMPForwarding:  cfg.DisableICMPForwarding,
