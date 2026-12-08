@@ -331,6 +331,38 @@ class MessageLookup extends MessageLookupByLibrary {
     "appAccessControl": MessageLookupByLibrary.simpleMessage("应用访问控制"),
     "appDesc": MessageLookupByLibrary.simpleMessage("处理应用相关设置"),
     "appIconDesign": MessageLookupByLibrary.simpleMessage("应用图标设计"),
+    "appIsolation": MessageLookupByLibrary.simpleMessage("应用隔离"),
+    "appIsolationApplied": MessageLookupByLibrary.simpleMessage("已应用"),
+    "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("均衡"),
+    "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
+      "拦截已识别的禁止应用；放行 Android 无法识别归属的流量。",
+    ),
+    "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
+      "连接归属查询出错：均衡模式仅校验已识别应用，严格模式会拦截未知流量。",
+    ),
+    "appIsolationDesc": MessageLookupByLibrary.simpleMessage(
+      "在 VPN 隧道内再次校验应用访问策略。",
+    ),
+    "appIsolationInactive": MessageLookupByLibrary.simpleMessage(
+      "将在 VPN 隧道启动后生效。",
+    ),
+    "appIsolationLimited": MessageLookupByLibrary.simpleMessage(
+      "此 Android 版本通过 /proc/net 识别归属，可靠性低于 Android 10+。",
+    ),
+    "appIsolationOff": MessageLookupByLibrary.simpleMessage("关闭"),
+    "appIsolationOffDesc": MessageLookupByLibrary.simpleMessage(
+      "仅使用 Android 系统 VPN 分应用路由。",
+    ),
+    "appIsolationSourceDefault": MessageLookupByLibrary.simpleMessage("默认"),
+    "appIsolationSourceProfile": MessageLookupByLibrary.simpleMessage("配置"),
+    "appIsolationSourceUser": MessageLookupByLibrary.simpleMessage("应用设置"),
+    "appIsolationStrict": MessageLookupByLibrary.simpleMessage("严格"),
+    "appIsolationStrictDesc": MessageLookupByLibrary.simpleMessage(
+      "额外拦截归属未知的 TCP、UDP 和 ICMP 流量。可能影响通话、ping、热点共享或工作资料应用。",
+    ),
+    "appIsolationUnavailable": MessageLookupByLibrary.simpleMessage(
+      "此构建不支持连接归属查询。",
+    ),
     "appProxiesEmpty": MessageLookupByLibrary.simpleMessage("暂无本地代理"),
     "appendSystemDns": MessageLookupByLibrary.simpleMessage("追加系统DNS"),
     "application": MessageLookupByLibrary.simpleMessage("应用程序设置"),

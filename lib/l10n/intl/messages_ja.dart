@@ -344,6 +344,38 @@ class MessageLookup extends MessageLookupByLibrary {
     "appAccessControl": MessageLookupByLibrary.simpleMessage("アプリアクセス制御"),
     "appDesc": MessageLookupByLibrary.simpleMessage("アプリ関連設定の処理"),
     "appIconDesign": MessageLookupByLibrary.simpleMessage("アプリアイコンのデザイン"),
+    "appIsolation": MessageLookupByLibrary.simpleMessage("アプリの分離"),
+    "appIsolationApplied": MessageLookupByLibrary.simpleMessage("適用中"),
+    "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("バランス"),
+    "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
+      "特定された禁止アプリを遮断し、Android が所有者を特定できない通信は許可します。",
+    ),
+    "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
+      "所有者の取得でエラーが発生しました。バランスでは特定されたアプリのみ検証され、厳格では不明な通信を遮断します。",
+    ),
+    "appIsolationDesc": MessageLookupByLibrary.simpleMessage(
+      "VPN トンネル内でアプリのアクセスポリシーを再確認します。",
+    ),
+    "appIsolationInactive": MessageLookupByLibrary.simpleMessage(
+      "VPN トンネル起動時に有効になります。",
+    ),
+    "appIsolationLimited": MessageLookupByLibrary.simpleMessage(
+      "この Android バージョンでは /proc/net を使用するため、Android 10 以降より精度が低くなります。",
+    ),
+    "appIsolationOff": MessageLookupByLibrary.simpleMessage("オフ"),
+    "appIsolationOffDesc": MessageLookupByLibrary.simpleMessage(
+      "Android のシステム VPN アプリアルーティングのみ適用されます。",
+    ),
+    "appIsolationSourceDefault": MessageLookupByLibrary.simpleMessage("既定"),
+    "appIsolationSourceProfile": MessageLookupByLibrary.simpleMessage("プロファイル"),
+    "appIsolationSourceUser": MessageLookupByLibrary.simpleMessage("アプリ設定"),
+    "appIsolationStrict": MessageLookupByLibrary.simpleMessage("厳格"),
+    "appIsolationStrictDesc": MessageLookupByLibrary.simpleMessage(
+      "所有者不明の TCP・UDP・ICMP も遮断します。通話、ping、テザリング、仕事用プロファイルに影響する場合があります。",
+    ),
+    "appIsolationUnavailable": MessageLookupByLibrary.simpleMessage(
+      "このビルドでは接続所有者の取得を利用できません。",
+    ),
     "appProxiesEmpty": MessageLookupByLibrary.simpleMessage("ローカルプロキシがありません"),
     "appendSystemDns": MessageLookupByLibrary.simpleMessage("システムDNSを追加"),
     "application": MessageLookupByLibrary.simpleMessage("アプリケーション設定"),

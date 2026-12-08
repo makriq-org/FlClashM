@@ -425,6 +425,44 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIconDesign": MessageLookupByLibrary.simpleMessage(
       "Дизайн значка приложения",
     ),
+    "appIsolation": MessageLookupByLibrary.simpleMessage("Изоляция приложений"),
+    "appIsolationApplied": MessageLookupByLibrary.simpleMessage("Применено"),
+    "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("Базовая"),
+    "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
+      "Отклоняет известные запрещённые приложения; пропускает трафик, владельца которого Android не определил.",
+    ),
+    "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
+      "Определение владельца завершилось ошибкой: в «Базовом» режиме проверяются только опознанные приложения, в «Строгом» неизвестный трафик отклоняется.",
+    ),
+    "appIsolationDesc": MessageLookupByLibrary.simpleMessage(
+      "Повторно проверяет политику доступа приложений внутри VPN-туннеля.",
+    ),
+    "appIsolationInactive": MessageLookupByLibrary.simpleMessage(
+      "Включается при активном VPN-туннеле.",
+    ),
+    "appIsolationLimited": MessageLookupByLibrary.simpleMessage(
+      "На этой версии Android владелец определяется через /proc/net — менее надёжно, чем на Android 10+.",
+    ),
+    "appIsolationOff": MessageLookupByLibrary.simpleMessage("Отключена"),
+    "appIsolationOffDesc": MessageLookupByLibrary.simpleMessage(
+      "Действует только системное разделение приложений Android.",
+    ),
+    "appIsolationSourceDefault": MessageLookupByLibrary.simpleMessage(
+      "по умолчанию",
+    ),
+    "appIsolationSourceProfile": MessageLookupByLibrary.simpleMessage(
+      "профиль",
+    ),
+    "appIsolationSourceUser": MessageLookupByLibrary.simpleMessage(
+      "настройка приложения",
+    ),
+    "appIsolationStrict": MessageLookupByLibrary.simpleMessage("Строгая"),
+    "appIsolationStrictDesc": MessageLookupByLibrary.simpleMessage(
+      "Дополнительно отклоняет TCP, UDP и ICMP с неизвестным владельцем. Может нарушить звонки, ping, раздачу и рабочий профиль.",
+    ),
+    "appIsolationUnavailable": MessageLookupByLibrary.simpleMessage(
+      "Определение владельца соединений недоступно в этой сборке.",
+    ),
     "appProxiesEmpty": MessageLookupByLibrary.simpleMessage(
       "Нет локальных прокси",
     ),

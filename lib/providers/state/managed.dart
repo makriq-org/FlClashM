@@ -69,7 +69,7 @@ Set<String> managedSettings(Ref ref) {
     currentProfileProvider.select((profile) => profile?.headers.specials),
   );
   final declaredAccess = ref.watch(profileDeclaredAccessProvider).value;
-  return {
+  final keys = <String>{
     if (switches != null) ...appSwitchSettings.values,
     ...managedViewKeysOf(view),
     if (specials?.contains('hideip') ?? false) hideIpSetting,
@@ -77,6 +77,10 @@ Set<String> managedSettings(Ref ref) {
     ...ref.watch(managedClashKeysProvider),
     if (declaredAccess != null) accessControlSettingKey,
   };
+  if (!system.isAndroid) {
+    keys.remove('clash.tun.app-isolation');
+  }
+  return keys;
 }
 
 @riverpod

@@ -1232,5 +1232,21 @@
   "updateErrorDownload": "更新をダウンロードできませんでした。",
   "updateErrorVerify": "ダウンロードしたファイルは検証に失敗したため削除されました。",
   "updateErrorInstall": "インストーラーを起動できませんでした。",
-  "vpnPermissionDenied": "VPN へのアクセスが許可されませんでした。VPN を開始し、接続リクエストを許可してください。"
+  "vpnPermissionDenied": "VPN へのアクセスが許可されませんでした。VPN を開始し、接続リクエストを許可してください。",
+  "appIsolation": "アプリの分離",
+  "appIsolationDesc": "VPN トンネル内でアプリのアクセスポリシーを再確認します。",
+  "appIsolationOff": "オフ",
+  "appIsolationOffDesc": "Android のシステム VPN アプリアルーティングのみ適用されます。",
+  "appIsolationBalanced": "バランス",
+  "appIsolationBalancedDesc": "特定された禁止アプリを遮断し、Android が所有者を特定できない通信は許可します。",
+  "appIsolationStrict": "厳格",
+  "appIsolationStrictDesc": "所有者不明の TCP・UDP・ICMP も遮断します。通話、ping、テザリング、仕事用プロファイルに影響する場合があります。",
+  "appIsolationApplied": "適用中",
+  "appIsolationSourceDefault": "既定",
+  "appIsolationSourceProfile": "プロファイル",
+  "appIsolationSourceUser": "アプリ設定",
+  "appIsolationInactive": "VPN トンネル起動時に有効になります。",
+  "appIsolationLimited": "この Android バージョンでは /proc/net を使用するため、Android 10 以降より精度が低くなります。",
+  "appIsolationDegraded": "所有者の取得でエラーが発生しました。バランスでは特定されたアプリのみ検証され、厳格では不明な通信を遮断します。",
+  "appIsolationUnavailable": "このビルドでは接続所有者の取得を利用できません。"
 }

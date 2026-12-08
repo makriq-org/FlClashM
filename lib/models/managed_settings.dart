@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import '../enum/enum.dart';
 import 'clash_config.dart';
 import 'provider_headers.dart';
 
@@ -52,6 +55,7 @@ const managedClashKeys = {
   'tun.stack',
   'tun.route-address',
   'tun.route-exclude-address',
+  'tun.app-isolation',
 };
 
 String clashSettingKey(String yamlKey) => 'clash.$yamlKey';
@@ -83,6 +87,7 @@ const generalPageKeys = {
 
 const networkPageKeys = {
   'clash.tun.stack',
+  'clash.tun.app-isolation',
   'clash.interface-name',
   'clash.disable-keep-alive',
   'clash.keep-alive-idle',
@@ -210,4 +215,44 @@ PatchClashConfig keepOwnedSettings(
     };
   }
   return next;
+}
+
+/// Parsed `appIsolation` block from Go's Android VPN options.
+class AppliedAppIsolation {
+  const AppliedAppIsolation({
+    required this.mode,
+    required this.source,
+    required this.status,
+    required this.detail,
+    this.profileId,
+  });
+
+  final AppIsolationMode? mode;
+  final String source;
+  final String status;
+  final String detail;
+  final String? profileId;
+
+  static AppliedAppIsolation? parse(String raw) {
+    try {
+      final options = jsonDecode(raw) as Map<String, dynamic>;
+      final value = options['appIsolation'];
+      if (value is! Map) {
+        return null;
+      }
+      final mode = value['mode'];
+      final profileId = value['profileId'];
+      return AppliedAppIsolation(
+        profileId: profileId is String ? profileId : null,
+        mode: mode is String ? AppIsolationMode.values.asNameMap()[mode] : null,
+        source: value['source'] is String
+            ? value['source'] as String
+            : 'default',
+        status: value['status'] is String ? value['status'] as String : '',
+        detail: value['detail'] is String ? value['detail'] as String : '',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 }

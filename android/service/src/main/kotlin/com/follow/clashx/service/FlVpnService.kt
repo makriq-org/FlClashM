@@ -209,11 +209,13 @@ class FlVpnService : VpnService(), BackendForegroundResource {
                 // threw: the unwind's ACTION_STOP → handleStop early-returns
                 // (runTime==0 && !tunActive) without ever reaching releaseWakeLock().
                 acquireWakeLock()
+                val ownerResolver = ConnectionOwnerResolver(this)
                 fdHandedToCore = true
 
                 val started = com.follow.clashx.core.Core.startTun(
                     fd = fd,
                     protect = { fdToProtect -> protect(fdToProtect) },
+                    connectionOwner = ownerResolver::resolve,
                     resolverProcess = { protocol, source, target, uid ->
                         val resolvedUid = if (uid > 0) uid else {
                             // getConnectionOwnerUid is API 29+; on older devices the call

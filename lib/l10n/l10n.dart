@@ -10792,6 +10792,161 @@ class AppLocalizations {
       args: [],
     );
   }
+
+  /// `App isolation`
+  String get appIsolation {
+    return Intl.message(
+      'App isolation',
+      name: 'appIsolation',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Re-checks the app access policy inside the VPN tunnel.`
+  String get appIsolationDesc {
+    return Intl.message(
+      'Re-checks the app access policy inside the VPN tunnel.',
+      name: 'appIsolationDesc',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Off`
+  String get appIsolationOff {
+    return Intl.message('Off', name: 'appIsolationOff', desc: '', args: []);
+  }
+
+  /// `Only Android's system VPN app routing applies.`
+  String get appIsolationOffDesc {
+    return Intl.message(
+      'Only Android\'s system VPN app routing applies.',
+      name: 'appIsolationOffDesc',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Balanced`
+  String get appIsolationBalanced {
+    return Intl.message(
+      'Balanced',
+      name: 'appIsolationBalanced',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Blocks known disallowed apps; allows flows whose owner Android cannot identify.`
+  String get appIsolationBalancedDesc {
+    return Intl.message(
+      'Blocks known disallowed apps; allows flows whose owner Android cannot identify.',
+      name: 'appIsolationBalancedDesc',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Strict`
+  String get appIsolationStrict {
+    return Intl.message(
+      'Strict',
+      name: 'appIsolationStrict',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Also blocks TCP, UDP, and ICMP whose owner is unknown. May affect calls, ping, tethering, or work profile apps.`
+  String get appIsolationStrictDesc {
+    return Intl.message(
+      'Also blocks TCP, UDP, and ICMP whose owner is unknown. May affect calls, ping, tethering, or work profile apps.',
+      name: 'appIsolationStrictDesc',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Applied`
+  String get appIsolationApplied {
+    return Intl.message(
+      'Applied',
+      name: 'appIsolationApplied',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `default`
+  String get appIsolationSourceDefault {
+    return Intl.message(
+      'default',
+      name: 'appIsolationSourceDefault',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `profile`
+  String get appIsolationSourceProfile {
+    return Intl.message(
+      'profile',
+      name: 'appIsolationSourceProfile',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `app setting`
+  String get appIsolationSourceUser {
+    return Intl.message(
+      'app setting',
+      name: 'appIsolationSourceUser',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Starts when the VPN tunnel is active.`
+  String get appIsolationInactive {
+    return Intl.message(
+      'Starts when the VPN tunnel is active.',
+      name: 'appIsolationInactive',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `This Android version uses /proc/net for owner lookup, which is less reliable than Android 10+.`
+  String get appIsolationLimited {
+    return Intl.message(
+      'This Android version uses /proc/net for owner lookup, which is less reliable than Android 10+.',
+      name: 'appIsolationLimited',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Owner lookup reported an error; only identified apps can be checked in Balanced mode, while Strict rejects unknown traffic.`
+  String get appIsolationDegraded {
+    return Intl.message(
+      'Owner lookup reported an error; only identified apps can be checked in Balanced mode, while Strict rejects unknown traffic.',
+      name: 'appIsolationDegraded',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Owner lookup is unavailable on this build.`
+  String get appIsolationUnavailable {
+    return Intl.message(
+      'Owner lookup is unavailable on this build.',
+      name: 'appIsolationUnavailable',
+      desc: '',
+      args: [],
+    );
+  }
 }
 
 class AppLocalizationDelegate extends LocalizationsDelegate<AppLocalizations> {

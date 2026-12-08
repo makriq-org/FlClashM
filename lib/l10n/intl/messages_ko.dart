@@ -320,6 +320,38 @@ class MessageLookup extends MessageLookupByLibrary {
     "app": MessageLookupByLibrary.simpleMessage("앱"),
     "appAccessControl": MessageLookupByLibrary.simpleMessage("앱 접근 제어"),
     "appIconDesign": MessageLookupByLibrary.simpleMessage("앱 아이콘 디자인"),
+    "appIsolation": MessageLookupByLibrary.simpleMessage("앱 격리"),
+    "appIsolationApplied": MessageLookupByLibrary.simpleMessage("적용됨"),
+    "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("균형"),
+    "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
+      "식별된 차단 앱만 막고, Android가 소유자를 알 수 없는 트래픽은 허용합니다.",
+    ),
+    "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
+      "소유자 조회 중 오류가 발생했습니다. 균형에서는 식별된 앱만 검사하며 엄격에서는 미확인 트래픽을 차단합니다.",
+    ),
+    "appIsolationDesc": MessageLookupByLibrary.simpleMessage(
+      "VPN 터널 내부에서 앱 접근 정책을 다시 확인합니다.",
+    ),
+    "appIsolationInactive": MessageLookupByLibrary.simpleMessage(
+      "VPN 터널이 실행될 때 활성화됩니다.",
+    ),
+    "appIsolationLimited": MessageLookupByLibrary.simpleMessage(
+      "이 Android 버전은 /proc/net을 사용하므로 Android 10+보다 정확도가 낮습니다.",
+    ),
+    "appIsolationOff": MessageLookupByLibrary.simpleMessage("끄기"),
+    "appIsolationOffDesc": MessageLookupByLibrary.simpleMessage(
+      "Android 시스템 VPN 앱 라우팅만 적용됩니다.",
+    ),
+    "appIsolationSourceDefault": MessageLookupByLibrary.simpleMessage("기본값"),
+    "appIsolationSourceProfile": MessageLookupByLibrary.simpleMessage("프로필"),
+    "appIsolationSourceUser": MessageLookupByLibrary.simpleMessage("앱 설정"),
+    "appIsolationStrict": MessageLookupByLibrary.simpleMessage("엄격"),
+    "appIsolationStrictDesc": MessageLookupByLibrary.simpleMessage(
+      "소유자를 알 수 없는 TCP, UDP, ICMP도 차단합니다. 통화, ping, 테더링, 직장 프로필에 영향을 줄 수 있습니다.",
+    ),
+    "appIsolationUnavailable": MessageLookupByLibrary.simpleMessage(
+      "이 빌드에서는 연결 소유자 조회를 사용할 수 없습니다.",
+    ),
     "appProxiesEmpty": MessageLookupByLibrary.simpleMessage("로컬 프록시 없음"),
     "appendSystemDns": MessageLookupByLibrary.simpleMessage("시스템 DNS 추가"),
     "applied": MessageLookupByLibrary.simpleMessage("적용했습니다"),

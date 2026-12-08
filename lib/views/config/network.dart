@@ -1,8 +1,10 @@
 import 'dart:io';
 
+import 'package:flclashx/clash/clash.dart';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/features/form/form.dart';
+import 'package:flclashx/l10n/l10n.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/providers/config.dart';
 import 'package:flclashx/providers/providers.dart';
@@ -185,6 +187,130 @@ class DNSHijackingItem extends ConsumerWidget {
       title: (l) => l.dnsHijacking,
       select: (state) => state.dnsHijacking,
       update: (state, value) => state.copyWith(dnsHijacking: value),
+    );
+  }
+}
+
+const appIsolationSettingKey = 'clash.tun.app-isolation';
+
+String _appIsolationLabel(AppLocalizations l, AppIsolationMode mode) =>
+    switch (mode) {
+      AppIsolationMode.off => l.appIsolationOff,
+      AppIsolationMode.balanced => l.appIsolationBalanced,
+      AppIsolationMode.strict => l.appIsolationStrict,
+    };
+
+String _sourceLabel(AppLocalizations l, String source) => switch (source) {
+  'profile' => l.appIsolationSourceProfile,
+  'user' => l.appIsolationSourceUser,
+  _ => l.appIsolationSourceDefault,
+};
+
+/// Reads the compiled and active isolation state from Go whenever settings,
+/// profile, ownership, or VPN run state changes (no background polling timer).
+final appliedAppIsolationProvider =
+    FutureProvider.autoDispose<AppliedAppIsolation?>((ref) async {
+      ref
+        ..watch(isStartProvider)
+        ..watch(currentProfileProvider.select(profileSettingsSourceOf))
+        ..watch(settingLockedProvider(appIsolationSettingKey))
+        ..watch(
+          patchClashConfigProvider.select((state) => state.tun.appIsolation),
+        );
+      final raw = await (clashLib?.readAndroidVpnOptions() ?? Future.value(''));
+      return AppliedAppIsolation.parse(raw);
+    });
+
+final appIsolationViewProvider = Provider.autoDispose<AppIsolationMode>((ref) {
+  final locked = ref.watch(settingLockedProvider(appIsolationSettingKey));
+  final local =
+      ref.watch(
+        patchClashConfigProvider.select((state) => state.tun.appIsolation),
+      ) ??
+      AppIsolationMode.balanced;
+  if (!locked) {
+    return local;
+  }
+  final profileId = ref.watch(
+    currentProfileProvider.select((profile) => profile?.id),
+  );
+  final applied = ref.watch(appliedAppIsolationProvider).value;
+  if (applied != null &&
+      applied.profileId == profileId &&
+      applied.mode != null) {
+    return applied.mode!;
+  }
+  return local;
+});
+
+class AppIsolationItem extends ConsumerWidget {
+  const AppIsolationItem({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final appLocalizations = context.appLocalizations;
+    final displayed = ref.watch(appIsolationViewProvider);
+    return ManagedSetting(
+      settingKey: appIsolationSettingKey,
+      onTakenOver: () => ref
+          .read(patchClashConfigProvider.notifier)
+          .update((state) => state.copyWith.tun(appIsolation: displayed)),
+      child: ConfigOptionsItem<AppIsolationMode>(
+        title: (l) => l.appIsolation,
+        options: AppIsolationMode.values,
+        textBuilder: (mode) => _appIsolationLabel(appLocalizations, mode),
+        selector: appIsolationViewProvider,
+        onChanged: _tunWriter(
+          (state, value) => state.copyWith.tun(appIsolation: value),
+        ),
+      ),
+    );
+  }
+}
+
+class AppIsolationStatus extends ConsumerWidget {
+  const AppIsolationStatus({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final status = ref.watch(appliedAppIsolationProvider).value;
+    if (status == null) {
+      return const SizedBox.shrink();
+    }
+    final appLocalizations = context.appLocalizations;
+    final warning =
+        status.status == 'unavailable' ||
+        status.status == 'degraded' ||
+        status.status == 'limited';
+    final appliedLine =
+        '${appLocalizations.appIsolationApplied}: '
+        '${_appIsolationLabel(appLocalizations, status.mode ?? AppIsolationMode.balanced)} '
+        '(${_sourceLabel(appLocalizations, status.source)})';
+    final lines = <String>[
+      if (status.status != 'inactive') appliedLine,
+      if (status.status == 'limited') appLocalizations.appIsolationLimited,
+      if (status.status == 'degraded')
+        [
+          appLocalizations.appIsolationDegraded,
+          if (status.detail.isNotEmpty) status.detail,
+        ].join(' '),
+      if (status.status == 'unavailable')
+        [
+          appLocalizations.appIsolationUnavailable,
+          if (status.detail.isNotEmpty) status.detail,
+        ].join(' '),
+      if (status.status == 'inactive') appLocalizations.appIsolationInactive,
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Text(
+        lines.join('\n'),
+        style: warning
+            ? context.listCaptionStyle.copyWith(
+                color: context.colorScheme.error,
+              )
+            : context.listCaptionStyle,
+      ),
     );
   }
 }
@@ -569,6 +695,17 @@ class VpnSections extends ConsumerWidget {
             appLocalizations.ipv6InboundDesc,
           ].join('\n'),
         ),
+        generateSection(
+          title: appLocalizations.appIsolation,
+          items: const [AppIsolationItem()],
+          footer: [
+            appLocalizations.appIsolationDesc,
+            '${appLocalizations.appIsolationOff}: ${appLocalizations.appIsolationOffDesc}',
+            '${appLocalizations.appIsolationBalanced}: ${appLocalizations.appIsolationBalancedDesc}',
+            '${appLocalizations.appIsolationStrict}: ${appLocalizations.appIsolationStrictDesc}',
+          ].join('\n'),
+        ),
+        const AppIsolationStatus(),
       ],
     );
   }

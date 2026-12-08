@@ -396,6 +396,44 @@ class MessageLookup extends MessageLookupByLibrary {
     "appIconDesign": MessageLookupByLibrary.simpleMessage(
       "Conception de l’icône de l’app",
     ),
+    "appIsolation": MessageLookupByLibrary.simpleMessage(
+      "Isolation des applications",
+    ),
+    "appIsolationApplied": MessageLookupByLibrary.simpleMessage("Appliqué"),
+    "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("Équilibrée"),
+    "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
+      "Bloque les applications interdites identifiées ; autorise le trafic dont Android ne peut identifier le propriétaire.",
+    ),
+    "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
+      "La recherche du propriétaire a échoué ; en Équilibrée seules les apps identifiées sont vérifiées, en Stricte le trafic inconnu est rejeté.",
+    ),
+    "appIsolationDesc": MessageLookupByLibrary.simpleMessage(
+      "Vérifie à nouveau la politique d\'accès des applications dans le tunnel VPN.",
+    ),
+    "appIsolationInactive": MessageLookupByLibrary.simpleMessage(
+      "Actif lorsque le tunnel VPN fonctionne.",
+    ),
+    "appIsolationLimited": MessageLookupByLibrary.simpleMessage(
+      "Cette version d\'Android utilise /proc/net pour identifier le propriétaire, moins fiable qu\'Android 10+.",
+    ),
+    "appIsolationOff": MessageLookupByLibrary.simpleMessage("Désactivée"),
+    "appIsolationOffDesc": MessageLookupByLibrary.simpleMessage(
+      "Seul le routage VPN par application d\'Android s\'applique.",
+    ),
+    "appIsolationSourceDefault": MessageLookupByLibrary.simpleMessage(
+      "par défaut",
+    ),
+    "appIsolationSourceProfile": MessageLookupByLibrary.simpleMessage("profil"),
+    "appIsolationSourceUser": MessageLookupByLibrary.simpleMessage(
+      "réglage de l\'app",
+    ),
+    "appIsolationStrict": MessageLookupByLibrary.simpleMessage("Stricte"),
+    "appIsolationStrictDesc": MessageLookupByLibrary.simpleMessage(
+      "Bloque aussi TCP, UDP et ICMP de propriétaire inconnu. Peut perturber les appels, le ping, le partage de connexion ou le profil professionnel.",
+    ),
+    "appIsolationUnavailable": MessageLookupByLibrary.simpleMessage(
+      "L\'identification du propriétaire de connexion n\'est pas disponible dans cette version.",
+    ),
     "appProxiesEmpty": MessageLookupByLibrary.simpleMessage(
       "Aucun proxy local",
     ),
