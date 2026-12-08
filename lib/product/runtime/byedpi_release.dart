@@ -1,4 +1,4 @@
-const byedpiPinnedCommit = 'e2684772fbda45f2ff4fc220922a010370534216';
+const byedpiPinnedCommit = '97bdf6b4735ae0d004bed76aee4af0372cd55ab7';
 const byedpiPinnedReleaseTag = 'git-$byedpiPinnedCommit';
 const byedpiSourceRepository = 'https://github.com/hufrea/byedpi.git';
 const byedpiBundledAssetRoot = 'assets/runtimes/byedpi/android';
