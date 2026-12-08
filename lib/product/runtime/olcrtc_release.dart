@@ -1,4 +1,4 @@
-const olcRtcPinnedCommit = '2a5153529b0496fe8b42929c56f8cb2e7d36c917';
+const olcRtcPinnedCommit = '353c5eb0ea1f6f09e778c2a303ff13a3ad0998e3';
 const olcRtcPinnedReleaseTag = 'git-$olcRtcPinnedCommit';
 const olcRtcPinnedGoVersion = 'go1.27.3';
 const olcRtcPinnedNdkVersion = '28.0.13004108';
