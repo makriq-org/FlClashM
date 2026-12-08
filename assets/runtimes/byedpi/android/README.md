@@ -9,7 +9,7 @@ Flutter does not bundle or download another copy.
 The list was copied from `romanvht/ByeByeDPI` under GPL-3.0, from
 `app/src/main/assets/proxytest_strategies.list`.
 
-Strategy source commit: `ee87264e3bab779d3c23e41e11c45d5f8189faec`
+Strategy source commit: `e0061427e7d1fea14b4178c908c5f8c2d60d8b3f`
 
 Renovate tracks the source repository's `master` branch through this commit.
 Its PR updates the reference only: before merging, copy the strategy file from
