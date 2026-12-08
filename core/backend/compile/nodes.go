@@ -280,6 +280,13 @@ func nodeChecks(raw Object, kind, name string, config Object, testURL string) (O
 	activation["wake"] = wake
 	activation["sleep"] = sleep
 	activation["containing-groups"] = direct
+	selectorGroups, defaultSelectedGroups := selectGroupsForProxy(config, name)
+	if len(selectorGroups) > 0 {
+		activation["selector-groups"] = selectorGroups
+	}
+	if len(defaultSelectedGroups) > 0 {
+		activation["default-selected-groups"] = defaultSelectedGroups
+	}
 	activation["watch-group"] = ""
 	if len(direct) > 0 {
 		activation["watch-group"] = direct[0]
@@ -412,4 +419,41 @@ func groupContainsProxy(config, group Object, name string) bool {
 		}
 	}
 	return false
+}
+
+// selectGroupsForProxy возвращает select-группы, содержащие узел напрямую,
+// и отдельно те из них, где узел стоит первым (выбирается по умолчанию при
+// пустой записи в selectedMap).
+func selectGroupsForProxy(config Object, name string) (selectors, defaults []string) {
+	for _, item := range list(config["proxy-groups"]) {
+		group := object(item)
+		groupName := text(group["name"])
+		if groupName == "" || !strings.EqualFold(strings.TrimSpace(text(group["type"])), "select") {
+			continue
+		}
+		if !groupContainsProxy(config, group, name) {
+			continue
+		}
+		selectors = append(selectors, groupName)
+		if selectGroupDefaultProxy(config, group) == name {
+			defaults = append(defaults, groupName)
+		}
+	}
+	return selectors, defaults
+}
+
+func selectGroupDefaultProxy(config, group Object) string {
+	for _, member := range list(group["proxies"]) {
+		if first := strings.TrimSpace(text(member)); first != "" {
+			return first
+		}
+	}
+	if group["include-all-proxies"] == true {
+		for _, entry := range list(config["proxies"]) {
+			if first := text(object(entry)["name"]); first != "" {
+				return first
+			}
+		}
+	}
+	return ""
 }

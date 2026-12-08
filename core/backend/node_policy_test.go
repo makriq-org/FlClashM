@@ -381,6 +381,120 @@ func TestNodeReserveHeadlessWakeSleepAndRecovery(t *testing.T) {
 		t.Fatal("idle reserve not sleeping", b.Snapshot())
 	}
 }
+func TestSelectedSleepingReserveWakesWithoutPolling(t *testing.T) {
+	// 1. В fallback-группе (без SelectorGroups) выбор в mihomo не обходит
+	// wake.failures, а планировщик не опрашивает ядро каждую секунду.
+	t.Run("fallback respects wake failures and interval", func(t *testing.T) {
+		store := newStore(t)
+		mechanism := newNodeHost()
+		mechanism.groupHealthy = false
+		b := openNodeHost(t, store, mechanism)
+		node := reservePlan()
+		run(t, b, "configure", "apply", nodeInput(node))
+		run(t, b, "start", "start", "")
+		if err := b.ReconcileNodes(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake {
+			t.Fatal("fallback reserve woke on first failure", snapshot)
+		}
+		if delay := b.coordinator.nextNodeDelay(); delay < 29*time.Second {
+			t.Fatalf("sleeping reserve must not busy-poll, delay=%v", delay)
+		}
+		mechanism.mu.Lock()
+		mechanism.selected["Reserve"] = node.Name
+		mechanism.mu.Unlock()
+		// До истечения Wake.Interval узел остаётся спящим.
+		if err := b.ReconcileNodes(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake {
+			t.Fatal("fallback group bypassed wake.interval", snapshot)
+		}
+	})
+
+	// 2. Явный выбор (UI или external-controller PUT /proxies/:group -> proxy.select)
+	// и сброс в select-группе, где узел стоит первым (DefaultSelectedGroups),
+	// будят спящий узел немедленно через trySelection.
+	t.Run("explicit selection and default select wake immediately", func(t *testing.T) {
+		store := newStore(t)
+		mechanism := newNodeHost()
+		mechanism.groupHealthy = true
+		h := newHost()
+		b, err := Open(store, h, selectionHostEngine{hostEngine{h}}, nil, hostPlatform{h}, NodeOptions{
+			Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
+			Now: mechanism.now, ManualTicks: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		node := reservePlan()
+		node.Activation.SelectorGroups = []string{"Main"}
+		node.Activation.DefaultSelectedGroups = []string{"Main"}
+		makeInput := func(selected map[string]string) string {
+			raw, _ := json.Marshal(map[string]any{"nodes": []NodePlan{node}, "selected-map": selected})
+			return string(raw)
+		}
+
+		// Пока выбрано другое прокси, резерв спит.
+		run(t, b, "apply-other", "apply", makeInput(map[string]string{"Main": "DIRECT"}))
+		run(t, b, "start", "start", "")
+		if snapshot := b.Snapshot(); len(snapshot.Nodes) != 1 || snapshot.Nodes[0].Awake {
+			t.Fatal("unselected reserve must start asleep", snapshot)
+		}
+
+		// Явный выбор узла через selected-map будит его мгновенно без reconcile.
+		run(t, b, "select-node", "apply", makeInput(map[string]string{"Main": node.Name}))
+		if snapshot := b.Snapshot(); !snapshot.Nodes[0].Awake {
+			t.Fatal("selected reserve did not wake immediately", snapshot)
+		}
+
+		// Возвращаем выбор на DIRECT и усыпляем узел.
+		run(t, b, "select-direct", "apply", makeInput(map[string]string{"Main": "DIRECT"}))
+		mechanism.mu.Lock()
+		mechanism.selected["Reserve"] = "DIRECT"
+		mechanism.mu.Unlock()
+		mechanism.advance(time.Minute)
+		_ = b.ReconcileNodes(context.Background())
+		mechanism.advance(2 * time.Minute)
+		_ = b.ReconcileNodes(context.Background())
+		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake {
+			t.Fatal("idle reserve did not sleep", snapshot)
+		}
+
+		// Сброс selected-map (DELETE /proxies/Main): узел первый в select-группе
+		// (DefaultSelectedGroups) — снова просыпается немедленно.
+		run(t, b, "reset-main", "apply", makeInput(map[string]string{}))
+		if snapshot := b.Snapshot(); !snapshot.Nodes[0].Awake {
+			t.Fatal("default-selected reserve did not wake on reset", snapshot)
+		}
+	})
+
+	// 3. Страховка на плановом тике: если select-группа выбрала спящий узел
+	// в обход selected-map, reconcileReserve будит его как пользовательский выбор.
+	t.Run("selector group wakes on scheduled reconcile without TestGroup penalty", func(t *testing.T) {
+		store := newStore(t)
+		mechanism := newNodeHost()
+		mechanism.groupHealthy = true
+		b := openNodeHost(t, store, mechanism)
+		node := reservePlan()
+		node.Activation.SelectorGroups = []string{"Main"}
+		run(t, b, "configure", "apply", nodeInput(node))
+		run(t, b, "start", "start", "")
+		mechanism.mu.Lock()
+		mechanism.selected["Main"] = node.Name
+		mechanism.mu.Unlock()
+		if err := b.ReconcileNodes(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if snapshot := b.Snapshot(); !snapshot.Nodes[0].Awake {
+			t.Fatal("selector-chosen reserve did not wake on reconcile", snapshot)
+		}
+	})
+}
+
 func TestNodeWakeCancelledByStop(t *testing.T) {
 	mechanism := newNodeHost()
 	b := openNodeHost(t, newStore(t), mechanism)

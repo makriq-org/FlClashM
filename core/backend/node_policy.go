@@ -110,6 +110,40 @@ func (c *runtimeCoordinator) persistedNodes() map[string]NodePersisted {
 	}
 	return out
 }
+
+// nodeSelectedInMap сообщает, выбран ли узел в selectedMap явно либо стоит
+// первым (по умолчанию) в select-группе без переопределения в selectedMap.
+func nodeSelectedInMap(plan NodePlan, selected map[string]string) bool {
+	for _, name := range selected {
+		if name == plan.Name {
+			return true
+		}
+	}
+	if plan.Activation != nil {
+		for _, group := range plan.Activation.DefaultSelectedGroups {
+			if selected[group] == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *runtimeCoordinator) hasSelectedSleepingNode(plan *RuntimePlan) bool {
+	if c.nodeOptions == nil || plan == nil {
+		return false
+	}
+	var data struct {
+		Selected map[string]string `json:"selected-map"`
+	}
+	_ = json.Unmarshal(plan.Payload(), &data)
+	for _, node := range c.nodes {
+		if !node.awake && node.plan.Activation != nil && node.plan.Activation.Mode == "auto" && nodeSelectedInMap(node.plan, data.Selected) {
+			return true
+		}
+	}
+	return false
+}
 func (c *runtimeCoordinator) prepareNodes(ctx context.Context, plan *RuntimePlan) error {
 	var data struct {
 		Nodes    []NodePlan        `json:"nodes"`
@@ -153,12 +187,8 @@ func (c *runtimeCoordinator) prepareNodes(ctx context.Context, plan *RuntimePlan
 		}
 		n := &nodeRuntime{plan: node.Clone(), observed: "stopped", nextCheck: c.now()}
 		n.awake = node.Activation == nil || node.Activation.Mode != "auto" || persisted[node.ID].Awake
-		if !n.awake {
-			for _, selected := range data.Selected {
-				if selected == node.Name {
-					n.awake = true
-				}
-			}
+		if !n.awake && nodeSelectedInMap(node, data.Selected) {
+			n.awake = true
 		}
 		if node.Type == "byedpi" {
 			var config autoOptions

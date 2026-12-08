@@ -35,10 +35,8 @@ func (c *runtimeCoordinator) tryPreparedTransition(e *execution, previous Docume
 		if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
 			continue
 		}
-		for _, name := range prepared.Selected {
-			if name == node.plan.Name {
-				return false, nil
-			}
+		if nodeSelectedInMap(node.plan, prepared.Selected) {
+			return false, nil
 		}
 	}
 	if !c.nodesExecuting {
@@ -124,11 +122,7 @@ func (c *runtimeCoordinator) trySelection(e *execution, previous Document, next 
 			if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
 				continue
 			}
-			selected := false
-			for _, name := range data.Selected {
-				selected = selected || name == node.plan.Name
-			}
-			if !selected {
+			if !nodeSelectedInMap(node.plan, data.Selected) {
 				continue
 			}
 			if err = c.launchSelectedNode(e.ctx, node); err != nil {

@@ -42,8 +42,10 @@ type NodeActivation struct {
 	Sleep struct {
 		Idle int64 `json:"idle"`
 	} `json:"sleep"`
-	ContainingGroups []string `json:"containing-groups"`
-	WatchGroup       string   `json:"watch-group"`
+	ContainingGroups      []string `json:"containing-groups"`
+	SelectorGroups        []string `json:"selector-groups,omitempty"`
+	DefaultSelectedGroups []string `json:"default-selected-groups,omitempty"`
+	WatchGroup            string   `json:"watch-group"`
 }
 type NodeLaunch struct {
 	Node     NodePlan

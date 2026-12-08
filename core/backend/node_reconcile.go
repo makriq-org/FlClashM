@@ -86,9 +86,47 @@ func (b *Backend) ReconcileNodes(ctx context.Context) error {
 	c.publishNodes(generation)
 	return nil
 }
+
+// selectorSelected сообщает, выбран ли узел в одной из содержащих его
+// select-групп. Автоматические группы (fallback/url-test) сюда не входят,
+// чтобы не обходить счётчик отказов wake.failures.
+func (c *runtimeCoordinator) selectorSelected(ctx context.Context, node *nodeRuntime, activation *NodeActivation) (bool, error) {
+	if len(activation.SelectorGroups) == 0 {
+		return false, nil
+	}
+	selected, err := c.nodeOptions.Inspection.Selected(ctx, activation.SelectorGroups)
+	if err != nil {
+		return false, err
+	}
+	for _, group := range activation.SelectorGroups {
+		if selected[group] == node.plan.Name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (c *runtimeCoordinator) reconcileReserve(ctx context.Context, node *nodeRuntime, generation uint64) error {
 	activation := node.plan.Activation
 	now := c.now()
+	if !node.awake {
+		selected, selErr := c.selectorSelected(ctx, node, activation)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if selErr == nil && selected {
+			// Ручной выбор в select-группе: намерение пользователя будит узел
+			// без гейта TestGroup и 5-минутного штрафа retryUntil.
+			return c.nodeOperation(ctx, node.plan.ID, "node.wake", func(operation context.Context) error {
+				if err := c.launchSelectedNode(operation, node); err != nil {
+					return err
+				}
+				node.failures = 0
+				node.timeIdle = time.Time{}
+				return c.commitNodeState(generation)
+			})
+		}
+	}
 	if now.Before(node.retryUntil) {
 		return nil
 	}
