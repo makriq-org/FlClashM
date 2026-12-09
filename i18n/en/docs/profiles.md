@@ -479,6 +479,25 @@ tun:
 
 While the VPN runs, the UI shows rules from the last successful tunnel creation. Reloading mihomo alone does not change them. If the snapshot is unavailable, the UI explicitly shows the profile declaration instead of confirmed state.
 
+## 🛡️ In-tunnel app isolation
+
+Android's `VpnService` app routing is the first boundary. `tun.app-isolation` adds a second check inside the client by resolving the socket owner's UID and shared packages against the active VPN app access policy.
+
+```yaml
+tun:
+  app-isolation: balanced
+```
+
+| Value | Behavior |
+|---|---|
+| `off` | Only Android's system VPN app routing applies. |
+| `balanced` (default) | Rejects known disallowed apps and allows flows whose owner Android cannot identify (including ICMP, tethering, and work-profile traffic). When no user or profile app access rules are active, the check takes a zero-cost fast path. |
+| `strict` | Also rejects TCP, UDP, and ICMP whose owner is unknown. May affect calls, ping, VPN tethering, and work-profile apps. |
+
+Precedence: the profile value applies until you take the setting over in the app or enable network setting overrides. Without a profile value the local setting applies, and without either the default is `balanced`. An invalid active value fails compilation on Android without modifying the source YAML.
+
+The check runs before DNS hijack and routing across `system`, `mixed`, and `gVisor` stacks. Ownership uses Android's connection-owner API on Android 10+ or `/proc/net` on older versions, inspects all packages sharing a UID, caches UDP decisions briefly, and exempts critical OS services.
+
 <a id="headers"></a>
 
 ## 🎨 Subscription headers

@@ -1282,5 +1282,21 @@
   "updateErrorDownload": "The update could not be downloaded.",
   "updateErrorVerify": "The downloaded file failed verification and was removed.",
   "updateErrorInstall": "The installer could not be started.",
-  "vpnPermissionDenied": "VPN access was not granted. Start the VPN and allow the connection request."
+  "vpnPermissionDenied": "VPN access was not granted. Start the VPN and allow the connection request.",
+  "appIsolation": "App isolation",
+  "appIsolationDesc": "Re-checks the app access policy inside the VPN tunnel.",
+  "appIsolationOff": "Off",
+  "appIsolationOffDesc": "Only Android's system VPN app routing applies.",
+  "appIsolationBalanced": "Balanced",
+  "appIsolationBalancedDesc": "Blocks known disallowed apps; allows flows whose owner Android cannot identify.",
+  "appIsolationStrict": "Strict",
+  "appIsolationStrictDesc": "Also blocks TCP, UDP, and ICMP whose owner is unknown. May affect calls, ping, tethering, or work profile apps.",
+  "appIsolationApplied": "Applied",
+  "appIsolationSourceDefault": "default",
+  "appIsolationSourceProfile": "profile",
+  "appIsolationSourceUser": "app setting",
+  "appIsolationInactive": "Starts when the VPN tunnel is active.",
+  "appIsolationLimited": "This Android version uses /proc/net for owner lookup, which is less reliable than Android 10+.",
+  "appIsolationDegraded": "Owner lookup reported an error; only identified apps can be checked in Balanced mode, while Strict rejects unknown traffic.",
+  "appIsolationUnavailable": "Owner lookup is unavailable on this build."
 }

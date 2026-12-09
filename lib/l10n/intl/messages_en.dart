@@ -414,6 +414,44 @@ class MessageLookup extends MessageLookupByLibrary {
       "Processing app related settings",
     ),
     "appIconDesign": MessageLookupByLibrary.simpleMessage("App icon design"),
+    "appIsolation": MessageLookupByLibrary.simpleMessage("App isolation"),
+    "appIsolationApplied": MessageLookupByLibrary.simpleMessage("Applied"),
+    "appIsolationBalanced": MessageLookupByLibrary.simpleMessage("Balanced"),
+    "appIsolationBalancedDesc": MessageLookupByLibrary.simpleMessage(
+      "Blocks known disallowed apps; allows flows whose owner Android cannot identify.",
+    ),
+    "appIsolationDegraded": MessageLookupByLibrary.simpleMessage(
+      "Owner lookup reported an error; only identified apps can be checked in Balanced mode, while Strict rejects unknown traffic.",
+    ),
+    "appIsolationDesc": MessageLookupByLibrary.simpleMessage(
+      "Re-checks the app access policy inside the VPN tunnel.",
+    ),
+    "appIsolationInactive": MessageLookupByLibrary.simpleMessage(
+      "Starts when the VPN tunnel is active.",
+    ),
+    "appIsolationLimited": MessageLookupByLibrary.simpleMessage(
+      "This Android version uses /proc/net for owner lookup, which is less reliable than Android 10+.",
+    ),
+    "appIsolationOff": MessageLookupByLibrary.simpleMessage("Off"),
+    "appIsolationOffDesc": MessageLookupByLibrary.simpleMessage(
+      "Only Android\'s system VPN app routing applies.",
+    ),
+    "appIsolationSourceDefault": MessageLookupByLibrary.simpleMessage(
+      "default",
+    ),
+    "appIsolationSourceProfile": MessageLookupByLibrary.simpleMessage(
+      "profile",
+    ),
+    "appIsolationSourceUser": MessageLookupByLibrary.simpleMessage(
+      "app setting",
+    ),
+    "appIsolationStrict": MessageLookupByLibrary.simpleMessage("Strict"),
+    "appIsolationStrictDesc": MessageLookupByLibrary.simpleMessage(
+      "Also blocks TCP, UDP, and ICMP whose owner is unknown. May affect calls, ping, tethering, or work profile apps.",
+    ),
+    "appIsolationUnavailable": MessageLookupByLibrary.simpleMessage(
+      "Owner lookup is unavailable on this build.",
+    ),
     "appProxiesEmpty": MessageLookupByLibrary.simpleMessage("No local proxies"),
     "appendSystemDns": MessageLookupByLibrary.simpleMessage(
       "Append system DNS",

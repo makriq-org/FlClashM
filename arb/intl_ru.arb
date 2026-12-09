@@ -1283,5 +1283,21 @@
   "updateErrorDownload": "Не удалось скачать обновление.",
   "updateErrorVerify": "Скачанный файл не прошёл проверку и удалён.",
   "updateErrorInstall": "Не удалось запустить установщик.",
-  "vpnPermissionDenied": "Доступ к VPN не выдан. Запустите VPN и разрешите подключение."
+  "vpnPermissionDenied": "Доступ к VPN не выдан. Запустите VPN и разрешите подключение.",
+  "appIsolation": "Изоляция приложений",
+  "appIsolationDesc": "Повторно проверяет политику доступа приложений внутри VPN-туннеля.",
+  "appIsolationOff": "Отключена",
+  "appIsolationOffDesc": "Действует только системное разделение приложений Android.",
+  "appIsolationBalanced": "Базовая",
+  "appIsolationBalancedDesc": "Отклоняет известные запрещённые приложения; пропускает трафик, владельца которого Android не определил.",
+  "appIsolationStrict": "Строгая",
+  "appIsolationStrictDesc": "Дополнительно отклоняет TCP, UDP и ICMP с неизвестным владельцем. Может нарушить звонки, ping, раздачу и рабочий профиль.",
+  "appIsolationApplied": "Применено",
+  "appIsolationSourceDefault": "по умолчанию",
+  "appIsolationSourceProfile": "профиль",
+  "appIsolationSourceUser": "настройка приложения",
+  "appIsolationInactive": "Включается при активном VPN-туннеле.",
+  "appIsolationLimited": "На этой версии Android владелец определяется через /proc/net — менее надёжно, чем на Android 10+.",
+  "appIsolationDegraded": "Определение владельца завершилось ошибкой: в «Базовом» режиме проверяются только опознанные приложения, в «Строгом» неизвестный трафик отклоняется.",
+  "appIsolationUnavailable": "Определение владельца соединений недоступно в этой сборке."
 }

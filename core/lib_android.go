@@ -5,6 +5,7 @@ package main
 import "C"
 import (
 	"context"
+	"core/isolation"
 	"core/platform"
 	"core/state"
 	t "core/tun"
@@ -16,8 +17,10 @@ import (
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/log"
+	M "github.com/metacubex/sing/common/metadata"
 	"golang.org/x/sync/semaphore"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,26 +34,38 @@ type TunHandler struct {
 	listener *sing_tun.Listener
 	callback unsafe.Pointer
 
-	limit  *semaphore.Weighted
-	closed atomic.Bool
+	// limit guards handleProtect/handleResolveProcess; ownerLimit is separate
+	// so bursts of connection-owner lookups can never starve VpnService.protect.
+	limit      *semaphore.Weighted
+	ownerLimit *semaphore.Weighted
+	packets    *isolation.PacketQueue
+	closed     atomic.Bool
 }
 
 func (t *TunHandler) close() {
 	t.closed.Store(true)
 	activeTunHandler.CompareAndSwap(t, nil)
-	// Bound the drain. handleProtect/handleResolveProcess hold this semaphore while
-	// calling into the JVM (Binder), which can wedge under system pressure; close()
-	// runs under tunLock, so an unbounded Acquire here would block stop AND the next
-	// start/getRunTime forever. On timeout, skip releaseObject and leak the callback
-	// global ref rather than risk a use-after-free on an in-flight Protect call.
-	// Only Release what was actually acquired (a deferred Release after a failed
-	// Acquire would drive the semaphore negative and panic).
+	if t.packets != nil {
+		t.packets.Close()
+	}
+	// Bound the drain. handleProtect/handleResolveProcess/resolveOwner hold these
+	// semaphores while calling into the JVM (Binder), which can wedge under system
+	// pressure; close() runs under tunLock, so an unbounded Acquire here would
+	// block stop AND the next start/getRunTime forever. On timeout, skip
+	// releaseObject and leak the callback global ref rather than risk a
+	// use-after-free on an in-flight JNI call.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	drained := t.limit.Acquire(ctx, 4) == nil
-	if drained {
+	drainedLimit := t.limit.Acquire(ctx, 4) == nil
+	if drainedLimit {
 		defer t.limit.Release(4)
-	} else {
+	}
+	drainedOwner := t.ownerLimit == nil || t.ownerLimit.Acquire(ctx, 4) == nil
+	if drainedOwner && t.ownerLimit != nil {
+		defer t.ownerLimit.Release(4)
+	}
+	drained := drainedLimit && drainedOwner
+	if !drained {
 		log.Warnln("TunHandler.close: drain timed out, leaking callback global ref to avoid use-after-free")
 	}
 	// Capture and clear the listener BEFORE closing it. On the drain-timeout path
@@ -108,6 +123,100 @@ func (t *TunHandler) handleResolveProcess(source, target net.Addr) string {
 	return ResolveProcess(t.callback, protocol, source.String(), target.String(), uid)
 }
 
+type tunOwnerResolver struct{ handler *TunHandler }
+
+func (r tunOwnerResolver) Resolve(protocol string, source, destination netip.AddrPort) (isolation.Owner, error) {
+	handler := r.handler
+	if handler == nil {
+		return isolation.Owner{}, errors.New("tun owner resolver is not running")
+	}
+	return handler.resolveOwner(protocol, source, destination)
+}
+
+func (t *TunHandler) resolveOwner(protocol string, source, destination netip.AddrPort) (isolation.Owner, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := t.ownerLimit.Acquire(ctx, 1); err != nil {
+		return isolation.Owner{}, err
+	}
+	defer t.ownerLimit.Release(1)
+	if t.closed.Load() {
+		return isolation.Owner{}, errors.New("tun is stopping")
+	}
+	ipProtocol := 0
+	switch protocol {
+	case "tcp":
+		ipProtocol = syscall.IPPROTO_TCP
+	case "udp":
+		ipProtocol = syscall.IPPROTO_UDP
+	default:
+		return isolation.Owner{}, nil
+	}
+	uid := -1
+	if version.Load() < 29 {
+		var err error
+		uid, err = platform.SocketOwnerFromProcFS(protocol, source, destination)
+		if err != nil {
+			return isolation.Owner{}, err
+		}
+		if uid < 0 {
+			return isolation.Owner{}, nil
+		}
+	}
+	raw := ResolveOwner(t.callback, ipProtocol, source.String(), destination.String(), uid)
+	if raw == "" {
+		return isolation.Owner{}, errors.New("connection owner lookup is unavailable")
+	}
+	return parseOwnerAnswer(raw)
+}
+
+func isolationCapability() string {
+	callbacksMu.RLock()
+	available := globalCallbacks.resolveOwnerFunc != nil
+	callbacksMu.RUnlock()
+	if !available {
+		return "none"
+	}
+	if version.Load() < 29 {
+		return "procfs"
+	}
+	return "android"
+}
+
+func clearIsolationGuard() {
+	activeIsolationGuard.Store(nil)
+}
+
+func checkIsolation(protocol string, source, destination M.Socksaddr) bool {
+	guard := activeIsolationGuard.Load()
+	if guard == nil {
+		return true
+	}
+	return guard.Check(protocol, source.AddrPort(), destination.AddrPort())
+}
+
+// schedulePacketIsolation checks cached / no-op UDP decisions synchronously on
+// the fast path and offloads only cache misses to the bounded PacketQueue.
+func schedulePacketIsolation(ctx context.Context, source, destination M.Socksaddr, complete func(bool)) {
+	guard := activeIsolationGuard.Load()
+	if guard == nil {
+		complete(ctx.Err() == nil)
+		return
+	}
+	if allowed, decided := guard.FastCheckUDP(source.AddrPort(), destination.AddrPort()); decided {
+		complete(allowed && ctx.Err() == nil)
+		return
+	}
+	handler := activeTunHandler.Load()
+	if handler == nil || !handler.packets.Submit(source.Port, func(open bool) {
+		allow := open && !handler.closed.Load() && ctx.Err() == nil &&
+			guard.Check("udp", source.AddrPort(), destination.AddrPort())
+		complete(allow && activeIsolationGuard.Load() == guard && !handler.closed.Load() && ctx.Err() == nil)
+	}) {
+		complete(false)
+	}
+}
+
 var (
 	activeTunHandler atomic.Pointer[TunHandler]
 	installTunHooks  sync.Once
@@ -126,6 +235,7 @@ func handleStopTun() {
 		tunHandler.close()
 		tunHandler = nil
 	}
+	clearIsolationGuard()
 }
 
 func handleStartTun(fd int, callback unsafe.Pointer) bool {
@@ -136,13 +246,21 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 	previous := tunHandler
 	tunHandler = nil
 	if fd != 0 {
-		tunHandler = &TunHandler{callback: callback, limit: semaphore.NewWeighted(4)}
+		tunHandler = &TunHandler{
+			callback:   callback,
+			limit:      semaphore.NewWeighted(4),
+			ownerLimit: semaphore.NewWeighted(4),
+			packets:    isolation.NewPacketQueue(),
+		}
 		// Android routes already exist: publish protection before waiting for
 		// config or draining the previous JNI callback generation.
 		initTunHook()
 	}
 	if previous != nil {
 		previous.close()
+	}
+	if fd == 0 {
+		clearIsolationGuard()
 	}
 	runLock.Lock()
 	if currentConfig == nil {
@@ -160,10 +278,16 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 		} else if callback != nil {
 			releaseObject(callback)
 		}
+		clearIsolationGuard()
 		return false
 	}
 	tunCfg := currentConfig.General.Tun
 	ipv6Address := state.GetIpv6Address()
+	if fd != 0 {
+		guard := isolation.NewGuard(isolationPolicy(), tunOwnerResolver{handler: tunHandler})
+		guard.SetCapability(isolationCapability())
+		activeIsolationGuard.Store(guard)
+	}
 	runLock.Unlock()
 	// Android 10 and earlier reject SO_BINDTODEVICE for an unprivileged app.
 	// The system and mixed stacks require it to route TCP back into the TUN.
@@ -183,6 +307,7 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 			// number sing-tun may have already closed/reused. (A rare pre-wrap sing-tun
 			// failure would leak this one fd; accepted over a double-close.)
 			removeTunHook()
+			clearIsolationGuard()
 			if tunHandler != nil {
 				tunHandler.close()
 				tunHandler = nil
@@ -194,6 +319,7 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 			tunHandler.listener = tunListener
 		} else {
 			removeTunHook()
+			clearIsolationGuard()
 			if tunHandler != nil {
 				tunHandler.close()
 				tunHandler = nil
@@ -224,6 +350,8 @@ func handleGetRunTime() string {
 // Hooks remain installed: mihomo may load a hook before stop and call it later.
 func initTunHook() {
 	installTunHooks.Do(func() {
+		sing_tun.ConnectionGuard = checkIsolation
+		sing_tun.SchedulePacketGuard = schedulePacketIsolation
 		dialer.DefaultSocketHook = func(network, address string, conn syscall.RawConn) error {
 			if platform.ShouldBlockConnection() {
 				return errBlocked
@@ -284,6 +412,7 @@ func handleGetAndroidVpnOptions() string {
 		DnsServerAddress: state.GetDnsServerAddress(),
 		IncludePackage:   currentConfig.General.Tun.IncludePackage,
 		ExcludePackage:   currentConfig.General.Tun.ExcludePackage,
+		AppIsolation:     isolationOptions(isolationCapability()),
 	}
 	data, err := json.Marshal(options)
 	if err != nil {

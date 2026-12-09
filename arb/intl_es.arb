@@ -1045,5 +1045,21 @@
   "updateErrorDownload": "No se pudo descargar la actualización.",
   "updateErrorVerify": "El archivo descargado no superó la verificación y se eliminó.",
   "updateErrorInstall": "No se pudo iniciar el instalador.",
-  "vpnPermissionDenied": "No se concedió acceso a la VPN. Inicia la VPN y permite la solicitud de conexión."
+  "vpnPermissionDenied": "No se concedió acceso a la VPN. Inicia la VPN y permite la solicitud de conexión.",
+  "appIsolation": "Aislamiento de aplicaciones",
+  "appIsolationDesc": "Vuelve a comprobar la política de acceso de aplicaciones dentro del túnel VPN.",
+  "appIsolationOff": "Desactivado",
+  "appIsolationOffDesc": "Solo se aplica el enrutamiento de aplicaciones VPN del sistema Android.",
+  "appIsolationBalanced": "Equilibrado",
+  "appIsolationBalancedDesc": "Bloquea aplicaciones no permitidas identificadas; permite el tráfico cuyo propietario Android no puede identificar.",
+  "appIsolationStrict": "Estricto",
+  "appIsolationStrictDesc": "También bloquea TCP, UDP e ICMP de propietario desconocido. Puede afectar llamadas, ping, anclaje o perfil de trabajo.",
+  "appIsolationApplied": "Aplicado",
+  "appIsolationSourceDefault": "predeterminado",
+  "appIsolationSourceProfile": "perfil",
+  "appIsolationSourceUser": "ajuste de la app",
+  "appIsolationInactive": "Se activa cuando el túnel VPN está en marcha.",
+  "appIsolationLimited": "Esta versión de Android usa /proc/net para identificar propietarios, menos fiable que Android 10+.",
+  "appIsolationDegraded": "La búsqueda de propietario devolvió un error; en Equilibrado solo se comprueban apps identificadas y en Estricto se rechaza el tráfico desconocido.",
+  "appIsolationUnavailable": "La identificación del propietario de conexión no está disponible en esta compilación."
 }
