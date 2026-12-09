@@ -25,16 +25,16 @@ const byedpiReleaseAssets = <String, ByedpiReleaseAsset>{
   'armeabi-v7a': ByedpiReleaseAsset(
     abi: 'armeabi-v7a',
     cliArch: 'arm',
-    sha256: 'a93cedec077e9f20882e1f156e3e60f6b5254eb3d17eb70dcb7f6134b91ae956',
+    sha256: '39f805d5c4f3d9c35f8fc7db0e2e3da242cbf049921d1b396cc4d602aad7e4ef',
   ),
   'arm64-v8a': ByedpiReleaseAsset(
     abi: 'arm64-v8a',
     cliArch: 'arm64',
-    sha256: '1f293f0fcad6d945296a29ab87966fac9d4712a370ef5b934927e0a6d8f7c00b',
+    sha256: 'a071893821ac7cddbbf9ef1a5f48c62c665e2da5792c85663109ca5a859e9fe1',
   ),
   'x86_64': ByedpiReleaseAsset(
     abi: 'x86_64',
     cliArch: 'amd64',
-    sha256: '04d306f13ef80d0c37f70cabc376542dd000ecbb922e465b088d570f800b78dc',
+    sha256: 'f38e90508e8a39b731ff67a9d7e2de467a40e562f3cfc3d99af5e216f82f04da',
   ),
 };
