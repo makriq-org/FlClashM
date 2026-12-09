@@ -2,269 +2,445 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:collection/collection.dart';
-
-import '../product/backend/backend.dart';
-
-import 'package:drift/drift.dart';
-import 'package:drift/native.dart';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/models.dart';
+import 'package:flclashx/product/backend/backend.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
-part 'clash_providers.dart';
-part 'chains.dart';
-part 'converter.dart';
-part 'custom_proxies.dart';
-part 'dialers.dart';
-part 'generated/database.g.dart';
-part 'groups.dart';
-part 'icons.dart';
-part 'profiles.dart';
-part 'rules.dart';
-part 'scripts.dart';
-part 'projection.dart';
+part 'daos.dart';
 
-@DriftDatabase(
-  tables: [
-    Profiles,
-    Scripts,
-    Rules,
-    DisabledRules,
-    ProxyGroups,
-    IconRecords,
-    IconSets,
-    ClashProviders,
-    CustomProxies,
-    ProxyDialers,
-    ProxyChains,
-  ],
-  daos: [
-    ProfilesDao,
-    ScriptsDao,
-    RulesDao,
-    ProxyGroupsDao,
-    IconRecordsDao,
-    IconSetsDao,
-    ClashProvidersDao,
-    CustomProxiesDao,
-    ProxyDialersDao,
-    ProxyChainsDao,
-  ],
-)
-/// Ephemeral query projection. Go is the only durable authoring store.
-class Database extends _$Database {
-  factory Database([QueryExecutor? executor]) {
-    if (executor != null) return Database._(executor, null, null);
-    return Database.backend(backendClient);
-  }
-  factory Database.backend(BackendClient client, {QueryExecutor? executor}) {
-    final writes = ProjectionWrites();
-    final db = Database._(
-      (executor ?? NativeDatabase.memory()).interceptWith(writes),
-      writes,
-      client,
-    );
-    writes.database = db;
-    return db;
-  }
-  Database._(super.executor, this.writes, this.client);
-  final BackendClient? client;
-  final projectionZone = Zone.current;
-  List<String> projectedProfileIds = [];
-  final ProjectionWrites? writes;
-  int authoringRevision = 0;
-  bool get projecting => Zone.current[_projectionZone] == this;
-  @override
-  int get schemaVersion => 22;
-  @override
-  MigrationStrategy get migration => MigrationStrategy(
-    beforeOpen: (_) => customStatement('PRAGMA foreign_keys = ON'),
+/// Cached icon access entry persisted in the Go authoring catalog.
+final class IconRecord {
+  const IconRecord({required this.url, required this.lastAccessed});
+
+  factory IconRecord.fromJson(Map<String, dynamic> json) => IconRecord(
+    url: json['url'] as String,
+    lastAccessed: (json['lastAccessed'] as num).toInt(),
   );
 
-  Future<void> restore(
-    List<Profile> profiles,
-    List<Script> scripts,
-    List<Rule> rules,
-    List<DisabledRule> disabledRules,
-    List<ProxyGroup> proxyGroups, {
-    List<ClashProvider> clashProviders = const [],
-    List<CustomProxy> customProxies = const [],
-    List<ProxyDialer> proxyDialers = const [],
-    bool isOverride = false,
-  }) async {
-    if (profiles.isEmpty &&
-        scripts.isEmpty &&
-        rules.isEmpty &&
-        disabledRules.isEmpty &&
-        proxyGroups.isEmpty &&
-        clashProviders.isEmpty &&
-        customProxies.isEmpty &&
-        proxyDialers.isEmpty) {
-      return;
+  final String url;
+  final int lastAccessed;
+
+  Map<String, dynamic> toJson() => {'url': url, 'lastAccessed': lastAccessed};
+
+  @override
+  bool operator ==(Object other) =>
+      other is IconRecord &&
+      other.url == url &&
+      other.lastAccessed == lastAccessed;
+
+  @override
+  int get hashCode => Object.hash(url, lastAccessed);
+}
+
+/// Reactive read handle backed by the in-memory Go catalog projection.
+class ProjectionQuery<T> {
+  const ProjectionQuery(this._read, this._changes);
+
+  final List<T> Function() _read;
+  final Stream<void> _changes;
+
+  Future<List<T>> get() async => _read();
+
+  Stream<List<T>> watch() async* {
+    yield _read();
+    await for (final _ in _changes) {
+      yield _read();
     }
-    await transaction(() async {
-      // Backups taken while foreign keys were off may carry orphaned rows.
-      await customStatement('PRAGMA defer_foreign_keys = ON');
-      await batch((b) {
-        if (isOverride) {
-          profilesDao.setAllWithBatch(b, profiles);
-          scriptsDao.setAllWithBatch(b, scripts);
-          rulesDao.setAllWithBatch(b, rules, disabledRules);
-          proxyGroupsDao.setAllWithBatch(b, proxyGroups);
-          customProxiesDao.setAllWithBatch(b, customProxies);
-          clashProvidersDao.setAllWithBatch(b, clashProviders);
-          // Rewriting profiles or custom proxies cascades into these.
-          proxyDialersDao.setAllWithBatch(b, proxyDialers);
-          return;
-        }
-        profilesDao.putAllWithBatch(
-          b,
-          profiles.map((item) => item.toCompanion()),
-        );
-        scriptsDao.putAllWithBatch(b, scripts);
-        rulesDao.putAllWithBatch(b, rules, disabledRules);
-        proxyGroupsDao.putAllWithBatch(b, proxyGroups);
-        customProxiesDao.putAllWithBatch(b, customProxies);
-        clashProvidersDao.putAllWithBatch(b, clashProviders);
-        proxyDialersDao.putAllWithBatch(b, proxyDialers);
+  }
+
+  Future<T?> getSingleOrNull() async {
+    final rows = _read();
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  Future<T> getSingle() async {
+    final rows = _read();
+    if (rows.isEmpty) {
+      throw StateError('Projection query returned no rows');
+    }
+    return rows.first;
+  }
+
+  Stream<T> watchSingle() async* {
+    yield await getSingle();
+    await for (final _ in _changes) {
+      final rows = _read();
+      if (rows.isNotEmpty) {
+        yield rows.first;
+      }
+    }
+  }
+
+  ProjectionQuery<R> map<R>(R Function(T item) convert) =>
+      ProjectionQuery<R>(() => _read().map(convert).toList(), _changes);
+}
+
+class _CatalogState {
+  _CatalogState({
+    Map<String, Profile>? profiles,
+    Map<int, Script>? scripts,
+    Map<int, Rule>? rules,
+    Map<(String, int), DisabledRule>? disabledRules,
+    Map<int, ProxyGroup>? proxyGroups,
+    Map<int, ProxyChain>? proxyChains,
+    Map<int, ClashProvider>? clashProviders,
+    Map<int, CustomProxy>? customProxies,
+    Map<(String, int), ProxyDialer>? proxyDialers,
+    Map<int, IconSet>? iconSets,
+    Map<String, IconRecord>? iconRecords,
+  }) : profiles = profiles ?? <String, Profile>{},
+       scripts = scripts ?? <int, Script>{},
+       rules = rules ?? <int, Rule>{},
+       disabledRules = disabledRules ?? <(String, int), DisabledRule>{},
+       proxyGroups = proxyGroups ?? <int, ProxyGroup>{},
+       proxyChains = proxyChains ?? <int, ProxyChain>{},
+       clashProviders = clashProviders ?? <int, ClashProvider>{},
+       customProxies = customProxies ?? <int, CustomProxy>{},
+       proxyDialers = proxyDialers ?? <(String, int), ProxyDialer>{},
+       iconSets = iconSets ?? <int, IconSet>{},
+       iconRecords = iconRecords ?? <String, IconRecord>{};
+
+  final Map<String, Profile> profiles;
+  final Map<int, Script> scripts;
+  final Map<int, Rule> rules;
+  final Map<(String, int), DisabledRule> disabledRules;
+  final Map<int, ProxyGroup> proxyGroups;
+  final Map<int, ProxyChain> proxyChains;
+  final Map<int, ClashProvider> clashProviders;
+  final Map<int, CustomProxy> customProxies;
+  final Map<(String, int), ProxyDialer> proxyDialers;
+  final Map<int, IconSet> iconSets;
+  final Map<String, IconRecord> iconRecords;
+
+  _CatalogState clone() => _CatalogState(
+    profiles: Map<String, Profile>.of(profiles),
+    scripts: Map<int, Script>.of(scripts),
+    rules: Map<int, Rule>.of(rules),
+    disabledRules: Map<(String, int), DisabledRule>.of(disabledRules),
+    proxyGroups: Map<int, ProxyGroup>.of(proxyGroups),
+    proxyChains: Map<int, ProxyChain>.of(proxyChains),
+    clashProviders: Map<int, ClashProvider>.of(clashProviders),
+    customProxies: Map<int, CustomProxy>.of(customProxies),
+    proxyDialers: Map<(String, int), ProxyDialer>.of(proxyDialers),
+    iconSets: Map<int, IconSet>.of(iconSets),
+    iconRecords: Map<String, IconRecord>.of(iconRecords),
+  );
+}
+
+final _txZoneKey = Object();
+
+class _TransactionContext {
+  _TransactionContext(this.draft);
+
+  final _CatalogState draft;
+  bool dirty = false;
+}
+
+/// Pure-Dart in-memory projection of the Go authoring catalog.
+///
+/// Go is the sole durable authoring store. Every mutation runs against a
+/// cloned draft, commits via `authoring.replace` CAS in Go, and rolls back
+/// cleanly on conflict or failure.
+class Database {
+  factory Database() => Database.backend(backendClient);
+
+  factory Database.backend(BackendClient client) => Database._(client);
+
+  @visibleForTesting
+  factory Database.memory() => Database._(null);
+
+  Database._(this.client);
+
+  final BackendClient? client;
+  final _changes = StreamController<void>.broadcast(sync: true);
+  _CatalogState _state = _CatalogState();
+  List<String> projectedProfileIds = [];
+  int authoringRevision = 0;
+  int? _projectedSourceRevision;
+  int? _projectedCatalogRevision;
+  int _rebuildCount = 0;
+  bool _closed = false;
+
+  @visibleForTesting
+  int get projectionRebuildCount => _rebuildCount;
+
+  Stream<void> get _changeStream => _changes.stream;
+
+  _CatalogState get _current => _activeTx?.draft ?? _state;
+
+  _TransactionContext? get _activeTx {
+    final tx = Zone.current[_txZoneKey];
+    return tx is _TransactionContext ? tx : null;
+  }
+
+  late final ProfilesDao profilesDao = ProfilesDao._(this);
+  late final ScriptsDao scriptsDao = ScriptsDao._(this);
+  late final RulesDao rulesDao = RulesDao._(this);
+  late final ProxyGroupsDao proxyGroupsDao = ProxyGroupsDao._(this);
+  late final ProxyChainsDao proxyChainsDao = ProxyChainsDao._(this);
+  late final ClashProvidersDao clashProvidersDao = ClashProvidersDao._(this);
+  late final CustomProxiesDao customProxiesDao = CustomProxiesDao._(this);
+  late final ProxyDialersDao proxyDialersDao = ProxyDialersDao._(this);
+  late final IconRecordsDao iconRecordsDao = IconRecordsDao._(this);
+  late final IconSetsDao iconSetsDao = IconSetsDao._(this);
+
+  late final ProfilesTable profiles = ProfilesTable._(this);
+  late final ScriptsTable scripts = ScriptsTable._(this);
+  late final ClashProvidersTable clashProviders = ClashProvidersTable._(this);
+  late final IconSetsTable iconSets = IconSetsTable._(this);
+  late final ProxyGroupsTable proxyGroups = ProxyGroupsTable._(this);
+  late final CustomProxiesTable customProxies = CustomProxiesTable._(this);
+
+  Future<T> transaction<T>(Future<T> Function() action) async {
+    if (_activeTx != null) {
+      return action();
+    }
+    final tx = _TransactionContext(_state.clone());
+    final T result;
+    try {
+      result = await runZoned(action, zoneValues: {_txZoneKey: tx});
+      if (tx.dirty) {
+        await _commitDraft(tx.draft);
+      }
+    } catch (_) {
+      rethrow;
+    }
+    return result;
+  }
+
+  Future<void> batch(FutureOr<void> Function(DatabaseBatch b) action) =>
+      transaction(() async {
+        await action(DatabaseBatch._(this));
       });
-      await _purgeOrphans();
+
+  Future<void> _mutate(void Function(_CatalogState store) change) {
+    final active = _activeTx;
+    if (active != null) {
+      change(active.draft);
+      active.dirty = true;
+      return Future<void>.value();
+    }
+    return transaction(() async {
+      final tx = _activeTx!;
+      change(tx.draft);
+      tx.dirty = true;
     });
   }
 
-  Future<void> deleteProfile(String profileId) {
-    return profiles.remove((t) => t.id.equals(profileId));
-  }
-
-  Future<void> _purgeOrphans() async {
-    final profileIds = selectOnly(profiles)..addColumns([profiles.id]);
-    final ruleIds = selectOnly(rules)..addColumns([rules.id]);
-    final customProxyIds = selectOnly(customProxies)
-      ..addColumns([customProxies.id]);
-    await rules.remove(
-      (t) => t.profileId.isNotNull() & t.profileId.isNotInQuery(profileIds),
-    );
-    await disabledRules.remove(
-      (t) =>
-          t.profileId.isNotInQuery(profileIds) | t.ruleId.isNotInQuery(ruleIds),
-    );
-    await proxyGroups.remove((t) => t.profileId.isNotInQuery(profileIds));
-    await proxyChains.remove((t) => t.profileId.isNotInQuery(profileIds));
-    await proxyDialers.remove(
-      (t) =>
-          t.profileId.isNotInQuery(profileIds) |
-          t.proxyId.isNotInQuery(customProxyIds),
-    );
-  }
-}
-
-// SQLite builds before 3.32 cap a statement at 999 bound parameters.
-const _maxBoundValues = 900;
-
-extension TableInfoExt<Tbl extends Table, Row> on TableInfo<Tbl, Row> {
-  void setAll(
-    Batch batch,
-    Iterable<Insertable<Row>> items, {
-    required Expression<bool> Function(Tbl tbl) deleteFilter,
-    bool preDelete = false,
-  }) async {
-    if (preDelete) {
-      batch.deleteWhere(this, deleteFilter);
+  Future<void> _commitDraft(_CatalogState draft) async {
+    final backend = client;
+    if (backend == null) {
+      _state = draft;
+      _notify();
+      return;
     }
-    batch.insertAllOnConflictUpdate(this, items);
-    if (!preDelete) {
-      batch.deleteWhere(this, deleteFilter);
+    final nextProfiles = [
+      for (final p in draft.profiles.values) p.toJson(),
+    ];
+    final collections = <String, dynamic>{
+      'scripts': [for (final s in draft.scripts.values) s.toJson()],
+      // Rule JSON is also used in mihomo configs, where scope is excluded.
+      'rules': [
+        for (final r in draft.rules.values)
+          {...r.toJson(), 'profileId': r.profileId},
+      ],
+      'disabledRules': [for (final d in draft.disabledRules.values) d.toJson()],
+      'proxyGroups': [for (final g in draft.proxyGroups.values) g.toJson()],
+      'proxyChains': [for (final c in draft.proxyChains.values) c.toJson()],
+      'clashProviders': [
+        for (final p in draft.clashProviders.values) p.toJson(),
+      ],
+      'customProxies': [for (final p in draft.customProxies.values) p.toJson()],
+      'proxyDialers': [for (final d in draft.proxyDialers.values) d.toJson()],
+      'iconRecords': [for (final r in draft.iconRecords.values) r.toJson()],
+      'iconSets': [for (final s in draft.iconSets.values) s.toJson()],
+    };
+    final ids = draft.profiles.keys.toSet();
+    final encoded = utf8.encode(json.encode(collections));
+    await backend.runCatalogWrite(() async {
+      String? token;
+      if (encoded.length > 128 * 1024) {
+        token = await backend.upload(Uint8List.fromList(encoded));
+      }
+      late Map<String, dynamic> receipt;
+      try {
+        receipt = await backend.command('authoring.replace', {
+          'expectedRevision': backend.resolveAuthoringRevision(
+            authoringRevision,
+          ),
+          if (token == null) 'collections': collections else 'token': token,
+          'profiles': nextProfiles,
+          'deletedProfileIds': [
+            for (final id in projectedProfileIds)
+              if (!ids.contains(id)) id,
+          ],
+        });
+      } finally {
+        if (token != null) {
+          await backend.discardBlob(token);
+        }
+      }
+      authoringRevision = (receipt['revision'] as num).toInt();
+      projectedProfileIds = ids.toList();
+    });
+    _state = draft;
+    _notify();
+    await refreshFromGo();
+  }
+
+  /// Explicit reads always rebuild; runtime notifications reuse the last
+  /// committed projection when neither source nor catalog revision moved.
+  Future<void> refreshFromGo({bool ifChanged = false}) async {
+    final backend = client;
+    if (backend == null) return;
+    final sourceRevision = backend.sourceRevision;
+    if (ifChanged &&
+        _projectedSourceRevision == sourceRevision &&
+        _projectedCatalogRevision == backend.catalogRevision) {
+      return;
     }
-  }
-
-  void deleteInChunks<V extends Object>(
-    Batch batch,
-    Iterable<V> values,
-    Expression<bool> Function(Tbl tbl, List<V> chunk) filter,
-  ) {
-    for (final chunk in values.chunks(_maxBoundValues)) {
-      batch.deleteWhere(this, (tbl) => filter(tbl, chunk));
-    }
-  }
-
-  Selectable<int?> get count {
-    final countExp = countAll();
-    final query = select().addColumns([countExp]);
-    return query.map((row) => row.read(countExp));
-  }
-
-  /// [select] that skips a row this version cannot read instead of failing the
-  /// whole query; the row itself stays in the table.
-  Selectable<R> readable<R extends Object>(
-    R Function(Row row) read, {
-    Expression<bool> Function(Tbl tbl)? where,
-    List<OrderingTerm Function(Tbl tbl)> orderBy = const [],
-  }) {
-    final query = selectOnly()..addColumns($columns);
-    if (where != null) {
-      query.where(where(asDslTable));
-    }
-    query.orderBy([for (final term in orderBy) term(asDslTable)]);
-    return _NonNullSelectable(
-      query.map((row) => _readRow(row.rawData.data, read)),
-    );
-  }
-
-  R? _readRow<R extends Object>(
-    Map<String, Object?> data,
-    R Function(Row row) read,
-  ) {
+    // Invalidate before requesting so a failed read or reconnect during the
+    // request never suppresses the next refresh.
+    _projectedSourceRevision = null;
     try {
-      return read(map(data, tablePrefix: aliasedName) as Row);
-    } catch (error) {
-      commonPrint.log(
-        'Skipped unreadable $actualTableName row: ${compactError(error)}',
-        logLevel: LogLevel.warning,
+      final snapshot = Map<String, dynamic>.from(
+        await backend.request('authoring.snapshot') as Map,
       );
-      return null;
+      final collections = Map<String, dynamic>.from(
+        snapshot['collections'] as Map,
+      );
+      final next = _CatalogState();
+      final profileList = <Profile>[];
+      for (final raw in snapshot['profiles'] as List) {
+        final profile = Profile.fromJson(Map<String, dynamic>.from(raw as Map));
+        next.profiles[profile.id] = profile;
+        profileList.add(profile);
+      }
+      for (final raw in _rows(collections, 'scripts')) {
+        final script = Script.fromJson(raw);
+        next.scripts[script.id] = script;
+      }
+      for (final raw in _rows(collections, 'rules')) {
+        final rule = Rule.fromJson(raw).copyWith(
+          profileId: raw['profileId'] as String?,
+        );
+        next.rules[rule.id] = rule;
+      }
+      for (final raw in _rows(collections, 'disabledRules')) {
+        final disabled = DisabledRule.fromJson(raw);
+        next.disabledRules[(disabled.profileId, disabled.ruleId)] = disabled;
+      }
+      for (final raw in _rows(collections, 'proxyChains')) {
+        final chain = ProxyChain.fromJson(raw);
+        if (chain != null) {
+          next.proxyChains[chain.id] = chain;
+        }
+      }
+      for (final raw in _rows(collections, 'proxyGroups')) {
+        final group = ProxyGroup.fromJson(raw);
+        next.proxyGroups[group.id] = group;
+      }
+      for (final raw in _rows(collections, 'clashProviders')) {
+        final provider = ClashProvider.fromJson(raw);
+        next.clashProviders[provider.id] = provider;
+      }
+      for (final raw in _rows(collections, 'customProxies')) {
+        final proxy = CustomProxy.fromJson(raw);
+        next.customProxies[proxy.id] = proxy;
+      }
+      for (final raw in _rows(collections, 'proxyDialers')) {
+        final dialer = ProxyDialer.fromJson(raw);
+        next.proxyDialers[(dialer.profileId, dialer.proxyId)] = dialer;
+      }
+      for (final raw in _rows(collections, 'iconSets')) {
+        final iconSet = IconSet.fromJson(raw);
+        next.iconSets[iconSet.id] = iconSet;
+      }
+      for (final raw in _rows(collections, 'iconRecords')) {
+        final record = IconRecord.fromJson(raw);
+        next.iconRecords[record.url] = record;
+      }
+      _state = next;
+      authoringRevision = (snapshot['revision'] as num).toInt();
+      projectedProfileIds = profileList.map((p) => p.id).toList();
+      _projectedCatalogRevision = authoringRevision;
+      _projectedSourceRevision = sourceRevision;
+      _rebuildCount++;
+      _notify();
+    } catch (_) {
+      _projectedSourceRevision = null;
+      rethrow;
     }
   }
 
-  Future<int> remove(Expression<bool> Function(Tbl tbl) filter) async {
-    return (delete()..where(filter)).go();
+  Future<void> deleteProfile(String profileId) => _mutate((store) {
+    store.profiles.remove(profileId);
+    final removedRuleIds = <int>{};
+    store.rules.removeWhere((id, rule) {
+      if (rule.profileId == profileId) {
+        removedRuleIds.add(id);
+        return true;
+      }
+      return false;
+    });
+    store.disabledRules.removeWhere(
+      (_, item) =>
+          item.profileId == profileId || removedRuleIds.contains(item.ruleId),
+    );
+    store.proxyGroups.removeWhere((_, item) => item.profileId == profileId);
+    store.proxyChains.removeWhere((_, item) => item.profileId == profileId);
+    store.proxyDialers.removeWhere((_, item) => item.profileId == profileId);
+  });
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _changes.close();
   }
 
-  Future<int> put(Insertable<Row> item) async {
-    return insertOnConflictUpdate(item);
+  void _notify() {
+    if (!_closed && !_changes.isClosed) {
+      _changes.add(null);
+    }
   }
 }
 
-class _NonNullSelectable<T extends Object> extends Selectable<T> {
-  _NonNullSelectable(this._source);
+class DatabaseBatch {
+  const DatabaseBatch._(this._db);
 
-  final Selectable<T?> _source;
+  final Database _db;
 
-  @override
-  Future<List<T>> get() async => (await _source.get()).nonNulls.toList();
-
-  @override
-  Stream<List<T>> watch() =>
-      _source.watch().map((rows) => rows.nonNulls.toList());
-}
-
-extension SimpleSelectStatementExt<T extends HasResultSet, D>
-    on SimpleSelectStatement<T, D> {
-  Selectable<int> get count {
-    final countExp = countAll();
-    final query = addColumns([countExp]);
-    return query.map((row) => row.read(countExp)!);
+  void _apply(void Function(_CatalogState store) change) {
+    final tx = _db._activeTx;
+    if (tx == null) {
+      throw StateError('DatabaseBatch used outside an active transaction');
+    }
+    change(tx.draft);
+    tx.dirty = true;
   }
 }
 
-extension JoinedSelectStatementExt<T extends HasResultSet, D>
-    on JoinedSelectStatement<T, D> {
-  Selectable<int> get count {
-    final countExp = countAll();
-    addColumns([countExp]);
-    return map((row) => row.read(countExp)!);
-  }
+Iterable<Map<String, dynamic>> _rows(
+  Map<String, dynamic> collections,
+  String key,
+) => (collections[key] as List? ?? []).map(
+  (v) => Map<String, dynamic>.from(v as Map),
+);
+
+int _compareNullableInt(int? a, int? b) {
+  if (a == null && b == null) return 0;
+  if (a == null) return 1;
+  if (b == null) return -1;
+  return a.compareTo(b);
+}
+
+int _compareNullableString(String? a, String? b) {
+  if (a == null && b == null) return 0;
+  if (a == null) return 1;
+  if (b == null) return -1;
+  return a.compareTo(b);
 }
 
 Database _database = Database();

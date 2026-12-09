@@ -64,8 +64,6 @@ dependencies:
   material_new_shapes: ^1.0.0
   path_parsing: ^1.1.0
   super_sliver_list: ^0.4.1
-  drift: ^2.35.1
-  drift_flutter: ^0.3.1
 
 dev_dependencies:
   xml: ^6.6.1
@@ -81,8 +79,6 @@ dev_dependencies:
   riverpod_generator: ^4.0.9
   riverpod_lint: ^3.1.9
   flutter_launcher_icons: ^0.14.4
-  drift_dev: ^2.35.1
-  sqlite3: ^3.7.0
   cross_file: ^0.3.5+5
   mocktail: ^1.0.5
 

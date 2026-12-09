@@ -1,15 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:drift/drift.dart'
-    show
-        ApplyInterceptor,
-        BatchedStatements,
-        QueryExecutor,
-        QueryInterceptor,
-        driftRuntimeOptions;
-
-import 'package:drift/native.dart';
 import 'package:flclashx/database/database.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/product/backend/backend_client.dart';
@@ -149,29 +140,6 @@ class AuthoringHost {
   }
 }
 
-class ProjectionSqlWrites extends QueryInterceptor {
-  int count = 0;
-
-  @override
-  Future<int> runDelete(
-    QueryExecutor executor,
-    String statement,
-    List<Object?> args,
-  ) {
-    count++;
-    return executor.runDelete(statement, args);
-  }
-
-  @override
-  Future<void> runBatched(
-    QueryExecutor executor,
-    BatchedStatements statements,
-  ) {
-    count++;
-    return executor.runBatched(statements);
-  }
-}
-
 void main() {
   test('CAS failure rolls back profile metadata and all authoring drafts', () async {
     final host = AuthoringHost();
@@ -179,7 +147,7 @@ void main() {
       transport: host.invoke,
       events: const Stream.empty(),
     );
-    final db = Database.backend(client, executor: NativeDatabase.memory());
+    final db = Database.backend(client);
     addTearDown(db.close);
     await client.attach();
     await db.refreshFromGo();
@@ -188,7 +156,7 @@ void main() {
     await expectLater(
       db.transaction(() async {
         await db.profiles.put(
-          before.single.copyWith(label: 'Draft').toCompanion(),
+          before.single.copyWith(label: 'Draft'),
         );
         await db.scripts.put(
           Script(
@@ -196,7 +164,7 @@ void main() {
             label: 'Draft script',
             lastUpdateTime: DateTime.utc(2026),
             source: 'function main(c){return c;}',
-          ).toCompanion(),
+          ),
         );
       }),
       throwsA(
@@ -242,7 +210,7 @@ void main() {
       transport: host.invoke,
       events: const Stream.empty(),
     );
-    final db = Database.backend(client, executor: NativeDatabase.memory());
+    final db = Database.backend(client);
     addTearDown(db.close);
     addTearDown(client.detach);
     await client.attach();
@@ -272,20 +240,20 @@ void main() {
         transport: host.invoke,
         events: const Stream.empty(),
       );
-      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final db = Database.backend(client);
       addTearDown(db.close);
       await client.attach();
       await db.refreshFromGo();
       final profile = (await db.profilesDao.query().get()).single;
       await db.transaction(() async {
-        await db.profiles.put(profile.copyWith(label: 'Saved').toCompanion());
+        await db.profiles.put(profile.copyWith(label: 'Saved'));
         await db.scripts.put(
           Script(
             id: 7,
             label: 'Script',
             lastUpdateTime: DateTime.utc(2026),
             source: 'function main(c){return c;}',
-          ).toCompanion(),
+          ),
         );
       });
       expect(host.revision, 2);
@@ -334,7 +302,7 @@ void main() {
         transport: host.invoke,
         events: const Stream.empty(),
       );
-      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final db = Database.backend(client);
       addTearDown(db.close);
       addTearDown(client.detach);
       await client.attach();
@@ -350,7 +318,7 @@ void main() {
 
       // An unrelated edit must serialize every rule with its original scope.
       final profile = (await db.profilesDao.query().get()).first;
-      await db.profiles.put(profile.copyWith(label: 'Saved').toCompanion());
+      await db.profiles.put(profile.copyWith(label: 'Saved'));
       expect(
         (host.collections['rules'] as List).map((r) => (r as Map)['profileId']),
         [null, owner, 'other'],
@@ -387,11 +355,7 @@ void main() {
         events: events.stream,
         reconnects: reconnects.stream,
       );
-      final sql = ProjectionSqlWrites();
-      final db = Database.backend(
-        client,
-        executor: NativeDatabase.memory().interceptWith(sql),
-      );
+      final db = Database.backend(client);
       addTearDown(db.close);
       addTearDown(client.detach);
       addTearDown(events.close);
@@ -405,7 +369,7 @@ void main() {
       int reads() =>
           host.methods.where((m) => m == 'authoring.snapshot').length;
       await db.refreshFromGo(ifChanged: true);
-      final initialWrites = sql.count;
+      final initialRebuilds = db.projectionRebuildCount;
       expect(
         reads(),
         1,
@@ -422,7 +386,7 @@ void main() {
       await client.refresh();
       await tail;
       expect(reads(), 1);
-      expect(sql.count, initialWrites);
+      expect(db.projectionRebuildCount, initialRebuilds);
 
       host.revision++;
       host.sequence++;
@@ -460,7 +424,7 @@ void main() {
       transport: host.invoke,
       events: const Stream.empty(),
     );
-    final db = Database.backend(client, executor: NativeDatabase.memory());
+    final db = Database.backend(client);
     addTearDown(db.close);
     addTearDown(client.detach);
     await client.attach();
@@ -474,7 +438,7 @@ void main() {
     await db.refreshFromGo(ifChanged: true);
     expect(reads(), 2);
     final profile = (await db.profilesDao.query().get()).single;
-    await db.profiles.put(profile.copyWith(label: 'Own write').toCompanion());
+    await db.profiles.put(profile.copyWith(label: 'Own write'));
     expect(reads(), 3);
     await db.refreshFromGo(ifChanged: true);
     expect(reads(), 3);
@@ -484,7 +448,7 @@ void main() {
     host.sequence++;
     host.profiles.single['label'] = 'Racing write';
     await expectLater(
-      db.profiles.put(profile.copyWith(label: 'Stale draft').toCompanion()),
+      db.profiles.put(profile.copyWith(label: 'Stale draft')),
       throwsA(
         isA<BackendException>().having(
           (e) => e.isRevisionConflict,
@@ -508,7 +472,7 @@ void main() {
         events: const Stream.empty(),
         reconnects: reconnects.stream,
       );
-      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final db = Database.backend(client);
       addTearDown(db.close);
       addTearDown(client.detach);
       addTearDown(reconnects.close);
@@ -542,7 +506,7 @@ void main() {
         transport: host.invoke,
         events: const Stream.empty(),
       );
-      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final db = Database.backend(client);
       addTearDown(db.close);
       addTearDown(client.detach);
       await client.attach();
@@ -553,13 +517,13 @@ void main() {
         lastUpdateTime: DateTime.utc(2026),
         source: 'x' * (129 * 1024),
       );
-      await db.scripts.put(script.toCompanion());
+      await db.scripts.put(script);
       expect(host.revision, 2);
       expect((await db.scriptsDao.query().get()).single.source, script.source);
       expect(db.authoringRevision, 2);
       host.conflict = true;
       await expectLater(
-        db.scripts.put(script.copyWith(label: 'Rejected').toCompanion()),
+        db.scripts.put(script.copyWith(label: 'Rejected')),
         throwsA(
           isA<BackendException>().having(
             (e) => e.isRevisionConflict,
@@ -581,7 +545,7 @@ void main() {
         transport: host.invoke,
         events: const Stream.empty(),
       );
-      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final db = Database.backend(client);
       addTearDown(db.close);
       addTearDown(client.detach);
       await client.attach();
@@ -601,7 +565,7 @@ void main() {
       });
       await selectEntered.future;
       final putTask = db.profiles.put(
-        profile.copyWith(label: 'Renamed During Select').toCompanion(),
+        profile.copyWith(label: 'Renamed During Select'),
       );
       releaseSelect.complete();
       await Future.wait([selectTask, putTask]);
@@ -621,7 +585,7 @@ void main() {
         await releaseReplace.future;
       };
       final secondPut = db.profiles.put(
-        profile.copyWith(label: 'Renamed Before Patch').toCompanion(),
+        profile.copyWith(label: 'Renamed Before Patch'),
       );
       await replaceEntered.future;
       final patchTask = client.command('settings.patch', {
@@ -646,7 +610,7 @@ void main() {
         transport: host.invoke,
         events: const Stream.empty(),
       );
-      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final db = Database.backend(client);
       addTearDown(db.close);
       addTearDown(client.detach);
       await client.attach();
@@ -666,7 +630,7 @@ void main() {
       await client.refresh();
 
       await expectLater(
-        db.profiles.put(profile.copyWith(label: 'Stale Write').toCompanion()),
+        db.profiles.put(profile.copyWith(label: 'Stale Write')),
         throwsA(
           isA<BackendException>().having(
             (e) => e.isRevisionConflict,
@@ -682,19 +646,16 @@ void main() {
   test(
     'putProfile waits for profile write before selecting and skips no-op writes',
     () async {
-      final previousWarn = driftRuntimeOptions.dontWarnAboutMultipleDatabases;
-      driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
       final host = AuthoringHost();
       final client = BackendClient(
         transport: host.invoke,
         events: const Stream.empty(),
       );
-      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final db = Database.backend(client);
       final previousDb = database;
       database = db;
       addTearDown(() async {
         database = previousDb;
-        driftRuntimeOptions.dontWarnAboutMultipleDatabases = previousWarn;
         await db.close();
         await client.detach();
       });
