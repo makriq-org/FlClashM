@@ -259,25 +259,29 @@ extension BackendProjection on Database {
     };
     final ids = nextProfiles.map((p) => p['id'] as String).toSet();
     final encoded = utf8.encode(json.encode(collections));
-    String? token;
-    if (encoded.length > 128 * 1024)
-      token = await client!.upload(Uint8List.fromList(encoded));
-    late Map<String, dynamic> receipt;
-    try {
-      receipt = await client!.command('authoring.replace', {
-        'expectedRevision': authoringRevision,
-        if (token == null) 'collections': collections else 'token': token,
-        'profiles': nextProfiles,
-        'deletedProfileIds': [
-          for (final id in projectedProfileIds)
-            if (!ids.contains(id)) id,
-        ],
-      });
-    } finally {
-      if (token != null) await client!.discardBlob(token);
-    }
-    authoringRevision = (receipt['revision'] as num).toInt();
-    projectedProfileIds = ids.toList();
+    await client!.runCatalogWrite(() async {
+      String? token;
+      if (encoded.length > 128 * 1024)
+        token = await client!.upload(Uint8List.fromList(encoded));
+      late Map<String, dynamic> receipt;
+      try {
+        receipt = await client!.command('authoring.replace', {
+          'expectedRevision': client!.resolveAuthoringRevision(
+            authoringRevision,
+          ),
+          if (token == null) 'collections': collections else 'token': token,
+          'profiles': nextProfiles,
+          'deletedProfileIds': [
+            for (final id in projectedProfileIds)
+              if (!ids.contains(id)) id,
+          ],
+        });
+      } finally {
+        if (token != null) await client!.discardBlob(token);
+      }
+      authoringRevision = (receipt['revision'] as num).toInt();
+      projectedProfileIds = ids.toList();
+    });
   }
 }
 
