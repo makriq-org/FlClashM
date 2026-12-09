@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flclashx/core/lib.dart';
+import 'package:flclashx/core/controller.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/providers/providers.dart';
@@ -41,7 +41,7 @@ void main() {
   });
 
   test('delay UI sends the legacy JSON payload and reads its result', () async {
-    final core = CoreLib(
+    final core = CoreController.scoped(
       legacyInvoke: (method, data) async {
         expect(method, 'asyncTestDelay');
         expect(data, isA<String>());
@@ -56,7 +56,7 @@ void main() {
         });
       },
     );
-    final delay = await core.asyncTestDelay(
+    final delay = await core.getDelay(
       'https://example.com/check',
       'node-a',
     );
@@ -66,7 +66,7 @@ void main() {
   });
 
   test('proxy UI uses the ordered diagnostic envelope', () async {
-    final core = CoreLib(
+    final core = CoreController.scoped(
       legacyInvoke: (method, data) async {
         expect(method, 'getProxiesData');
         return {

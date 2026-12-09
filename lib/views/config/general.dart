@@ -219,23 +219,6 @@ class ExternalControllerSecretItem extends ConsumerWidget {
   }
 }
 
-class OpenLogsFolderItem extends StatelessWidget {
-  const OpenLogsFolderItem({super.key});
-
-  Future<void> _open() async {
-    await system.openDirectory(await fileLogger.directoryPath);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ListItem(
-      leading: const GlyphIcon(AppGlyphs.openExternal),
-      title: Text(context.appLocalizations.openLogsFolder),
-      onTap: _open,
-    );
-  }
-}
-
 class ReturnToProviderItem extends ConsumerWidget {
   const ReturnToProviderItem({super.key});
 
@@ -561,7 +544,6 @@ class GeneralView extends ConsumerWidget {
         select: (state) => state.openLogs,
         update: (state, value) => state.copyWith(openLogs: value),
       ),
-      if (system.isDesktop) const OpenLogsFolderItem(),
       const ReturnToProviderItem(),
       const ResetAppItem(),
     ];

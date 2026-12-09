@@ -57,7 +57,7 @@ RuntimeCoordinator is the sole owner of mutable runtime state. The backend lives
 
 When the backend instance changes or the Binder connection recovers, a live UI repeats `ui.attach` with a new `operationId` and `restore: true`. Go restores UI presence and node preparation without repeating `autoRun`; the stopped intent after an explicit Stop is preserved. Without `restore`, the first opening uses the normal `autoRun` policy.
 
-Base code reaches `lib/product/**` through `tool/product_touchpoints.json`; widgets are registered in `allowedProductUi`. Keep live screens in `lib/views/**` without duplicating them in product; they may evolve to fit the FlClashM architecture while complying with guards and the allowlist and registering links to product as touchpoints. Tracked base changes require reasons in `tool/base_drift_allowlist.json`; a touchpoint does not replace that entry. Do not restore coordination or legacy SharedPreferences as state authority in Dart/Kotlin.
+Architectural invariants are enforced by `dart tool/check_product_boundaries.dart`: the Go backend (`core/backend/**`) remains the sole owner of runtime, profiles, and settings, direct `SharedPreferences` access in `lib/` is forbidden (except for the built-in APK updater's local journal and rollback guard), and Firebase/telemetry, desktop dependencies, and direct process spawning in Dart are disallowed. Do not restore coordination or legacy SharedPreferences as state authority in Dart/Kotlin.
 
 <details>
 <summary>Backend contracts when changing runtime</summary>
@@ -102,9 +102,9 @@ Queues and rotation bound writes; slow logs do not block node shutdown. Android 
 
 The architecture and reliability of the independent Go backend take priority over minimizing upstream differences. Port fixes and features selectively; choose a full merge after assessing its benefits, conflicts and runtime impact. Preserve the Flutter ↔ backend and base ↔ product boundaries.
 
-Create a branch from the target fork branch. After fetching, explicitly choose an upstream ref (branch or tag), record its full SHA in the work/PR description, and port selected changes or perform a justified merge of that SHA. Our Dart package is `flclashx`; check the upstream package name (for example, `fl_clash`) and adapt imports and generation when needed.
+Create a branch from the target branch. After fetching, select the needed upstream commits or fixes, record the SHA in the PR description, and port them manually to fit our architecture. Our Dart package is `flclashx`; check the upstream package name (for example, `fl_clash`) and adapt imports and generation when needed.
 
-Immediately check drift against the selected SHA with `dart tool/check_base_drift.dart --upstream-ref=<upstream-sha>`. Alternatively, supply an explicit common ancestor via `--merge-base=<sha>` or `BASE_DRIFT_MERGE_BASE`. Guards, touchpoints and the allowlist remain mandatory. The guard and CI default to `upstreamImport.commit` in `tool/base_drift_allowlist.json`. Exact imports are verified against that SHA, allowing only the Dart package rename. Other base changes require reasons in the allowlist; links to product also need touchpoint entries. Update the CI fetch when changing the pin. Runtime changes first ship as `-preN` with real Android verification.
+After porting, verify architectural invariants and tests with `nix develop -c make check go-check`. Runtime changes first ship as `-preN` with real Android verification.
 
 ```bash
 git fetch upstream

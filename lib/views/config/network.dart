@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flclashx/clash/clash.dart';
+import 'package:flclashx/clash/lib.dart';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/features/form/form.dart';
@@ -424,23 +424,6 @@ class RouteAddressItem extends ConsumerWidget {
   }
 }
 
-class LoopbackItem extends StatelessWidget {
-  const LoopbackItem({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return ListItem(
-      title: Text(context.appLocalizations.loopback),
-      onTap: () {
-        windows?.runas(
-          '"${join(dirname(Platform.resolvedExecutable), "EnableLoopback.exe")}"',
-          '',
-        );
-      },
-    );
-  }
-}
-
 const _maxUint32 = 0xFFFFFFFF;
 
 class _NumberItem extends ConsumerWidget {
@@ -722,7 +705,6 @@ class SystemProxySection extends StatelessWidget {
       items: [
         const SystemProxyItem(),
         const BypassDomainItem(),
-        if (system.isWindows) const LoopbackItem(),
       ],
       footer: appLocalizations.bypassDomainDesc,
     );

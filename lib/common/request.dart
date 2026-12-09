@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import '../clash/clash.dart';
+import '../clash/lib.dart';
 
 import 'dart:convert';
 import 'dart:io';
@@ -250,7 +250,7 @@ class Request {
             (_) => reportProgress(),
           );
     try {
-      final response = await clashCore.tunnelHTTPRequest({
+      final response = await clashLib!.tunnelHTTPRequest({
         'url': url,
         'method': 'GET',
         'headers': {'User-Agent': globalState.ua},

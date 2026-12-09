@@ -1,7 +1,6 @@
 import 'package:flclashx/common/constant.dart';
 import 'package:flclashx/common/exception.dart';
 import 'package:flclashx/common/network_error.dart';
-import 'package:flclashx/core/desktop/launch_policy.dart';
 import 'package:flclashx/core/method.dart';
 import 'package:flclashx/l10n/l10n.dart';
 import 'package:flclashx/ui/l10n.dart';
@@ -76,23 +75,8 @@ class _AppUiLocalizationsDelegate
   bool shouldReload(_AppUiLocalizationsDelegate old) => false;
 }
 
-String? coreLaunchBlockedMessage(
-  Object error,
-  AppLocalizations appLocalizations,
-) {
-  if (!isPolicyBlockedLaunch(error)) {
-    return null;
-  }
-  return switch (smartAppControlStateReader()) {
-    SmartAppControlState.on || SmartAppControlState.evaluation =>
-      appLocalizations.coreBlockedBySmartAppControlTip,
-    _ => appLocalizations.coreBlockedByPolicyTip(launchOsError(error)!),
-  };
-}
-
 String userFacingErrorMessage(Object error, AppLocalizations appLocalizations) {
   return networkErrorMessage(error, appLocalizations) ??
-      coreLaunchBlockedMessage(error, appLocalizations) ??
       switch (error) {
         AgeSecretKeyRequiredException() =>
           appLocalizations.ageSecretKeyRequiredTip,

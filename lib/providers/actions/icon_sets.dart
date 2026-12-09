@@ -38,7 +38,7 @@ class IconSetsAction extends _$IconSetsAction {
 
   Future<IconSet> sync(IconSet iconSet) async {
     // Keep an explicit rename, then let Go download and CAS the resource.
-    await database.iconSets.put(iconSet.toCompanion());
+    await database.iconSets.put(iconSet);
     await backendClient.command('authoring.resource.update', {
       'collection': 'iconSets',
       'id': iconSet.id,

@@ -2,7 +2,6 @@ import '../models/models.dart';
 import '../product/backend/backend.dart';
 import '../product/backend/frontend_settings.dart';
 import 'boot_record.dart';
-import 'system_dns.dart';
 
 /// Compatibility surface for UI settings. No SharedPreferences authority.
 class Preferences {
@@ -22,12 +21,6 @@ class Preferences {
   Future<Map<String,Object?>?> getClashConfigMap() async => null;
   Future<void> clearClashConfig() async { await backendClient.command('settings.patch',{'patch':{'legacyClashConfig':null}}); }
   Future<void> saveShareState(SharedState state) async { throw StateError('Android shared state is projected by Go'); }
-  Future<SystemDnsRecord?> getSystemDnsRecord() async {
-    final value = _settings['systemDnsRecord'];
-    return value is Map ? SystemDnsRecord.fromJson(Map<String,dynamic>.from(value)) : null;
-  }
-  Future<void> saveSystemDnsRecord(SystemDnsRecord record) async { await backendClient.command('settings.patch',{'patch':{'systemDnsRecord':record.toJson()}}); }
-  Future<void> clearSystemDnsRecord() async { await backendClient.command('settings.patch',{'patch':{'systemDnsRecord':null}}); }
   Future<BootRecord?> getBootRecord() async {
     final value=_settings['bootRecord'];
     return value is Map ? BootRecord.fromJson(Map<String,dynamic>.from(value)) : null;

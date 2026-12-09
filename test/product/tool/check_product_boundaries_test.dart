@@ -1,134 +1,114 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../../tool/check_product_boundaries.dart';
 
 void main() {
-  group('collectProductImports', () {
-    test('normalizes package and relative product imports to canonical targets',
-        () {
-      final imports = collectProductImports(
-        '''
-import '../product/platform/platform_profile.dart';
-export 'package:flclashx/product/services/product_services.dart';
-import 'package:external_pkg/product/runtime.dart';
-        ''',
-        sourcePath: 'lib/providers/state.dart',
-        packageName: 'flclashx',
-      );
+  group('collectImports', () {
+    test('extracts import and export URIs', () {
+      final imports = collectImports('''
+import 'package:shared_preferences/shared_preferences.dart';
+export 'package:flclashx/product/backend/backend.dart';
+import '../common/common.dart';
+''');
 
-      expect(imports, <String>{
-        'lib/product/platform/platform_profile.dart',
-        'lib/product/services/product_services.dart',
+      expect(imports, {
+        'package:shared_preferences/shared_preferences.dart',
+        'package:flclashx/product/backend/backend.dart',
+        '../common/common.dart',
       });
     });
   });
 
-  group('collectProductUiDeclarations', () {
-    test('detects product pages and widget factories', () {
-      final declarations = collectProductUiDeclarations('''
-class SendToTvPage extends ConsumerStatefulWidget {
-  const SendToTvPage();
-}
+  group('findForbiddenPubspecDependencies', () {
+    test('detects forbidden packages in dependencies section', () {
+      final found = findForbiddenPubspecDependencies('''
+name: flclashx
+dependencies:
+  flutter:
+    sdk: flutter
+  firebase_core: ^3.0.0
+''');
 
-Widget buildProductBadge() => const SizedBox.shrink();
-      ''');
-
-      expect(
-        declarations,
-        {
-          'SendToTvPage extends ConsumerStatefulWidget',
-          'Widget buildProductBadge(...)',
-        },
-      );
+      expect(found, {'firebase_core'});
     });
 
-    test('ignores Flutter use without a widget declaration', () {
-      final declarations = collectProductUiDeclarations('''
-import 'package:flutter/material.dart' show DynamicSchemeVariant;
+    test('passes clean pubspec without forbidden packages', () {
+      final found = findForbiddenPubspecDependencies('''
+name: flclashx
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.6.0
+''');
 
-void bootstrap() => WidgetsFlutterBinding.ensureInitialized();
-      ''');
-
-      expect(declarations, isEmpty);
+      expect(found, isEmpty);
     });
   });
 
-  group('validateProductUiAllowances', () {
-    test('rejects an unregistered product page', () {
-      final failures = <String>[];
+  group('scanArchitecturalBoundaries', () {
+    test('rejects unauthorized SharedPreferences import in lib/', () {
+      final dir = Directory.systemTemp.createTempSync('arch-boundary-');
+      addTearDown(() => dir.deleteSync(recursive: true));
 
-      validateProductUiAllowances(
-        expectedUiByPath: const {},
-        actualProductUiByPath: {
-          'lib/product/pages/send_to_tv.dart': {
-            'SendToTvPage extends ConsumerStatefulWidget',
-          },
-        },
+      File('${dir.path}/pubspec.yaml').writeAsStringSync('name: flclashx\n');
+      File('${dir.path}/lib/views/sample.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          "import 'package:shared_preferences/shared_preferences.dart';\n",
+        );
+
+      final failures = <String>[];
+      scanArchitecturalBoundaries(rootDir: dir, failures: failures);
+
+      expect(failures, hasLength(1));
+      expect(failures.single, contains('lib/views/sample.dart'));
+    });
+
+    test('allows explicitly approved updater SharedPreferences files', () {
+      final dir = Directory.systemTemp.createTempSync('arch-boundary-ok-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      File('${dir.path}/pubspec.yaml').writeAsStringSync('name: flclashx\n');
+      File('${dir.path}/lib/product/services/app_update_install_journal.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          "import 'package:shared_preferences/shared_preferences.dart';\n",
+        );
+
+      final failures = <String>[];
+      final result = scanArchitecturalBoundaries(
+        rootDir: dir,
         failures: failures,
       );
 
-      expect(failures, hasLength(1));
-      expect(failures.single, contains('Unexpected product UI'));
-      expect(failures.single, contains('send_to_tv.dart'));
+      expect(failures, isEmpty);
+      expect(result.scannedFileCount, 1);
+      expect(result.sharedPreferencesFiles, {
+        'lib/product/services/app_update_install_journal.dart',
+      });
     });
 
-    test('rejects a stale product UI allowance', () {
+    test('rejects desktop dependencies and Process.run in lib/', () {
+      final dir = Directory.systemTemp.createTempSync('arch-boundary-desktop-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      File('${dir.path}/pubspec.yaml').writeAsStringSync(
+        'name: flclashx\ndependencies:\n  window_manager: ^0.5.0\n',
+      );
+      File('${dir.path}/lib/common/runner.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          "import 'dart:io';\nFuture<void> f() async { await Process.run('id', []); }\n",
+        );
+
       final failures = <String>[];
-      const path = 'lib/product/pages/removed_page.dart';
+      scanArchitecturalBoundaries(rootDir: dir, failures: failures);
 
-      validateProductUiAllowances(
-        expectedUiByPath: const {
-          path: ProductUiAllowance(
-            path: path,
-            reason: 'Product-owned page.',
-          ),
-        },
-        actualProductUiByPath: const {},
-        failures: failures,
-      );
-
-      expect(failures, hasLength(1));
-      expect(failures.single, contains('stale'));
-      expect(failures.single, contains(path));
-    });
-  });
-
-  group('ProductTouchpoint.fromJson', () {
-    test('accepts canonical targets inventory entries', () {
-      final touchpoint = ProductTouchpoint.fromJson(
-        {
-          'path': 'lib/main.dart',
-          'boundary': 'bootstrap-entrypoint',
-          'reason': 'Main may bootstrap into product layer.',
-          'targets': ['lib/product/bootstrap/app_bootstrap.dart'],
-        },
-        packageName: 'flclashx',
-      );
-
-      expect(touchpoint.targets, ['lib/product/bootstrap/app_bootstrap.dart']);
-    });
-  });
-
-  group('ProductTouchpointInventory.fromJson', () {
-    test('parses explicit product UI allowances', () {
-      final inventory = ProductTouchpointInventory.fromJson(
-        {
-          'allowedProductImports': <Object>[],
-          'allowedProductUi': [
-            {
-              'path': r'lib\product\android\android_update_bridge.dart',
-              'reason': 'Product updater dialog.',
-            },
-          ],
-        },
-        packageName: 'flclashx',
-      );
-
-      expect(inventory.allowedProductUi, hasLength(1));
-      expect(
-        inventory.allowedProductUi.single.path,
-        'lib/product/android/android_update_bridge.dart',
-      );
+      expect(failures, hasLength(2));
+      expect(failures.join('\n'), contains('window_manager'));
+      expect(failures.join('\n'), contains('Process.run'));
     });
   });
 }

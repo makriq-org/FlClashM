@@ -7,8 +7,6 @@ import 'product/backend/frontend_projection.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/common/system_notification.dart';
-import 'package:flclashx/common/tray.dart';
-import 'package:flclashx/common/window.dart';
 import 'package:flclashx/database/database.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/l10n/l10n.dart';
@@ -38,8 +36,6 @@ class Bootstrap {
       'APP_ENV',
       defaultValue: 'pre',
     );
-    windowPort = window;
-    trayPort = appTray;
     navigationPort = navigation;
     notificationPort = systemNotifications;
     final dynamicColor = await _initDynamicColor();
@@ -125,11 +121,6 @@ class Bootstrap {
     await AppLocalizations.load(
       getLocaleForString(config.appSettingProps.locale) ??
           WidgetsBinding.instance.platformDispatcher.locale,
-    );
-    await window?.init(
-      version,
-      config.windowProps,
-      menuBarMode: system.isMacOS && config.appSettingProps.menuBarMode,
     );
     if (system.isAndroid) {
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);

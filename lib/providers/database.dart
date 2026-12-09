@@ -177,7 +177,7 @@ class Profiles extends _$Profiles {
   Future<void> _putLatest(Iterable<String> ids) async {
     for (final id in ids) {
       if (state.getProfile(id) case final profile?) {
-        await database.profiles.put(profile.toCompanion());
+        await database.profiles.put(profile);
       }
     }
   }
@@ -271,7 +271,7 @@ class Profiles extends _$Profiles {
             state = next;
             for (final (index, item) in next.indexed) {
               if (item != current[index]) {
-                await database.profiles.put(item.toCompanion());
+                await database.profiles.put(item);
               }
             }
             for (final MapEntry(key: id, value: change) in changes.entries) {
@@ -280,7 +280,7 @@ class Profiles extends _$Profiles {
               }
               if (await database.profilesDao.get(id) case final row?) {
                 if (change(row) case final changed when changed != row) {
-                  await database.profiles.put(changed.toCompanion());
+                  await database.profiles.put(changed);
                 }
               }
             }
@@ -356,7 +356,7 @@ class Scripts extends _$Scripts with AsyncNotifierMixin, OptimisticMixin {
     } else {
       next.add(script);
     }
-    optimistic(next, () => database.scripts.put(script.toCompanion()));
+    optimistic(next, () => database.scripts.put(script));
   }
 
   void del(int id) {
@@ -364,16 +364,17 @@ class Scripts extends _$Scripts with AsyncNotifierMixin, OptimisticMixin {
     final index = next.indexWhere((item) => item.id == id);
     if (index == -1) return;
     next.removeAt(index);
-    optimistic(next, () => database.scripts.remove((t) => t.id.equals(id)));
+    optimistic(next, () => database.scripts.removeById(id));
   }
 
   void order(int oldIndex, int newIndex) {
     final next = value.copyAndReorder(oldIndex, newIndex);
-    final changed = <ScriptsCompanion>[];
+    final changed = <Script>[];
     next.forEachIndexed((index, item) {
       if (item.order != index) {
-        next[index] = item.copyWith(order: index);
-        changed.add(item.toCompanion(index));
+        final reordered = item.copyWith(order: index);
+        next[index] = reordered;
+        changed.add(reordered);
       }
     });
     optimistic(next, () => database.scriptsDao.putAll(changed));
@@ -414,7 +415,7 @@ class ClashProviders extends _$ClashProviders
     if (renamedFrom == null) {
       optimistic(
         next,
-        () => database.clashProviders.put(provider.toCompanion()),
+        () => database.clashProviders.put(provider),
       );
       return;
     }
@@ -428,7 +429,7 @@ class ClashProviders extends _$ClashProviders
           oldName: renamedFrom,
           newName: provider.label,
         );
-        await database.clashProviders.put(provider.toCompanion());
+        await database.clashProviders.put(provider);
         return {
           for (final id in profileIds)
             id: (profile) => profile.copyWith(
@@ -446,17 +447,18 @@ class ClashProviders extends _$ClashProviders
     next.removeAt(index);
     optimistic(
       next,
-      () => database.clashProviders.remove((t) => t.id.equals(id)),
+      () => database.clashProviders.removeById(id),
     );
   }
 
   void order(int oldIndex, int newIndex) {
     final next = value.copyAndReorder(oldIndex, newIndex);
-    final changed = <ClashProvidersCompanion>[];
+    final changed = <ClashProvider>[];
     next.forEachIndexed((index, item) {
       if (item.order != index) {
-        next[index] = item.copyWith(order: index);
-        changed.add(item.toCompanion(index));
+        final reordered = item.copyWith(order: index);
+        next[index] = reordered;
+        changed.add(reordered);
       }
     });
     optimistic(next, () => database.clashProvidersDao.putAll(changed));
@@ -490,23 +492,24 @@ class IconSets extends _$IconSets with AsyncNotifierMixin, OptimisticMixin {
     } else {
       next.add(iconSet);
     }
-    optimistic(next, () => database.iconSets.put(iconSet.toCompanion()));
+    optimistic(next, () => database.iconSets.put(iconSet));
   }
 
   void del(int id) {
     optimistic(
       value.where((item) => item.id != id).toList(),
-      () => database.iconSets.remove((t) => t.id.equals(id)),
+      () => database.iconSets.removeById(id),
     );
   }
 
   void order(int oldIndex, int newIndex) {
     final next = value.copyAndReorder(oldIndex, newIndex);
-    final changed = <IconSetsCompanion>[];
+    final changed = <IconSet>[];
     next.forEachIndexed((index, item) {
       if (item.order != index) {
-        next[index] = item.copyWith(order: index);
-        changed.add(item.toCompanion(index));
+        final reordered = item.copyWith(order: index);
+        next[index] = reordered;
+        changed.add(reordered);
       }
     });
     optimistic(next, () => database.iconSetsDao.putAll(changed));
@@ -759,7 +762,7 @@ class ProxyGroups extends _$ProxyGroups
       if (icon != null) {
         await database.iconRecordsDao.put(icon);
       }
-      await database.proxyGroups.put(nextProxyGroup.toCompanion(profileId));
+      await database.proxyGroups.put(nextProxyGroup, profileId);
     }
 
     optimistic(
@@ -822,7 +825,7 @@ class ProxyGroups extends _$ProxyGroups
       next,
       () => database.transaction(() async {
         for (final proxyGroup in inserted) {
-          await database.proxyGroups.put(proxyGroup.toCompanion(profileId));
+          await database.proxyGroups.put(proxyGroup, profileId);
         }
       }),
     );
@@ -899,7 +902,7 @@ class CustomProxies extends _$CustomProxies
     optimistic(
       next,
       renamedFrom == null
-          ? () => database.customProxies.put(nextProxy.toCompanion())
+          ? () => database.customProxies.put(nextProxy)
           : () => ref.read(profilesProvider.notifier).rewriteCustom(() async {
               final changes = <String, Profile Function(Profile profile)>{};
               for (final profileId
@@ -913,7 +916,7 @@ class CustomProxies extends _$CustomProxies
                   changes[profileId] = change;
                 }
               }
-              await database.customProxies.put(nextProxy.toCompanion());
+              await database.customProxies.put(nextProxy);
               return changes;
             }),
     );
@@ -1109,7 +1112,7 @@ class ProxyChains extends _$ProxyChains
         final profile = await database.profilesDao.get(profileId);
         if (profile?.matchTarget == previous.name) {
           await database.profilesDao.putAll([
-            profile!.copyWith(matchTarget: chain.name).toCompanion(),
+            profile!.copyWith(matchTarget: chain.name),
           ]);
         }
       });

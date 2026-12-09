@@ -193,5 +193,19 @@ class ClashLib  {
     if (response['code'] != 0) throw StateError('${response['data']}');
     return response['data'];
   }
+
+  Future<Map<String, dynamic>> tunnelHTTPRequest(
+    Map<String, dynamic> params,
+  ) async => Map<String, dynamic>.from(
+    await invokeAction('tunnelHTTPRequest', jsonEncode(params)) as Map,
+  );
+
+  Future<bool> cancelTunnelHTTPRequest(String requestId) async =>
+      await invokeAction('cancelTunnelHTTPRequest', requestId) == true;
+
+  Future<Map<String, dynamic>> getRuntimeSnapshot() async =>
+      Map<String, dynamic>.from(
+        await invokeAction('getRuntimeSnapshot', null) as Map,
+      );
 }
 ClashLib? get clashLib => Platform.isAndroid ? ClashLib() : null;

@@ -212,7 +212,7 @@ class ProfilesAction extends _$ProfilesAction {
         ? ref.read(updatingKeysProvider.notifier).start(profile.updatingKey)
         : null;
     try {
-      await database.profiles.put(profile.toCompanion());
+      await database.profiles.put(profile);
       final updated=await profile.update(validate:(path,key)=>_core.validateProfile(path,key));
       noticeDeviceHeaders(updated,before:profile,manual:showLoading);
       unawaited(noticeSubscriptionExpiry(updated));
@@ -251,7 +251,7 @@ class ProfilesAction extends _$ProfilesAction {
 
   Future<String> addCustomProfile(String label) async {
     final profile=Profile.custom(label:label);
-    await database.profiles.put(profile.toCompanion());
+    await database.profiles.put(profile);
     return profile.id;
   }
 

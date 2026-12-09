@@ -13,7 +13,7 @@ class ClashProvidersAction extends _$ClashProvidersAction {
     bool refresh = false,
   }) async {
     if(content!=null) provider=provider.copyWith(contentBase64:base64Encode(content));
-    await database.clashProviders.put(provider.toCompanion());
+    await database.clashProviders.put(provider);
     if(provider.isRemote && (refresh || provider.url!=previous?.url)) {
       await backendClient.command('authoring.resource.update',{'collection':'clashProviders','id':provider.id});
       await database.refreshFromGo();

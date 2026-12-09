@@ -5,7 +5,6 @@ import 'package:crypto/crypto.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flclashx/plugins/app.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'package:win32_registry/win32_registry.dart';
 
 import 'print.dart';
 import 'system.dart';
@@ -15,7 +14,6 @@ const deviceOsHeader = 'x-device-os';
 const deviceOsVersionHeader = 'x-ver-os';
 const deviceModelHeader = 'x-device-model';
 
-const _machineGuidKey = r'SOFTWARE\Microsoft\Cryptography';
 const _compactHwidLength = 16;
 
 /// What a panel is told about this device, as request headers: a stable
@@ -67,51 +65,7 @@ class DeviceIdentity {
         '${info.manufacturer} ${info.model}',
       );
     }
-    if (Platform.isWindows) {
-      final info = await _plugin.windowsInfo;
-      return (
-        _machineGuid() ??
-            '${info.computerName}-${info.deviceId}-${info.productId}',
-        'Windows',
-        info.displayVersion,
-        info.productName,
-      );
-    }
-    if (Platform.isMacOS) {
-      final info = await _plugin.macOsInfo;
-      return (
-        info.systemGUID ?? '${info.model}-${info.computerName}',
-        'macOS',
-        info.osRelease,
-        info.model,
-      );
-    }
-    if (Platform.isLinux) {
-      final info = await _plugin.linuxInfo;
-      return (
-        info.machineId ?? '${info.id}-${info.name}',
-        'Linux',
-        info.versionId,
-        info.name,
-      );
-    }
     return (null, null, null, null);
-  }
-
-  String? _machineGuid() {
-    try {
-      final key = LOCAL_MACHINE.open(_machineGuidKey);
-      try {
-        return switch (key.getValue('MachineGuid')) {
-          StringValue(:final value) => value,
-          _ => null,
-        };
-      } finally {
-        key.close();
-      }
-    } catch (_) {
-      return null;
-    }
   }
 }
 
@@ -124,6 +78,6 @@ String compactHwid(String id) => sha256
     .substring(0, _compactHwidLength)
     .toUpperCase();
 
-final Future<String?> _noId = Future.value();
+final Future<String?> _noId = Future.value(null);
 
-DeviceIdentity deviceIdentity = DeviceIdentity();
+final deviceIdentity = DeviceIdentity();

@@ -1,11 +1,11 @@
-.PHONY: deps generate dev install-dev test analyze analyze-app boundaries actions-pinning release-contract drift check go-check \
-	fetch-upstream release clean cleanLocal android_arm64 android_app \
+.PHONY: deps generate dev install-dev test analyze analyze-app boundaries actions-pinning release-contract check go-check \
+	release clean cleanLocal android_arm64 android_app \
 	android_stable android_arm64_core
 .NOTPARALLEL: check
 
-ANALYZE_PATHS := lib/product test/product test/tool \
+ANALYZE_PATHS := lib/database lib/product test/product test/tool \
 	tool/check_product_boundaries.dart \
-	tool/check_base_drift.dart tool/generate_flutter.dart \
+	tool/generate_flutter.dart \
 	tool/check_actions_pinning.dart \
 	tool/check_release_continuity.dart \
 	tool/check_android_release_artifacts.dart \
@@ -47,10 +47,7 @@ actions-pinning:
 release-contract:
 	dart tool/check_release_continuity.dart
 
-drift:
-	dart tool/check_base_drift.dart
-
-check: boundaries actions-pinning release-contract drift test analyze-app analyze
+check: boundaries actions-pinning release-contract test analyze-app analyze
 
 go-check:
 	bash tool/prepare_core.sh
@@ -58,10 +55,6 @@ go-check:
 	cd core && GOFLAGS=-mod=vendor go vet ./...
 	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=0 go test ./...
 	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=1 go test -race ./...
-
-fetch-upstream:
-	git fetch upstream
-	git fetch origin
 
 release: deps
 	@test -f android/app/keystore.jks || { \
