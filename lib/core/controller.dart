@@ -62,7 +62,7 @@ class CoreController {
   }
 
   Future<CoreLifecycleResult> restart() async {
-    await backendClient.command('runtime.restart');
+    await backendClient.restartRuntime();
     return CoreLifecycleResult(
       revision: ++_revision,
       outcome: CoreLifecycleOutcome.applied,
@@ -70,7 +70,7 @@ class CoreController {
   }
 
   Future<CoreLifecycleResult> stop() async {
-    await backendClient.command('runtime.stop');
+    await backendClient.stopRuntime();
     return CoreLifecycleResult(
       revision: ++_revision,
       outcome: CoreLifecycleOutcome.applied,
@@ -185,10 +185,13 @@ class CoreController {
   Future<String> _validate(List<int> bytes, String key) async {
     final token = await backendClient.upload(Uint8List.fromList(bytes));
     try {
-      final result = await backendClient.request('profile.validate', {
-        'token': token,
-        'ageSecretKey': key,
-      });
+      final result = await backendClient.request(
+        BackendApiMethod.profileValidate,
+        {
+          'token': token,
+          'ageSecretKey': key,
+        },
+      );
       return (result as Map)['message'] as String;
     } finally {
       await backendClient.discardBlob(token);
@@ -301,10 +304,10 @@ class CoreController {
     ChangeProxyParams changeProxyParams,
   ) async {
     final data = changeProxyParams.toJson();
-    await backendClient.command('proxy.select', {
-      'group': data['group-name'],
-      'proxy': data['proxy-name'],
-    });
+    await backendClient.selectProxy(
+      group: data['group-name'] as String,
+      proxy: data['proxy-name'] as String,
+    );
     return const ChangeProxyResult(changed: true);
   }
 
@@ -329,24 +332,15 @@ class CoreController {
   }
 
   Future<void> closeConnection(String id) async {
-    await backendClient.command('engine.command', {
-      'method': 'connection.close',
-      'params': {'id': id},
-    });
+    await backendClient.engineCommand('connection.close', {'id': id});
   }
 
   Future<void> closeConnections() async {
-    await backendClient.command('engine.command', {
-      'method': 'connections.close',
-      'params': const <String, dynamic>{},
-    });
+    await backendClient.engineCommand('connections.close');
   }
 
   Future<void> resetConnections() async {
-    await backendClient.command('engine.command', {
-      'method': 'connections.reset',
-      'params': const <String, dynamic>{},
-    });
+    await backendClient.engineCommand('connections.reset');
   }
 
   Future<List<ExternalProvider>> getExternalProviders() async {
@@ -374,14 +368,11 @@ class CoreController {
   }
 
   Future<String> updateGeoData(String type) async {
-    await backendClient.command('engine.command', {
-      'method': 'geo.update',
-      'params': {
-        'geo-type': switch (type) {
-          'GEOIP' => 'GeoIp',
-          'GEOSITE' => 'GeoSite',
-          _ => type,
-        },
+    await backendClient.engineCommand('geo.update', {
+      'geo-type': switch (type) {
+        'GEOIP' => 'GeoIp',
+        'GEOSITE' => 'GeoSite',
+        _ => type,
       },
     });
     return '';
@@ -391,17 +382,16 @@ class CoreController {
     required String providerName,
     required String data,
   }) async {
-    await backendClient.command('engine.command', {
-      'method': 'provider.sideload',
-      'params': {'name': providerName, 'data': data},
+    await backendClient.engineCommand('provider.sideload', {
+      'name': providerName,
+      'data': data,
     });
     return '';
   }
 
   Future<String> updateExternalProvider({required String providerName}) async {
-    await backendClient.command('engine.command', {
-      'method': 'provider.refresh',
-      'params': {'name': providerName},
+    await backendClient.engineCommand('provider.refresh', {
+      'name': providerName,
     });
     return '';
   }
@@ -464,16 +454,18 @@ class CoreController {
   }
 
   Future<Map<String, dynamic>> getConfig(String id) async {
-    final result = await backendClient.request('profile.inspect', {
-      'profileId': id,
-    });
+    final result = await backendClient.request(
+      BackendApiMethod.profileInspect,
+      {'profileId': id},
+    );
     return Map<String, dynamic>.from((result as Map)['config'] as Map);
   }
 
   Future<AuthenticationProps> getProfileAuthentication(String id) async {
-    final result = await backendClient.request('profile.inspect', {
-      'profileId': id,
-    });
+    final result = await backendClient.request(
+      BackendApiMethod.profileInspect,
+      {'profileId': id},
+    );
     final auth = (result as Map)['authentication'];
     return AuthenticationProps.fromJson(
       auth == null ? null : Map<String, dynamic>.from(auth as Map),
@@ -481,9 +473,10 @@ class CoreController {
   }
 
   Future<AccessControlProps?> getProfileAccessControl(String id) async {
-    final result = await backendClient.request('profile.inspect', {
-      'profileId': id,
-    });
+    final result = await backendClient.request(
+      BackendApiMethod.profileInspect,
+      {'profileId': id},
+    );
     final access = (result as Map)['accessControl'];
     return access == null
         ? null
@@ -491,15 +484,18 @@ class CoreController {
   }
 
   Future<Map<String, dynamic>> getProfileOutbounds(String id) async {
-    final result = await backendClient.request('profile.inspect', {
-      'profileId': id,
-    });
+    final result = await backendClient.request(
+      BackendApiMethod.profileInspect,
+      {'profileId': id},
+    );
     return Map<String, dynamic>.from((result as Map)['outbounds'] as Map);
   }
 
   Future<({ProfileBase base, String path})> getProfileBase(String id) async {
     final result =
-        await backendClient.request('profile.inspect', {'profileId': id})
+        await backendClient.request(BackendApiMethod.profileInspect, {
+              'profileId': id,
+            })
             as Map;
     return (
       base: ProfileBase.fromJson(
@@ -538,9 +534,7 @@ class CoreController {
   }
 
   void resetTraffic() {
-    unawaited(
-      backendClient.command('engine.command', {'method': 'traffic.reset'}),
-    );
+    unawaited(backendClient.engineCommand('traffic.reset'));
   }
 
   void startLog() {
@@ -584,7 +578,7 @@ class CoreController {
 
   Future<String> clearEffect(String profileId) async {
     return backendClient
-        .command('profile.clearCache', {'profileId': profileId})
+        .command(BackendApiMethod.profileClearCache, {'profileId': profileId})
         .then((_) => '');
   }
 }

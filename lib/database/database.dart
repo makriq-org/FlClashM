@@ -266,7 +266,7 @@ class Database {
       }
       late Map<String, dynamic> receipt;
       try {
-        receipt = await backend.command('authoring.replace', {
+        receipt = await backend.command(BackendApiMethod.authoringReplace, {
           'expectedRevision': backend.resolveAuthoringRevision(
             authoringRevision,
           ),
@@ -306,7 +306,7 @@ class Database {
     _projectedSourceRevision = null;
     try {
       final snapshot = Map<String, dynamic>.from(
-        await backend.request('authoring.snapshot') as Map,
+        await backend.request(BackendApiMethod.authoringSnapshot) as Map,
       );
       final collections = Map<String, dynamic>.from(
         snapshot['collections'] as Map,

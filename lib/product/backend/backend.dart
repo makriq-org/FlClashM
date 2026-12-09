@@ -1,6 +1,7 @@
 import '../../clash/lib.dart';
 import 'backend_client.dart';
 
+export 'backend_api.dart';
 export 'backend_client.dart';
 export 'backend_edits.dart';
 export 'backend_errors.dart';

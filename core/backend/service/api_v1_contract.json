@@ -1,0 +1,146 @@
+{
+  "apiVersion": 1,
+  "queries": [
+    "capabilities",
+    "snapshot",
+    "presentation",
+    "runtime.view",
+    "settings.get",
+    "profile.get",
+    "profile.inspect",
+    "operation.get",
+    "operation.cancel",
+    "authoring.snapshot",
+    "authoring.evaluate",
+    "authoring.parseLinks",
+    "authoring.resource.read",
+    "resource.get",
+    "provider.inspect",
+    "linkSession.start",
+    "linkSession.get",
+    "linkSession.stop",
+    "ipQuality.get",
+    "blob.create",
+    "blob.append",
+    "blob.read",
+    "blob.delete"
+  ],
+  "runtimeCommands": [
+    "runtime.toggle",
+    "runtime.start",
+    "runtime.apply",
+    "runtime.restart",
+    "runtime.stop",
+    "runtime.recover"
+  ],
+  "applicationCommands": [
+    "authoring.copyProxy",
+    "provider.export",
+    "authoring.resource.export",
+    "storage.clearCache",
+    "storage.collect",
+    "profile.clearCache",
+    "authoring.replace",
+    "authoring.import",
+    "authoring.resource.update",
+    "resource.put",
+    "resource.refresh",
+    "profile.render",
+    "subscription.update",
+    "ui.attach",
+    "ui.detach",
+    "data.reset",
+    "settings.patch",
+    "profile.put",
+    "profile.delete",
+    "profile.select",
+    "profile.reorder",
+    "profile.validate",
+    "profile.export",
+    "proxy.select",
+    "subscription.refresh",
+    "profile.import.url",
+    "profile.import.file",
+    "backup.export",
+    "backup.restore",
+    "engine.command"
+  ],
+  "goldenPayloads": {
+    "capabilities": {
+      "apiVersion": 1,
+      "storageVersion": 1,
+      "platform": "android",
+      "transports": ["naiveproxy", "olcrtc", "byedpi", "stormdns", "qwdtt"]
+    },
+    "snapshot": {
+      "apiVersion": 1,
+      "seq": 4,
+      "runtime": {
+        "instanceId": "inst-1",
+        "apiVersion": 1,
+        "seq": 4,
+        "generation": 2,
+        "appliedGeneration": 2,
+        "desiredRunning": true,
+        "appliedRunning": true,
+        "observed": {
+          "state": "running"
+        },
+        "startedAt": 1765300000
+      },
+      "catalog": {
+        "revision": 3,
+        "settings": {
+          "currentProfileId": "p1"
+        },
+        "profiles": [
+          {
+            "metadata": {
+              "id": "p1",
+              "label": "Main"
+            },
+            "revision": 3
+          }
+        ]
+      }
+    },
+    "receipt": {
+      "operationId": "op-1",
+      "status": "succeeded",
+      "revision": 3,
+      "profileId": "p1",
+      "runtimeOperationId": "rt-op-1",
+      "blob": {
+        "token": "blob-1",
+        "size": 1024
+      }
+    },
+    "profileGet": {
+      "metadata": {
+        "id": "p1",
+        "label": "Main"
+      },
+      "source": "rules: ['MATCH,DIRECT']",
+      "revision": 3,
+      "digest": "abc123"
+    },
+    "providerInspect": {
+      "format": "text",
+      "size": 256,
+      "editable": true
+    },
+    "linkSession": {
+      "sessionId": "sess-1",
+      "url": "http://192.168.1.20:43210/send/token",
+      "link": "https://example.com/sub",
+      "expiresAt": "2026-12-09T19:00:00Z"
+    },
+    "ipQuality": {
+      "quality": {
+        "ip": "1.1.1.1",
+        "country": "AU"
+      },
+      "checkedAt": "2026-12-09T19:00:00Z"
+    }
+  }
+}
