@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"core/backend"
 )
 
 type presentationInspection struct {
@@ -14,13 +16,13 @@ type presentationInspection struct {
 	selected map[string]string
 }
 
-// Selected returns only the groups requested, like the engine inspection adapter.
-func (p presentationInspection) Selected(_ context.Context, groups []string) (map[string]string, error) {
-	result := map[string]string{}
-	for _, group := range groups {
-		result[group] = p.selected[group]
+// RoutingGraph exposes the observed group selections, like the engine inspection adapter.
+func (p presentationInspection) RoutingGraph(context.Context) (backend.RoutingGraph, error) {
+	groups := map[string]backend.RoutingGroup{}
+	for name, now := range p.selected {
+		groups[name] = backend.RoutingGroup{Type: "selector", Now: now}
 	}
-	return result, nil
+	return backend.RoutingGraph{Mode: "rule", Groups: groups}, nil
 }
 
 // TestPresentationFollowsAppliedMode covers transitions with saved and live nodes.

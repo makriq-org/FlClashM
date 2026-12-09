@@ -29,20 +29,22 @@ func (c *runtimeCoordinator) waitListening(ctx context.Context, node NodePlan) e
 		}
 	}
 }
-func (c *runtimeCoordinator) checkNode(ctx context.Context, node NodePlan, check NodeCheck) (bool, error) {
-	requests := check.Requests
+
+func (c *runtimeCoordinator) checkStrategy(ctx context.Context, node NodePlan, probe StrategyProbe) (bool, error) {
+	requests := probe.Requests
 	if requests < 1 {
 		requests = 1
 	}
-	total := len(check.URLs) * requests
+	total := len(probe.URLs) * requests
 	if total == 0 {
 		return false, nil
 	}
-	required := 1
-	if check.MinSuccessRatio != nil {
-		required = int(math.Ceil(*check.MinSuccessRatio * float64(total)))
+	ratio := probe.MinSuccessRatio
+	if ratio <= 0 || ratio > 1 {
+		ratio = 1
 	}
-	concurrency := check.Concurrency
+	required := int(math.Ceil(ratio * float64(total)))
+	concurrency := probe.Concurrency
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -50,7 +52,7 @@ func (c *runtimeCoordinator) checkNode(ctx context.Context, node NodePlan, check
 	checkCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs := make(chan string, total)
-	for _, address := range check.URLs {
+	for _, address := range probe.URLs {
 		for range requests {
 			jobs <- address
 		}
@@ -64,7 +66,7 @@ func (c *runtimeCoordinator) checkNode(ctx context.Context, node NodePlan, check
 				if checkCtx.Err() != nil {
 					return
 				}
-				timeout := time.Duration(check.Timeout) * time.Second
+				timeout := time.Duration(probe.Timeout) * time.Second
 				if timeout <= 0 {
 					timeout = 5 * time.Second
 				}
@@ -74,10 +76,10 @@ func (c *runtimeCoordinator) checkNode(ctx context.Context, node NodePlan, check
 					Host:           node.Host,
 					Port:           node.Port,
 					URL:            address,
-					Resolver:       check.Resolver,
+					Resolver:       probe.Resolver,
 					Username:       node.Metadata["service-auth-user"],
 					Password:       node.Metadata["service-auth-password"],
-					RequireSuccess: check.RequireSuccess,
+					RequireSuccess: true,
 				})
 				done()
 				results <- passed && err == nil

@@ -25,7 +25,7 @@ func customRequest(t *testing.T) (Compiler, Input) {
 	data["proxyGroups"] = []authoring.Object{row(Object{"id": 3, "profileId": "custom-id", "name": "Proxy", "type": "select", "proxies": []any{"Server"}, "use": []any{"Subscription"}, "memberLayout": []any{"ignored"}, "order": "a0"})}
 	data["rules"] = []authoring.Object{row(Object{"id": 4, "profileId": "custom-id", "ruleAction": "RULE_SET", "ruleProvider": "Domains", "ruleTarget": "Proxy"}), row(Object{"id": 5, "profileId": "custom-id", "ruleAction": "MATCH", "ruleTarget": "Proxy"})}
 	data["clashProviders"] = []authoring.Object{row(Object{"id": 6, "label": "Domains", "format": "yaml", "behavior": "domain", "contentBase64": base64.StdEncoding.EncodeToString([]byte("payload: ['+.example.com']"))})}
-	return c, Input{Version: 1, Profile: &RawProfile{ID: "custom-id", SourceMissing: true, Metadata: Object{"type": "custom", "label": "Custom", "providerHeaders": Object{"flclashm-androidsecure": "true"}}}, Settings: Object{}, Authoring: data, Profiles: map[string]RawProfile{"provider-id": {ID: "provider-id", Text: "proxies: [{name: DPI, type: byedpi, mode: manual, args: '--disorder 1'}]", Metadata: Object{"label": "Subscription"}}}}
+	return c, Input{Version: 1, Profile: &RawProfile{ID: "custom-id", SourceMissing: true, Metadata: Object{"type": "custom", "label": "Custom", "providerHeaders": Object{"flclashm-androidsecure": "true"}}}, Settings: Object{}, Authoring: data, Profiles: map[string]RawProfile{"provider-id": {ID: "provider-id", Text: "proxies: [{name: DPI, type: byedpi, strategy: '--disorder 1'}]", Metadata: Object{"label": "Subscription"}}}}
 }
 func TestCustomCompileKeepsRuleAndFallbackProxyDependencies(t *testing.T) {
 	for _, mode := range []string{"rule", "empty-fallback"} {

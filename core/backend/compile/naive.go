@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 )
 
 var serverPattern = regexp.MustCompile(`[,/@?#\\\s]`)
@@ -52,15 +51,6 @@ func buildNaive(raw Object, node *Node, serviceUser, servicePassword string) err
 	native := Object{"listen": listen.String(), "proxy": proxy.String()}
 	if value, ok := raw["insecure-concurrency"]; ok {
 		native["insecure-concurrency"] = value
-	}
-	for _, key := range []string{"tunnel-timeout", "idle-timeout"} {
-		if value, ok := raw[key]; ok {
-			seconds, err := wholeSeconds(value, 0, 2147483647*time.Second, false)
-			if err != nil {
-				return err
-			}
-			native[key] = seconds
-		}
 	}
 	if raw["post-quantum"] == false {
 		native["no-post-quantum"] = true

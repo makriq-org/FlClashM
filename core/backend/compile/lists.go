@@ -237,7 +237,7 @@ func collectRemoteRequests(config Object) ([]RemoteListRequest, error) {
 		if kind != "byedpi" && kind != "stormdns" {
 			continue
 		}
-		raw, err := normalizeNode(raw, kind)
+		raw, err := normalizeNode(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -245,10 +245,6 @@ func collectRemoteRequests(config Object) ([]RemoteListRequest, error) {
 		key := "strategies"
 		if kind == "stormdns" {
 			key = "resolvers"
-			refresh, err = stormFieldDuration("resolver-policy.refresh", object(raw["resolver-policy"])["refresh"], refresh)
-			if err != nil {
-				return nil, err
-			}
 		}
 		if v, ok := raw[key]; ok {
 			if _, valid := v.([]any); !valid {

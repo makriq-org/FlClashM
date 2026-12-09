@@ -272,11 +272,11 @@ func TestQwdttArtifactsDNSAndArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	compiler := compile.ExternalCompiler{}
-	config, err := compile.ParseProfile(`proxies: [{name: qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: system, activation: always}]`)
+	config, err := compile.ParseProfile(`proxies: [{name: qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: system}]`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans, err := compiler.Compile(context.Background(), config, compile.Object{}, "")
+	plans, err := compiler.Compile(context.Background(), config, compile.Object{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func qwdttPlan(t *testing.T, proxy string) (backend.NodePlan, *ProcessAdapter, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans, err := (&compile.ExternalCompiler{}).Compile(context.Background(), config, compile.Object{}, "")
+	plans, err := (&compile.ExternalCompiler{}).Compile(context.Background(), config, compile.Object{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +356,7 @@ func qwdttPlan(t *testing.T, proxy string) (backend.NodePlan, *ProcessAdapter, s
 }
 
 func TestQwdttExplicitResolverSkipsPhysicalDNS(t *testing.T) {
-	node, adapter, directory := qwdttPlan(t, `{name: qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: '1.1.1.1:5353', activation: always}`)
+	node, adapter, directory := qwdttPlan(t, `{name: qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: '1.1.1.1:5353'}`)
 	// Host без PhysicalDNS: явный резолвер профиля не должен от него зависеть.
 	if err := adapter.renderDNS(context.Background(), node, directory); err != nil {
 		t.Fatal(err)
@@ -374,7 +374,7 @@ func TestQwdttExplicitResolverSkipsPhysicalDNS(t *testing.T) {
 }
 
 func TestQwdttSystemResolverRequiresPhysicalDNS(t *testing.T) {
-	node, adapter, directory := qwdttPlan(t, `{name: qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: system, activation: always}`)
+	node, adapter, directory := qwdttPlan(t, `{name: qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: system}`)
 	if err := adapter.renderDNS(context.Background(), node, directory); err == nil {
 		t.Fatal("system resolver accepted a missing physical DNS")
 	}
@@ -382,11 +382,11 @@ func TestQwdttSystemResolverRequiresPhysicalDNS(t *testing.T) {
 
 func TestArtifactsDNSAndCacheInvalidation(t *testing.T) {
 	compiler := compile.ExternalCompiler{}
-	config, err := compile.ParseProfile(`proxies: [{name: storm, type: stormdns, activation: always, domains: [example.com], encryption: none, encryption-key: key, resolvers: [system, '1.1.1.1']}]`)
+	config, err := compile.ParseProfile(`proxies: [{name: storm, type: stormdns, domains: [example.com], encryption: none, encryption-key: key, resolvers: [system, '1.1.1.1']}]`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans, err := compiler.Compile(context.Background(), config, compile.Object{}, "")
+	plans, err := compiler.Compile(context.Background(), config, compile.Object{})
 	if err != nil {
 		t.Fatal(err)
 	}

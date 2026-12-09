@@ -5,15 +5,17 @@ import (
 	"errors"
 	"net/url"
 	"strings"
-	"time"
 )
 
 const ByeDPIFallback = "-n google.com -Qr -f-204 -s1:5+sm -a1 -As -d1 -s3+s -s5+s -q7 -a1 -As -o2 -f-43 -a1 -As -r5 -Mh -s1:5+s -s3:7+sm -a1"
 
 func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *Node) error {
-	mode := text(raw["mode"])
-	native := Object{"mode": mode, "listenHost": node.Host, "listenPort": node.Port}
-	if mode == "manual" {
+	if _, manual := raw["strategy"]; manual {
+		for _, key := range []string{"strategies", "test-urls", "sni", "dns-server"} {
+			if _, ok := raw[key]; ok {
+				return errors.New("manual strategy cannot be combined with auto-selection options")
+			}
+		}
 		strategy, err := required(raw, "strategy")
 		if err != nil {
 			return err
@@ -21,12 +23,10 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 		if _, err = CLIArguments(strategy, "args"); err != nil {
 			return err
 		}
-		native["args"] = strategy
+		native := Object{"mode": "manual", "listenHost": node.Host, "listenPort": node.Port, "args": strategy}
 		return artifact(node, "config.json", native)
 	}
-	if _, ok := raw["strategy"]; ok {
-		return errors.New("manual strategy is unavailable in auto mode")
-	}
+
 	sources, ok := raw["strategies"]
 	if !ok {
 		sources = []any{"builtin:byebyeedpi"}
@@ -37,6 +37,7 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 	}
 	strategies := []string{}
 	seen := map[string]bool{}
+	usedBuiltin := false
 	appendStrategy := func(value string) error {
 		if _, err := CLIArguments(value, "strategy"); err != nil {
 			return err
@@ -59,6 +60,7 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 			if len(e.BuiltinStrategies) == 0 {
 				return errors.New("bundled strategy list is unavailable")
 			}
+			usedBuiltin = true
 			for _, strategy := range e.BuiltinStrategies {
 				if err := appendStrategy(strategy); err != nil {
 					return err
@@ -106,109 +108,68 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 	if len(strategies) == 0 {
 		return errors.New("auto node resolved an empty strategy list")
 	}
-	native["strategies"] = strategies
-	test := copyObject(object(raw["strategy-test"]))
-	urls, err := safeURLs(test["urls"])
+
+	urls, err := safeURLs(raw["test-urls"])
 	if err != nil {
 		return err
 	}
 	if len(urls) == 0 {
 		urls = []string{"https://youtube.com/generate_204"}
 	}
-	test["urls"] = urls
-	sni := text(test["sni"])
+	sni := text(raw["sni"])
 	if sni == "" {
 		sni = "google.com"
 	}
-	if strings.ContainsAny(sni, "/@:") {
-		return errors.New("strategy-test SNI must be a hostname")
+	if controls(sni) || strings.ContainsAny(sni, "/@: \\") || sni != strings.TrimSpace(sni) {
+		return errors.New("byedpi SNI must be a hostname")
 	}
-	test["sni"] = sni
-	resolver := text(test["dns-resolver"])
-	delete(test, "dns-resolver")
+	resolver := strings.TrimSpace(text(raw["dns-server"]))
 	if resolver == "" {
 		resolver = "https://1.1.1.1/dns-query"
 	}
-	if !strings.EqualFold(resolver, "system") {
-		if err = publicListURL(resolver); err != nil {
-			return err
-		}
-	}
-	test["resolver"] = resolver
-	timeout, err := wholeSeconds(test["timeout"], 5*time.Second, time.Minute, false)
-	if err != nil {
+	if strings.EqualFold(resolver, "system") {
+		resolver = "system"
+	} else if err = publicListURL(resolver); err != nil {
 		return err
-	}
-	test["timeout"] = timeout
-	requests, err := bounded(test["requests"], 1, 1, 32)
-	if err != nil {
-		return err
-	}
-	test["requests"] = requests
-	concurrency, err := bounded(test["request-concurrency"], 4, 1, 16)
-	if err != nil {
-		return err
-	}
-	delete(test, "request-concurrency")
-	test["concurrency"] = concurrency
-	ratio := 1.0
-	if value, ok := number(test["min-success-ratio"]); ok {
-		ratio = value
-	}
-	if ratio <= 0 || ratio > 1 {
-		return errors.New("strategy-test ratio must be within (0,1]")
-	}
-	test["min-success-ratio"] = ratio
-	selection := object(raw["strategy-selection"])
-	cache := object(selection["cache"])
-	ttl, err := wholeSeconds(cache["ttl"], 7*24*time.Hour, 365*24*time.Hour, false)
-	if err != nil {
-		return err
-	}
-	recheck, err := wholeSeconds(cache["recheck-after"], 24*time.Hour, 365*24*time.Hour, false)
-	if err != nil || recheck > ttl {
-		return errors.New("cache recheck-after must not exceed TTL")
-	}
-	failures, err := bounded(cache["failure-threshold"], 2, 1, 32)
-	if err != nil {
-		return err
-	}
-	retry, err := wholeSeconds(selection["retry-after"], 5*time.Minute, 365*24*time.Hour, false)
-	if err != nil {
-		return err
-	}
-	selectionConcurrency, err := bounded(selection["strategy-concurrency"], 4, 1, 16)
-	if err != nil {
-		return err
-	}
-	foreground, err := wholeSeconds(selection["startup-timeout"], 0, time.Minute, true)
-	if err != nil {
-		return err
-	}
-	background := true
-	if value, ok := selection["continue-in-background"]; ok {
-		background = value == true
-	}
-	// Synchronous-only selection still needs a useful budget when omitted.
-	if !background && selection["startup-timeout"] == nil {
-		foreground = 15
 	}
 	fallback := ByeDPIFallback
-	if value, ok := selection["fallback-strategy"]; ok {
-		fallback = text(value)
-		if fallback == "" || fallback != strings.TrimSpace(fallback) {
-			return errors.New("fallback strategy must be a nonempty trimmed string")
-		}
+	if !usedBuiltin {
+		fallback = strategies[0]
 	}
 	if _, err = CLIArguments(fallback, "fallbackArgs"); err != nil {
 		return err
 	}
-	native["strategyTest"] = test
-	native["selection"] = Object{"concurrency": selectionConcurrency, "foreground-timeout": foreground, "background": background}
-	native["cache"] = Object{"ttl": ttl, "recheck-after": recheck, "failure-threshold": failures, "retry-after": retry}
-	native["fallbackArgs"] = fallback
+
+	native := Object{
+		"mode":       "auto",
+		"listenHost": node.Host,
+		"listenPort": node.Port,
+		"strategies": strategies,
+		"strategyTest": Object{
+			"urls":              urls,
+			"sni":               sni,
+			"resolver":          resolver,
+			"timeout":           5,
+			"requests":          1,
+			"concurrency":       4,
+			"min-success-ratio": 1.0,
+		},
+		"selection": Object{
+			"concurrency":        4,
+			"foreground-timeout": 0,
+			"background":         true,
+		},
+		"cache": Object{
+			"ttl":               604800,
+			"recheck-after":     86400,
+			"failure-threshold": 2,
+			"retry-after":       300,
+		},
+		"fallbackArgs": fallback,
+	}
 	return artifact(node, "config.json", native)
 }
+
 func publicListURL(value string) error {
 	u, err := url.Parse(value)
 	if err != nil || u.Scheme != "https" {

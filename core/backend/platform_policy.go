@@ -382,6 +382,7 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 		}
 	}
 	if running && event.Kind == "network" && network.Sequence != 0 && networkChanged && c.nodeOptions != nil {
+		c.resetHeavyBackoff()
 		for _, id := range c.nodeOrder {
 			n := c.nodes[id]
 			if !n.awake {
@@ -398,15 +399,29 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 				err = c.selectForeground(ctx, n)
 			}
 			if err == nil {
-				err = c.launchNode(ctx, n)
+				err = c.launchNode(ctx, n, isHeavyNode(n.plan.Type))
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if err != nil {
-				n.awake = true
-				n.observed = "degraded"
-				n.retryUntil = now.Add(5 * time.Minute)
+				if isHeavyNode(n.plan.Type) {
+					n.awake = false
+					n.observed = "sleeping"
+					n.wakeFailures++
+					n.retryUntil = now.Add(wakeBackoff(n.wakeFailures))
+				} else {
+					n.awake = true
+					n.observed = "degraded"
+					n.retryUntil = now.Add(5 * time.Minute)
+				}
+			}
+		}
+		if event.Available && c.nodeOptions.Inspection != nil {
+			if graph, err := c.nodeOptions.Inspection.RoutingGraph(ctx); err == nil {
+				if groups := ReachableFallbackGroups(graph, c.nodeSelected); len(groups) > 0 {
+					_ = c.nodeOptions.Inspection.RefreshFallbackGroups(ctx, groups)
+				}
 			}
 		}
 		c.publishNodes()

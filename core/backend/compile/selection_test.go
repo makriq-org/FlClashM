@@ -106,7 +106,7 @@ func TestNodeServiceKeyReplacementInvalidatesCommittedPlan(t *testing.T) {
 		Validate: func(context.Context, Object) error { return nil },
 	}
 	input, _ := json.Marshal(Input{Version: 1, Profile: &RawProfile{ID: "p",
-		Text: "proxies: [{name: Bye, type: byedpi, mode: manual, strategy: '-d1'}]"},
+		Text: "proxies: [{name: Bye, type: byedpi, strategy: '-d1'}]"},
 	})
 	plan, err := compiler.Compile(context.Background(), input, 1)
 	if err != nil || !compiler.CanRestorePlan(plan) {
@@ -129,8 +129,8 @@ func TestStormDNSBinaryUpdateInvalidatesCommittedPlanAndMTUCache(t *testing.T) {
 		Validate: func(context.Context, Object) error { return nil },
 	}
 	input, err := json.Marshal(Input{Version: 1, Profile: &RawProfile{ID: "p",
-		Text: "proxies: [{name: Storm, type: stormdns, domains: [tunnel.example.com], encryption: xor, encryption-key: test, resolvers: [8.8.8.8], activation: always}]",
-	}})
+		Text: "proxies: [{name: Storm, type: stormdns, domains: [tunnel.example.com], encryption: xor, encryption-key: test, resolvers: [8.8.8.8]}]"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

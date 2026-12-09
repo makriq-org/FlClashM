@@ -107,14 +107,17 @@ func (testNodeMechanism) Listening(context.Context, backend.NodePlan) (bool, err
 func (testNodeMechanism) AllocatePort(context.Context) (int, error) {
 	return 0, errors.New("unexpected external process")
 }
-func (testNodeMechanism) Probe(context.Context, backend.NodeProbe) (bool, error)    { return false, nil }
-func (testNodeMechanism) HasNetwork(context.Context) (bool, error)                  { return true, nil }
-func (testNodeMechanism) TestGroup(context.Context, string, []string) (bool, error) { return true, nil }
-func (testNodeMechanism) Selected(context.Context, []string) (map[string]string, error) {
-	return map[string]string{}, nil
+func (testNodeMechanism) Probe(context.Context, backend.NodeProbe) (bool, error) { return false, nil }
+func (testNodeMechanism) HasNetwork(context.Context) (bool, error)               { return true, nil }
+func (testNodeMechanism) RoutingGraph(context.Context) (backend.RoutingGraph, error) {
+	return backend.RoutingGraph{Mode: "rule", Groups: map[string]backend.RoutingGroup{}}, nil
 }
-func (testNodeMechanism) Connections(context.Context) ([][]string, error) { return nil, nil }
-func (testNodeMechanism) NetworkScope(context.Context) (string, error)    { return "host", nil }
+func (testNodeMechanism) ProbeProxy(context.Context, string, backend.GroupProbe) (bool, error) {
+	return true, nil
+}
+func (testNodeMechanism) RefreshFallbackGroups(context.Context, []string) error { return nil }
+func (testNodeMechanism) Connections(context.Context) ([][]string, error)       { return nil, nil }
+func (testNodeMechanism) NetworkScope(context.Context) (string, error)          { return "host", nil }
 func (testNodeMechanism) Read(context.Context, string, string) (backend.StrategyCache, error) {
 	return backend.StrategyCache{}, nil
 }
