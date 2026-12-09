@@ -31,12 +31,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch upstream base
-        run: |
-          git remote add upstream https://github.com/pluralplay/FlClashX.git 2>/dev/null || \
-            git remote set-url upstream https://github.com/pluralplay/FlClashX.git
-          git fetch --no-tags upstream 5b38c0c7dfba726b8335407d0df5e6205e2d9bfa
-
       - name: Setup Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
@@ -52,7 +46,7 @@ jobs:
       - name: Generate Flutter models and projections
         run: dart run tool/generate_flutter.dart build
 
-      - name: Check product boundaries
+      - name: Check architectural boundaries
         run: dart tool/check_product_boundaries.dart
 
       - name: Check release continuity
@@ -61,14 +55,11 @@ jobs:
             --github-repository "${GITHUB_REPOSITORY}" \
             --github-ref-name "${{ github.ref_name }}"
 
-      - name: Check base drift
-        run: dart tool/check_base_drift.dart
-
       - name: Run product and tool tests
         run: flutter test test/product test/tool test/upstream_ui
 
       - name: Run targeted analyze
-        run: flutter analyze --fatal-infos lib/product test/product test/tool tool/check_product_boundaries.dart tool/check_base_drift.dart tool/generate_flutter.dart tool/check_release_continuity.dart tool/check_android_release_artifacts.dart tool/check_android_release_signing.dart tool/write_release_metadata.dart tool/write_app_update_manifest.dart tool/release_contract.dart setup.dart lib/common/constant.dart lib/core_version.dart
+        run: flutter analyze --fatal-infos lib/product test/product test/tool tool/check_product_boundaries.dart tool/generate_flutter.dart tool/check_release_continuity.dart tool/check_android_release_artifacts.dart tool/check_android_release_signing.dart tool/write_release_metadata.dart tool/write_app_update_manifest.dart tool/release_contract.dart setup.dart lib/common/constant.dart lib/core_version.dart
 
   build:
     runs-on: ubuntu-latest
