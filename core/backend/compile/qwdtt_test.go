@@ -211,3 +211,33 @@ proxy-groups:
 		t.Fatalf("expected [WithDefault Sorted] in selector-groups, got %v", selectors)
 	}
 }
+
+func TestSelectGroupEmptyFallbackIncludesNode(t *testing.T) {
+	config := mustProfile(t, `
+proxies:
+  - {name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret}
+proxy-groups:
+  - {name: Reserve, type: fallback, proxies: [DIRECT, Qw]}
+  - {name: Main, type: select, proxies: [DIRECT], exclude-type: direct, empty-fallback: Qw}
+  - {name: NonEmpty, type: select, proxies: [DIRECT], empty-fallback: Qw}
+`)
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "https://example.com/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	selectors, _ := nodes[0].Activation["selector-groups"].([]string)
+	defaultsList, _ := nodes[0].Activation["default-selected-groups"].([]string)
+	resetsList, _ := nodes[0].Activation["reset-selected-groups"].([]string)
+	if len(selectors) != 1 || selectors[0] != "Main" {
+		t.Fatalf("selector-groups=%v", selectors)
+	}
+	if len(defaultsList) != 1 || defaultsList[0] != "Main" {
+		t.Fatalf("default-selected-groups=%v", defaultsList)
+	}
+	if len(resetsList) != 1 || resetsList[0] != "Main" {
+		t.Fatalf("reset-selected-groups=%v", resetsList)
+	}
+}

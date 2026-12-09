@@ -35,7 +35,7 @@ func (c *runtimeCoordinator) tryPreparedTransition(e *execution, previous Docume
 		if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
 			continue
 		}
-		if nodeSelectedInMap(node.plan, prepared.Selected, nil) {
+		if nodeSelectedOnInstall(node.plan, prepared.Selected) {
 			return false, nil
 		}
 	}
@@ -123,7 +123,7 @@ func (c *runtimeCoordinator) trySelection(e *execution, previous Document, next 
 			if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
 				continue
 			}
-			if !nodeSelectedInMap(node.plan, data.Selected, before.Selected) {
+			if !c.nodeSelectedInResident(e.ctx, node.plan, data.Selected, before.Selected) {
 				continue
 			}
 			if err = c.launchSelectedNode(e.ctx, node); err != nil {

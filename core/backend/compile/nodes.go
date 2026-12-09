@@ -544,6 +544,13 @@ func selectGroupEffectiveMembers(group Object, sortedProxies []string, proxyType
 		}
 		effective = append(effective, member)
 	}
+	if len(effective) == 0 {
+		if fallback := strings.TrimSpace(text(group["empty-fallback"])); fallback != "" {
+			if _, isGroup := groupTypes[fallback]; !isGroup {
+				effective = append(effective, fallback)
+			}
+		}
+	}
 	return effective, true
 }
 

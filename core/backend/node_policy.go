@@ -111,10 +111,29 @@ func (c *runtimeCoordinator) persistedNodes() map[string]NodePersisted {
 	return out
 }
 
-// nodeSelectedInMap сообщает, выбран ли узел в selectedMap явно, либо по
-// умолчанию в select-группе (DefaultSelectedGroups при отсутствии записи,
-// ResetSelectedGroups при сбросе существующей записи через ForceSet("")).
-func nodeSelectedInMap(plan NodePlan, selected, priorSelected map[string]string) bool {
+// nodeSelectedOnInstall сообщает, выбран ли узел при начальной установке плана:
+// явно в selectedMap либо по умолчанию через DefaultSelectedGroups.
+func nodeSelectedOnInstall(plan NodePlan, selected map[string]string) bool {
+	for _, name := range selected {
+		if name == plan.Name {
+			return true
+		}
+	}
+	if plan.Activation != nil {
+		for _, group := range plan.Activation.DefaultSelectedGroups {
+			if selected[group] == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// nodeSelectedInResident сообщает, выбран ли узел при обновлении уже
+// работающего resident-плана: явно в selectedMap, через сброс существующей
+// записи (ForceSet("") -> ResetSelectedGroups) либо фактически в Inspection
+// для неизменной пустой записи (без ложного срабатывания DefaultSelectedGroups).
+func (c *runtimeCoordinator) nodeSelectedInResident(ctx context.Context, plan NodePlan, selected, priorSelected map[string]string) bool {
 	for _, name := range selected {
 		if name == plan.Name {
 			return true
@@ -126,16 +145,29 @@ func nodeSelectedInMap(plan NodePlan, selected, priorSelected map[string]string)
 				return true
 			}
 		}
-		for _, group := range plan.Activation.DefaultSelectedGroups {
-			if selected[group] == "" && priorSelected[group] == "" {
-				return true
+		if c.nodeOptions != nil && c.nodeOptions.Inspection != nil {
+			var unchanged []string
+			for _, group := range plan.Activation.DefaultSelectedGroups {
+				if priorSelected[group] == "" && selected[group] == "" {
+					unchanged = append(unchanged, group)
+				}
+			}
+			if len(unchanged) > 0 {
+				actual, err := c.nodeOptions.Inspection.Selected(ctx, unchanged)
+				if err == nil {
+					for _, group := range unchanged {
+						if actual[group] == plan.Name {
+							return true
+						}
+					}
+				}
 			}
 		}
 	}
 	return false
 }
 
-func (c *runtimeCoordinator) hasSelectedSleepingNode(plan *RuntimePlan) bool {
+func (c *runtimeCoordinator) hasSelectedSleepingNode(ctx context.Context, plan *RuntimePlan, alreadyRunning bool) bool {
 	if c.nodeOptions == nil || plan == nil {
 		return false
 	}
@@ -144,7 +176,14 @@ func (c *runtimeCoordinator) hasSelectedSleepingNode(plan *RuntimePlan) bool {
 	}
 	_ = json.Unmarshal(plan.Payload(), &data)
 	for _, node := range c.nodes {
-		if !node.awake && node.plan.Activation != nil && node.plan.Activation.Mode == "auto" && nodeSelectedInMap(node.plan, data.Selected, nil) {
+		if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
+			continue
+		}
+		if alreadyRunning {
+			if c.nodeSelectedInResident(ctx, node.plan, data.Selected, data.Selected) {
+				return true
+			}
+		} else if nodeSelectedOnInstall(node.plan, data.Selected) {
 			return true
 		}
 	}
@@ -193,7 +232,7 @@ func (c *runtimeCoordinator) prepareNodes(ctx context.Context, plan *RuntimePlan
 		}
 		n := &nodeRuntime{plan: node.Clone(), observed: "stopped", nextCheck: c.now()}
 		n.awake = node.Activation == nil || node.Activation.Mode != "auto" || persisted[node.ID].Awake
-		if !n.awake && nodeSelectedInMap(node, data.Selected, nil) {
+		if !n.awake && nodeSelectedOnInstall(node, data.Selected) {
 			n.awake = true
 		}
 		if node.Type == "byedpi" {

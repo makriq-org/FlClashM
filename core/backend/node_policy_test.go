@@ -552,6 +552,57 @@ func TestSelectedSleepingReserveWakesWithoutPolling(t *testing.T) {
 			t.Fatalf("failed commit leaked %d running processes", running)
 		}
 	})
+
+	// 6. После сброса выбора на первый элемент (не наш узел) повторный apply
+	// с неизменной пустой картой не должен будить резерв по DefaultSelectedGroups,
+	// если в фактическом Inspection.Selected выбрана другая группа/узел.
+	t.Run("unchanged empty selected-map does not falsely wake default-selected reserve", func(t *testing.T) {
+		mechanism := newNodeHost()
+		mechanism.groupHealthy = true
+		engine := newHost()
+		b, err := Open(newStore(t), engine, selectionHostEngine{hostEngine{engine}}, nil, hostPlatform{engine}, NodeOptions{
+			Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", Now: mechanism.now, ManualTicks: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		node := reservePlan()
+		node.Activation.SelectorGroups = []string{"Main"}
+		node.Activation.DefaultSelectedGroups = []string{"Main"}
+		node.Activation.ResetSelectedGroups = nil
+		makeInput := func(selected map[string]string) string {
+			raw, _ := json.Marshal(map[string]any{"nodes": []NodePlan{node}, "selected-map": selected})
+			return string(raw)
+		}
+
+		// Старт с явным Main=DIRECT — резерв спит.
+		run(t, b, "connect", "connect", makeInput(map[string]string{"Main": "DIRECT"}))
+		if b.Snapshot().Nodes[0].Awake {
+			t.Fatal("reserve woke while DIRECT selected")
+		}
+		// Сброс выбора (ForceSet("") оставляет Main на первом элементе DIRECT).
+		run(t, b, "reset", "apply", makeInput(map[string]string{}))
+		if b.Snapshot().Nodes[0].Awake {
+			t.Fatal("reserve woke on reset when first member is not the reserve")
+		}
+		// Повторный apply с другой группой, но неизменной пустой записью Main:
+		// Inspection.Selected == false, резерв обязан остаться спящим.
+		run(t, b, "other-group", "apply", makeInput(map[string]string{"Other": "DIRECT"}))
+		if b.Snapshot().Nodes[0].Awake {
+			t.Fatal("unchanged empty selected-map falsely woke default-selected reserve")
+		}
+		// Но если фактический Inspection.Selected показывает, что выбран резерв —
+		// следующий apply пробуждает его.
+		mechanism.mu.Lock()
+		mechanism.selected["Main"] = node.Name
+		mechanism.mu.Unlock()
+		run(t, b, "actual-selected", "apply", makeInput(map[string]string{"Other": "REJECT"}))
+		if !b.Snapshot().Nodes[0].Awake {
+			t.Fatal("actually selected reserve did not wake on unchanged empty selected-map")
+		}
+	})
 }
 
 type failingCommitStore struct {
