@@ -22,7 +22,7 @@ require (
 // Keep the newer browser fingerprints from the upstream v1.9.0-mod-meta
 // branch. Its pseudo-version sorts below mihomo's tagged dependency,
 // so select the reviewed branch commit explicitly with replace.
-replace github.com/metacubex/utls => github.com/metacubex/utls v0.0.0-20260930132604-78c9290bf587
+replace github.com/metacubex/utls => github.com/metacubex/utls v1.8.8
 
 require (
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
