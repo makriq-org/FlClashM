@@ -4,7 +4,6 @@ import 'dart:io';
 
 import '../clash/lib.dart';
 import '../product/backend/backend.dart';
-import 'desktop/model.dart';
 import 'interface.dart';
 import 'method.dart';
 

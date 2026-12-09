@@ -4,8 +4,9 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 
 import 'print.dart';
-import 'protocol.dart';
 import 'string.dart';
+
+const protocolSchemes = ['clash', 'clashmeta', 'flclash', 'flclashx', 'clashx'];
 
 String? profileUrlFromQrCodes(Iterable<String?> values) {
   for (final value in values) {

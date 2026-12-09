@@ -89,5 +89,26 @@ dependencies:
         'lib/product/services/app_update_install_journal.dart',
       });
     });
+
+    test('rejects desktop dependencies and Process.run in lib/', () {
+      final dir = Directory.systemTemp.createTempSync('arch-boundary-desktop-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      File('${dir.path}/pubspec.yaml').writeAsStringSync(
+        'name: flclashx\ndependencies:\n  window_manager: ^0.5.0\n',
+      );
+      File('${dir.path}/lib/common/runner.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          "import 'dart:io';\nFuture<void> f() async { await Process.run('id', []); }\n",
+        );
+
+      final failures = <String>[];
+      scanArchitecturalBoundaries(rootDir: dir, failures: failures);
+
+      expect(failures, hasLength(2));
+      expect(failures.join('\n'), contains('window_manager'));
+      expect(failures.join('\n'), contains('Process.run'));
+    });
   });
 }

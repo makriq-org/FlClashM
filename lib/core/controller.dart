@@ -20,11 +20,7 @@ class CoreController {
   Future<void> _hostVisibilityTail = Future.value();
 
   CoreController._internal() {
-    if (system.isAndroid) {
-      _interface = coreLib!;
-    } else {
-      _interface = coreService!;
-    }
+    _interface = coreLib!;
   }
 
   @visibleForTesting
@@ -60,7 +56,6 @@ class CoreController {
     if (!isExists) {
       await homeDir.create(recursive: true);
     }
-    await system.grantHomeDirAccess(homePath);
   }
 
   static Future<void> initGeo() async {

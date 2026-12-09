@@ -4,8 +4,19 @@ import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/models.dart';
 
-import 'desktop/model.dart';
 import 'method.dart';
+
+enum CoreLifecycleOutcome { applied, coalesced, superseded }
+
+final class CoreLifecycleResult {
+  final int revision;
+  final CoreLifecycleOutcome outcome;
+
+  const CoreLifecycleResult({
+    required this.revision,
+    required this.outcome,
+  });
+}
 
 mixin CoreInterface {
   Future<CoreLifecycleResult> start();

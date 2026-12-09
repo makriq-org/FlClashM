@@ -6,17 +6,32 @@ const libRootPath = 'lib';
 /// Only updater-local Android UI journals may access SharedPreferences directly.
 /// Runtime, profile, and application settings live in the Go backend.
 const allowedSharedPreferencesFiles = <String>{
-  'lib/common/preferences_store.dart',
   'lib/product/services/app_update_install_journal.dart',
   'lib/product/services/app_update_manifest_rollback.dart',
 };
 
+/// Forbidden telemetry/Firebase packages and desktop-only dependencies
+/// (FlClashM is strictly Android-only).
 const forbiddenPubspecPackages = <String>{
   'firebase_core',
   'firebase_analytics',
   'firebase_crashlytics',
   'firebase_messaging',
+  'window_manager',
+  'desktop_multi_window',
+  'win32',
+  'win32_registry',
+  'hotkey_manager',
+  'screen_retriever',
+  'launch_at_startup',
+  'tray',
+  'window',
+  'window_ext',
+  'proxy',
+  'flutter_js',
 };
+
+final RegExp _processSpawnPattern = RegExp(r'\bProcess\.(?:run|start)\b');
 
 void main() {
   final failures = <String>[];
@@ -104,6 +119,13 @@ BoundaryScanResult scanArchitecturalBoundaries({
           'Forbidden package import `$uri` in `$relativePath`.',
         );
       }
+    }
+
+    if (_processSpawnPattern.hasMatch(content)) {
+      failures.add(
+        'Direct `Process.run`/`Process.start` in `$relativePath` is '
+        'forbidden; external processes belong to the Go backend.',
+      );
     }
   }
 

@@ -38,21 +38,10 @@ class SystemAction extends _$SystemAction {
   @protected
   Future<void> cleanupExitResources(bool needSave) async {
     final saveOperation = needSave ? _savePreferencesSafely() : null;
-    final tray = trayPort;
-    if (tray != null) {
-      await tray.shutdown().onError<Object>((error, stackTrace) {
-        commonPrint.log(
-          'Tray shutdown failed: ${compactError(error)}',
-          logLevel: LogLevel.error,
-        );
-      });
-    }
     await Future.wait([
       ?saveOperation,
       fileLogger.dispose(),
       bootGuard.markClosed(),
-      if (systemDnsCoordinator != null) systemDnsCoordinator!.shutdown(),
-      ?systemProxyQueue?.close(),
     ]);
   }
 
@@ -69,28 +58,11 @@ class SystemAction extends _$SystemAction {
 
   @protected
   Future<void> savePreferences() async {
-    final port = windowPort;
-    if (port != null) {
-      try {
-        final current = ref.read(windowSettingProvider);
-        final geometry = await port.captureNormalGeometry(current);
-        if (geometry != null) {
-          ref.read(windowSettingProvider.notifier).value = geometry;
-        }
-      } catch (error) {
-        commonPrint.log(
-          'Window geometry capture failed: ${compactError(error)}',
-          logLevel: LogLevel.warning,
-        );
-      }
-    }
     await preferences.saveConfig(ref.read(configProvider));
   }
 
   @protected
-  Future<void> closeWindow() async {
-    await windowPort?.close();
-  }
+  Future<void> closeWindow() async {}
 
   @protected
   Future<void> closeCore() async {
@@ -101,24 +73,17 @@ class SystemAction extends _$SystemAction {
   @protected
   Future<void> exitApplication() async {
     await system.exit();
-    windowPort?.forceExit();
   }
 
   Future<void> handleClose([bool exit = true]) async {
     if (ref.read(appSettingProvider).minimizeOnExit || !exit) {
-      if (system.isDesktop) {
-        await _savePreferencesSafely();
-      }
       await system.back();
-      await windowPort?.hide();
     } else {
       await handleExit();
     }
   }
 
-  Future<void> updateVisible() async {
-    await windowPort?.toggle();
-  }
+  Future<void> updateVisible() async {}
 
   void updateTun() {
     ref
@@ -134,9 +99,11 @@ class SystemAction extends _$SystemAction {
 
   Future<void> copyProxyEnv() async {
     final port = ref.read(effectiveMixedPortProvider);
-    await Clipboard.setData(
-      ClipboardData(text: proxyEnvCommand(port, isWindows: system.isWindows)),
-    );
+    final command =
+        'export https_proxy=http://127.0.0.1:$port '
+        'http_proxy=http://127.0.0.1:$port '
+        'all_proxy=socks5://127.0.0.1:$port';
+    await Clipboard.setData(ClipboardData(text: command));
   }
 
   void updateAutoLaunch() {
@@ -145,17 +112,7 @@ class SystemAction extends _$SystemAction {
         .update((state) => state.copyWith(autoLaunch: !state.autoLaunch));
   }
 
-  Future<void> updateTray() async {
-    await trayPort?.update(
-      trayState: ref.read(trayStateProvider),
-      traffic: ref.read(
-        trafficsProvider.select(
-          (state) => state.list.safeLast(const Traffic()),
-        ),
-      ),
-      read: globalState.container.read,
-    );
-  }
+  Future<void> updateTray() async {}
 
   Future<void> updateLocalIp() async {
     ref.read(localIpProvider.notifier).value = null;

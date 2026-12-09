@@ -10,7 +10,6 @@ import '../clash/lib.dart';
 
 import 'package:flclashx/common/boot_guard.dart';
 import 'package:flclashx/common/common.dart';
-import 'package:flclashx/common/system_dns.dart';
 import 'package:flclashx/core/core.dart';
 import 'package:flclashx/database/database.dart';
 import 'package:flclashx/enum/enum.dart';

@@ -3,7 +3,6 @@ import 'dart:async';
 import '../product/backend/frontend_settings.dart';
 
 import 'package:flclashx/common/common.dart';
-import 'package:flclashx/common/system_dns.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/providers/providers.dart';
@@ -68,12 +67,6 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
         ref.read(setupActionProvider.notifier).syncSuspend();
       }
     });
-    final systemDns = systemDnsCoordinator;
-    if (systemDns != null) {
-      ref.listenManual(shouldPatchSystemDnsProvider, (prev, next) {
-        unawaited(systemDns.sync(next));
-      }, fireImmediately: true);
-    }
   }
 
   @override
