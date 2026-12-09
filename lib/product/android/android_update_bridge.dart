@@ -9,7 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as path;
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../clash/clash.dart';
+import '../../clash/lib.dart';
 import '../../common/common.dart';
 import '../../state.dart';
 import '../../ui/context.dart';
@@ -37,7 +37,7 @@ class DioAppUpdateHttpClient implements AppUpdateHttpClient {
     // The cancellation action can overtake request registration in the Go
     // executor. Retry briefly so an immediate user cancel is not lost.
     for (var attempt = 0; attempt < 3; attempt++) {
-      if (await clashCore.cancelTunnelHTTPRequest(requestId)) return;
+      if (await clashLib!.cancelTunnelHTTPRequest(requestId)) return;
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
   }

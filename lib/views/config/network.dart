@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flclashx/clash/clash.dart';
+import 'package:flclashx/clash/lib.dart';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/features/form/form.dart';

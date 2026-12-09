@@ -4,7 +4,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 
-import '../../clash/clash.dart';
+import '../../clash/lib.dart';
 import '../../enum/enum.dart';
 import '../../models/models.dart';
 import '../../plugins/app.dart';

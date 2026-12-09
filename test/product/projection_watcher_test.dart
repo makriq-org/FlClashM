@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flclashx/core/controller.dart';
-import 'package:flclashx/core/lib.dart';
 import 'package:flclashx/product/backend/projection_watcher.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -14,19 +13,17 @@ void main() {
       final values = <bool>[];
       final methods = <String>[];
       final core = CoreController.scoped(
-        CoreLib(
-          legacyInvoke: (method, data) async {
-            methods.add(method);
-            values.add(data! as bool);
-            if (attempts++ == 0) {
-              if (failure == 'exception') {
-                throw StateError('binder unavailable');
-              }
-              return failure == 'rejected' ? false : null;
+        legacyInvoke: (method, data) async {
+          methods.add(method);
+          values.add(data! as bool);
+          if (attempts++ == 0) {
+            if (failure == 'exception') {
+              throw StateError('binder unavailable');
             }
-            return true;
-          },
-        ),
+            return failure == 'rejected' ? false : null;
+          }
+          return true;
+        },
       );
       final errors = <Object>[];
       final visibility = HostVisibilityProjection(onError: errors.add);
@@ -55,12 +52,10 @@ void main() {
       final acknowledgement = Completer<bool>();
       var calls = 0;
       final core = CoreController.scoped(
-        CoreLib(
-          legacyInvoke: (_, _) {
-            calls++;
-            return acknowledgement.future;
-          },
-        ),
+        legacyInvoke: (_, _) {
+          calls++;
+          return acknowledgement.future;
+        },
       );
       final visibility = HostVisibilityProjection()
         ..synchronize('backend', () => core.syncHostActive(true));
@@ -121,15 +116,13 @@ void main() {
     final applied = <bool>[];
     final sent = <bool>[];
     final core = CoreController.scoped(
-      CoreLib(
-        legacyInvoke: (_, data) async {
-          final visible = data! as bool;
-          sent.add(visible);
-          if (visible) await first.future;
-          applied.add(visible);
-          return true;
-        },
-      ),
+      legacyInvoke: (_, data) async {
+        final visible = data! as bool;
+        sent.add(visible);
+        if (visible) await first.future;
+        applied.add(visible);
+        return true;
+      },
     );
     final restoration = core.syncHostActive(true);
     await Future<void>.delayed(Duration.zero);
@@ -147,13 +140,11 @@ void main() {
     var attempts = 0;
     final sent = <bool>[];
     final core = CoreController.scoped(
-      CoreLib(
-        legacyInvoke: (_, data) async {
-          sent.add(data! as bool);
-          if (attempts++ == 0) throw StateError('unavailable');
-          return true;
-        },
-      ),
+      legacyInvoke: (_, data) async {
+        sent.add(data! as bool);
+        if (attempts++ == 0) throw StateError('unavailable');
+        return true;
+      },
     );
     final failed = core.syncHostActive(true);
     final next = core.syncHostActive(false);
