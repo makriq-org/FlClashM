@@ -118,9 +118,20 @@ class ProfilesAction extends _$ProfilesAction {
   }
 
   void putProfile(Profile profile) {
-    ref.read(profilesProvider.notifier).put(profile);
-    if (ref.read(currentProfileIdProvider) != null) return;
-    ref.read(currentProfileIdProvider.notifier).value = profile.id;
+    unawaited(_putProfile(profile));
+  }
+
+  Future<void> _putProfile(Profile profile, {bool persisted = false}) async {
+    final profiles = ref.read(profilesProvider.notifier);
+    final existing = persisted
+        ? await database.profilesDao.query().get()
+        : ref.read(profilesProvider);
+    final labeled = existing.optimizeLabel(profile);
+    final saved = persisted && labeled == profile
+        ? true
+        : await profiles.putAsync(labeled);
+    if (!saved || ref.read(currentProfileIdProvider) != null) return;
+    ref.read(currentProfileIdProvider.notifier).value = labeled.id;
   }
 
   Future<List<Profile>> providerUsers(Profile profile) async {
@@ -219,10 +230,13 @@ class ProfilesAction extends _$ProfilesAction {
     if (platformFile == null) return;
     final bytes = await platformFile.readBytes();
     _showProfiles();
+    final initial = ref
+        .read(profilesProvider.notifier)
+        .labeled(Profile.normal(label: platformFile.name));
     final profile = await globalState.loadingRun(
       tag: LoadingTag.profiles,
       () => _withAgeSecretKey(
-        Profile.normal(label: platformFile.name),
+        initial,
         (profile) => profile.saveFile(
           bytes,
           validate: (path, key) => _core.validateProfile(path, key),
@@ -231,7 +245,7 @@ class ProfilesAction extends _$ProfilesAction {
       title: currentAppLocalizations.addProfile,
     );
     if (profile != null) {
-      putProfile(profile);
+      await _putProfile(profile, persisted: true);
     }
   }
 
@@ -332,22 +346,23 @@ class ProfilesAction extends _$ProfilesAction {
     bool sendDeviceHeaders = true,
   }) async {
     _showProfiles();
+    final baseProfile = Profile.normal(
+      label: label,
+      url: link,
+      sendDeviceHeaders: sendDeviceHeaders,
+    ).copyWith(ageSecretKey: ageSecretKey);
+    final initial = label == null || label.isEmpty
+        ? baseProfile
+        : ref.read(profilesProvider.notifier).labeled(baseProfile);
     final profile = await globalState.loadingRun(
       tag: LoadingTag.profiles,
       () => link.isShareLink
           ? _fromShareLinks(Profile.normal(label: label), [link])
-          : _withAgeSecretKey(
-              Profile.normal(
-                label: label,
-                url: link,
-                sendDeviceHeaders: sendDeviceHeaders,
-              ).copyWith(ageSecretKey: ageSecretKey),
-              _download,
-            ),
+          : _withAgeSecretKey(initial, _download),
       title: currentAppLocalizations.addProfile,
     );
     if (profile != null) {
-      putProfile(profile);
+      await _putProfile(profile, persisted: true);
       noticeDeviceHeaders(profile, manual: true);
     }
   }
@@ -417,23 +432,29 @@ class ProfilesAction extends _$ProfilesAction {
       for (final link in links)
         if (link.isShareLink) link,
     ];
+    final items = [
+      for (final link in links)
+        if (!link.isShareLink)
+          (profile: Profile.normal(url: link), shareLinks: const <String>[])
+        else if (link == shareLinks.first)
+          (profile: Profile.normal(), shareLinks: shareLinks),
+    ];
+    final imported = List<Profile?>.filled(items.length, null);
     await globalState.batchRun(
-      [
-        for (final link in links)
-          if (!link.isShareLink)
-            (profile: Profile.normal(url: link), shareLinks: const <String>[])
-          else if (link == shareLinks.first)
-            (profile: Profile.normal(), shareLinks: shareLinks),
-      ],
-      (item) async => putProfile(
-        await (item.shareLinks.isEmpty
-            ? _download(item.profile)
-            : _fromShareLinks(item.profile, item.shareLinks)),
-      ),
-      label: (item) => item.shareLinks.firstOrNull ?? item.profile.url,
+      [for (final (index, item) in items.indexed) (index: index, item: item)],
+      (entry) async {
+        imported[entry.index] = await (entry.item.shareLinks.isEmpty
+            ? _download(entry.item.profile)
+            : _fromShareLinks(entry.item.profile, entry.item.shareLinks));
+      },
+      label: (entry) =>
+          entry.item.shareLinks.firstOrNull ?? entry.item.profile.url,
       concurrency: maxConcurrentImports,
       tag: LoadingTag.profiles,
     );
+    for (final profile in imported.nonNulls) {
+      await _putProfile(profile, persisted: true);
+    }
   }
 
   Future<Profile> _download(Profile profile) {
@@ -480,12 +501,13 @@ class ProfilesAction extends _$ProfilesAction {
         ? first
         : appLocalizations.proxiesProfileLabel(first, proxies.length);
     final config = await encodeYamlTask({'proxies': proxies});
-    return profile
-        .copyWith(label: profile.label.takeFirstValid([label]))
-        .saveFile(
-          utf8.encode(config),
-          validate: (path, _) => _core.validateConfig(path),
-        );
+    final nextProfile = ref
+        .read(profilesProvider.notifier)
+        .labeled(profile.copyWith(label: profile.label.takeFirstValid([label])));
+    return nextProfile.saveFile(
+      utf8.encode(config),
+      validate: (path, _) => _core.validateConfig(path),
+    );
   }
 
   Future<void> addProfileFormQrCode() async {

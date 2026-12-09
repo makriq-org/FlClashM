@@ -101,8 +101,8 @@ index 646711d..87b0723 100644
 +            break;
              
          case 'I':
-             if (get_addr(optarg, &params.baddr) < 0)
-@@ -1352,6 +1381,9 @@ int parse_args(int argc, char **argv)
+             if (get_addr(optarg, &dp->baddr) < 0)
+@@ -1354,6 +1383,9 @@ int parse_args(int argc, char **argv)
          params.ipv6 = 0;
      }
      if (!params.mode) params.mode |= (MODE_SOCKS4 | MODE_SOCKS5);

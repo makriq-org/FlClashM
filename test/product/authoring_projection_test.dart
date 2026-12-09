@@ -2,12 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/drift.dart'
-    show ApplyInterceptor, BatchedStatements, QueryExecutor, QueryInterceptor;
+    show
+        ApplyInterceptor,
+        BatchedStatements,
+        QueryExecutor,
+        QueryInterceptor,
+        driftRuntimeOptions;
 
 import 'package:drift/native.dart';
 import 'package:flclashx/database/database.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/product/backend/backend_client.dart';
+import 'package:flclashx/providers/providers.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Map<String, dynamic> copy(Map<String, dynamic> value) =>
@@ -15,6 +22,7 @@ Map<String, dynamic> copy(Map<String, dynamic> value) =>
 
 class AuthoringHost {
   int revision = 1;
+  int profileRevision = 1;
   bool conflict = false;
   bool failCleanup = false;
   bool failSnapshot = false;
@@ -22,7 +30,10 @@ class AuthoringHost {
   int sequence = 1;
   final blobs = <String, List<int>>{};
   List<dynamic> deletedProfileIds = [];
+  Map<String, dynamic> settings = {};
   Future<void> Function()? beforeAuthoringSnapshot;
+  Future<void> Function()? beforeAuthoringReplace;
+  Future<void> Function()? beforeSettingsWrite;
   final methods = <String>[];
   Map<String, dynamic> collections = {
     for (final name in [
@@ -58,9 +69,11 @@ class AuthoringHost {
           'catalog': {
             'revision': revision,
             'profiles': [
-              for (final p in profiles) {'metadata': p, 'revision': revision},
+              for (final p in profiles)
+                {'metadata': p, 'revision': profileRevision},
             ],
-            'settings': {},
+            'authoring': collections,
+            'settings': settings,
           },
         };
       case 'runtime.view':
@@ -73,14 +86,29 @@ class AuthoringHost {
           'profiles': profiles,
           'collections': collections,
         };
+      case 'settings.patch':
+        await beforeSettingsWrite?.call();
+        final patch = Map<String, dynamic>.from(
+          (request['params'] as Map)['patch'] as Map,
+        );
+        settings.addAll(patch);
+        sequence++;
+        result = {'status': 'succeeded', 'revision': ++revision};
+      case 'profile.select':
+        await beforeSettingsWrite?.call();
+        settings['currentProfileId'] =
+            (request['params'] as Map)['profileId'];
+        sequence++;
+        result = {'status': 'succeeded', 'revision': ++revision};
       case 'authoring.replace':
+        await beforeAuthoringReplace?.call();
         final params = request['params'] as Map;
         if (conflict || params['expectedRevision'] != revision) {
           return {
             'apiVersion': 1,
             'error': {
               'code': 'conflict',
-              'message': 'authoring revision changed',
+              'message': 'profile revision changed',
             },
           };
         }
@@ -100,7 +128,9 @@ class AuthoringHost {
             Map<String, dynamic>.from(p as Map),
         ];
         sequence++;
-        result = {'status': 'succeeded', 'revision': ++revision};
+        revision++;
+        profileRevision = revision;
+        result = {'status': 'succeeded', 'revision': revision};
       case 'blob.create':
         blobs['transfer'] = [];
         result = {'token': 'transfer'};
@@ -540,6 +570,174 @@ void main() {
       );
       expect((await db.scriptsDao.query().get()).single.label, 'Large');
       expect(host.methods.where((m) => m == 'blob.delete'), hasLength(2));
+    },
+  );
+
+  test(
+    'concurrent settings/selection writes and authoring.replace never conflict',
+    () async {
+      final host = AuthoringHost();
+      final client = BackendClient(
+        transport: host.invoke,
+        events: const Stream.empty(),
+      );
+      final db = Database.backend(client, executor: NativeDatabase.memory());
+      addTearDown(db.close);
+      addTearDown(client.detach);
+      await client.attach();
+      await db.refreshFromGo();
+      final profile = (await db.profilesDao.query().get()).single;
+
+      // Case 1: profile.select starts first and advances catalog revision while
+      // an authoring write is already queued from the previous revision.
+      final selectEntered = Completer<void>();
+      final releaseSelect = Completer<void>();
+      host.beforeSettingsWrite = () async {
+        selectEntered.complete();
+        await releaseSelect.future;
+      };
+      final selectTask = client.command('profile.select', {
+        'profileId': profile.id,
+      });
+      await selectEntered.future;
+      final putTask = db.profiles.put(
+        profile.copyWith(label: 'Renamed During Select').toCompanion(),
+      );
+      releaseSelect.complete();
+      await Future.wait([selectTask, putTask]);
+
+      expect(host.settings['currentProfileId'], profile.id);
+      expect(host.profiles.single['label'], 'Renamed During Select');
+      expect(host.revision, 3);
+      expect(db.authoringRevision, 3);
+
+      // Case 2: authoring.replace starts first while settings.patch arrives
+      // concurrently.
+      host.beforeSettingsWrite = null;
+      final replaceEntered = Completer<void>();
+      final releaseReplace = Completer<void>();
+      host.beforeAuthoringReplace = () async {
+        replaceEntered.complete();
+        await releaseReplace.future;
+      };
+      final secondPut = db.profiles.put(
+        profile.copyWith(label: 'Renamed Before Patch').toCompanion(),
+      );
+      await replaceEntered.future;
+      final patchTask = client.command('settings.patch', {
+        'patch': {
+          'appSetting': {'hidden': true},
+        },
+      });
+      releaseReplace.complete();
+      await Future.wait([secondPut, patchTask]);
+
+      expect(host.profiles.single['label'], 'Renamed Before Patch');
+      expect(host.settings['appSetting'], {'hidden': true});
+      expect(host.revision, 5);
+    },
+  );
+
+  test(
+    'real profile or authoring change after refresh still triggers CAS conflict',
+    () async {
+      final host = AuthoringHost();
+      final client = BackendClient(
+        transport: host.invoke,
+        events: const Stream.empty(),
+      );
+      final db = Database.backend(client, executor: NativeDatabase.memory());
+      addTearDown(db.close);
+      addTearDown(client.detach);
+      await client.attach();
+      await db.refreshFromGo();
+      final profile = (await db.profilesDao.query().get()).single;
+
+      // Simulate an external authoring mutation followed by a client snapshot
+      // refresh without refreshing the Drift projection.
+      host.collections['rules'] = [
+        {
+          ...const Rule(id: 9, content: 'external.test').toJson(),
+          'profileId': null,
+        },
+      ];
+      host.revision++;
+      host.sequence++;
+      await client.refresh();
+
+      await expectLater(
+        db.profiles.put(profile.copyWith(label: 'Stale Write').toCompanion()),
+        throwsA(
+          isA<BackendException>().having(
+            (e) => e.isRevisionConflict,
+            'conflict',
+            isTrue,
+          ),
+        ),
+      );
+      expect(host.profiles.single['label'], 'Before');
+    },
+  );
+
+  test(
+    'putProfile waits for profile write before selecting and skips no-op writes',
+    () async {
+      final previousWarn = driftRuntimeOptions.dontWarnAboutMultipleDatabases;
+      driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+      final host = AuthoringHost();
+      final client = BackendClient(
+        transport: host.invoke,
+        events: const Stream.empty(),
+      );
+      final db = Database.backend(client, executor: NativeDatabase.memory());
+      final previousDb = database;
+      database = db;
+      addTearDown(() async {
+        database = previousDb;
+        driftRuntimeOptions.dontWarnAboutMultipleDatabases = previousWarn;
+        await db.close();
+        await client.detach();
+      });
+      await client.attach();
+      await db.refreshFromGo();
+
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final profilesSub = container.listen(profilesProvider, (_, _) {});
+      addTearDown(profilesSub.close);
+      final selected = Completer<String>();
+      final selectedSub = container.listen(currentProfileIdProvider, (_, next) {
+        if (next != null && !selected.isCompleted) {
+          selected.complete(next);
+        }
+      });
+      addTearDown(selectedSub.close);
+      await Future<void>.delayed(Duration.zero);
+
+      final existing = container.read(profilesProvider).single;
+      expect(
+        await container.read(profilesProvider.notifier).putAsync(existing),
+        isTrue,
+      );
+      expect(host.methods.where((m) => m == 'authoring.replace'), isEmpty);
+
+      final replaceEntered = Completer<void>();
+      final releaseReplace = Completer<void>();
+      host.beforeAuthoringReplace = () async {
+        replaceEntered.complete();
+        await releaseReplace.future;
+      };
+      container
+          .read(profilesActionProvider.notifier)
+          .putProfile(existing.copyWith(label: 'Updated First'));
+      await replaceEntered.future;
+      // Selection must not happen before the profile write finishes.
+      expect(container.read(currentProfileIdProvider), isNull);
+
+      releaseReplace.complete();
+      expect(await selected.future, existing.id);
+      expect(container.read(currentProfileIdProvider), existing.id);
+      expect(host.profiles.single['label'], 'Updated First');
     },
   );
 }

@@ -774,7 +774,7 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 		}
 		// Persisted Applied describes the last commit, not an engine resident in
 		// this process. Every in-place optimization requires fresh observations.
-		unchanged := resident && samePlan && !(c.keepNodesWarm && !next.Desired.Running && !c.nodesExecuting)
+		unchanged := resident && samePlan && !(c.keepNodesWarm && !next.Desired.Running && !c.nodesExecuting) && !(next.Desired.Running && c.hasSelectedSleepingNode(e.ctx, plan, previous.Applied != nil && previous.Applied.Running))
 		if err = c.current(e); err == nil && !unchanged {
 			var patched bool
 			var patchErr error

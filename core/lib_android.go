@@ -282,6 +282,7 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 		return false
 	}
 	tunCfg := currentConfig.General.Tun
+	ipv6Address := state.GetIpv6Address()
 	if fd != 0 {
 		guard := isolation.NewGuard(isolationPolicy(), tunOwnerResolver{handler: tunHandler})
 		guard.SetCapability(isolationCapability())
@@ -295,7 +296,7 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 		tunCfg.Stack = constant.TunGvisor
 	}
 	if fd != 0 {
-		tunListener, err := t.Start(fd, tunCfg, trafficTunnel)
+		tunListener, err := t.Start(fd, tunCfg, ipv6Address, trafficTunnel)
 		if err != nil {
 			log.Errorln("handleStartTun: t.Start failed: %v", err)
 			// fd ownership: the Kotlin caller no longer closes the fd on a false
@@ -401,6 +402,7 @@ func handleGetAndroidVpnOptions() string {
 		Enable:           state.CurrentState.VpnProps.Enable,
 		Port:             mixedPort,
 		Ipv4Address:      state.DefaultIpv4Address,
+		Ipv6:             state.CurrentState.VpnProps.Ipv6,
 		Ipv6Address:      state.GetIpv6Address(),
 		AccessControl:    state.CurrentState.VpnProps.AccessControl,
 		SystemProxy:      systemProxy,

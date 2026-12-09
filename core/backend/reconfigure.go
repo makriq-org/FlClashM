@@ -35,10 +35,8 @@ func (c *runtimeCoordinator) tryPreparedTransition(e *execution, previous Docume
 		if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
 			continue
 		}
-		for _, name := range prepared.Selected {
-			if name == node.plan.Name {
-				return false, nil
-			}
+		if nodeSelectedOnInstall(node.plan, prepared.Selected) {
+			return false, nil
 		}
 	}
 	if !c.nodesExecuting {
@@ -115,20 +113,17 @@ func (c *runtimeCoordinator) trySelection(e *execution, previous Document, next 
 		return true, err
 	}
 	if running && c.nodeOptions != nil {
-		var data struct {
+		var before, data struct {
 			Selected map[string]string `json:"selected-map"`
 		}
+		_ = json.Unmarshal(old.Payload(), &before)
 		_ = json.Unmarshal(next.Payload(), &data)
 		for _, id := range c.nodeOrder {
 			node := c.nodes[id]
 			if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
 				continue
 			}
-			selected := false
-			for _, name := range data.Selected {
-				selected = selected || name == node.plan.Name
-			}
-			if !selected {
+			if !c.nodeSelectedInResident(e.ctx, node.plan, data.Selected, before.Selected) {
 				continue
 			}
 			if err = c.launchSelectedNode(e.ctx, node); err != nil {

@@ -9,7 +9,7 @@ Flutter does not bundle or download another copy.
 The list was copied from `romanvht/ByeByeDPI` under GPL-3.0, from
 `app/src/main/assets/proxytest_strategies.list`.
 
-Strategy source commit: `ee87264e3bab779d3c23e41e11c45d5f8189faec`
+Strategy source commit: `e0061427e7d1fea14b4178c908c5f8c2d60d8b3f`
 
 Renovate tracks the source repository's `master` branch through this commit.
 Its PR updates the reference only: before merging, copy the strategy file from
@@ -21,7 +21,7 @@ The Android build applies both `tool/patches/byedpi-android-ifaddrs.patch` and
 `tool/patches/byedpi-socks-auth.patch` before compilation and links libdl. The
 SOCKS5 listener can require RFC 1929 username/password authentication from a
 private credentials file. The authenticated UDP relay pairs with
-`tool/patches/mihomo-byedpi-udp-token.patch` to verify each relay packet with
+`tool/patches/mihomo-socks5-udp-token.patch` to verify each relay packet with
 a per-session token exchanged over the authenticated SOCKS5 connection.
 On API 21–23, interface-name lookup fails explicitly;
 literal IP addresses keep working. On API 24+, getifaddrs/freeifaddrs are resolved
