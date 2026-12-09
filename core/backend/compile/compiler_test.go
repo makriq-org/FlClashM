@@ -383,6 +383,8 @@ func TestExternalSecurityAndRemovedFieldsValidation(t *testing.T) {
 		"naiveproxy udp false":        `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, udp: false}`,
 		"naiveproxy tunnel-timeout":   `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, tunnel-timeout: 10m}`,
 		"naiveproxy connectivity":     `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, connectivity-check: {required: true}}`,
+		"naiveproxy always-on":        `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, always-on: true}`,
+		"byedpi always-on":            `{name: B, type: byedpi, always-on: true}`,
 		"byedpi mode":                 `{name: B, type: byedpi, mode: manual, strategy: '-d1'}`,
 		"byedpi legacy args":          `{name: B, type: byedpi, args: '-d1'}`,
 		"byedpi strategy+strategies":  `{name: B, type: byedpi, strategy: '-d1', strategies: ['-d2']}`,
@@ -433,6 +435,50 @@ func TestExternalSecurityAndRemovedFieldsValidation(t *testing.T) {
 	}
 	if _, err := CLIArguments(ByeDPIFallback, "fallbackArgs"); err != nil {
 		t.Fatalf("bundled fallback rejected %v", err)
+	}
+}
+
+func TestHeavyNodesAlwaysOnOption(t *testing.T) {
+	config := mustProfile(t, `
+proxies:
+  - name: OlcDefault
+    type: olcrtc
+    provider: jitsi
+    room: https://meet.example.org/r1
+    encryption-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - name: OlcAlways
+    type: olcrtc
+    provider: jitsi
+    room: https://meet.example.org/r2
+    encryption-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    always-on: true
+  - name: StormAlways
+    type: stormdns
+    domains: [v.example.com]
+    encryption: chacha20
+    encryption-key: secret
+    always-on: true
+  - name: QwdttAlways
+    type: qwdtt
+    server: vpn.example.com
+    port: 56003
+    password: secret
+    always-on: true
+`)
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	if len(nodes) != 4 {
+		t.Fatalf("expected 4 nodes, got %d", len(nodes))
+	}
+	if nodes[0].AlwaysOn {
+		t.Fatalf("OlcDefault should default AlwaysOn=false")
+	}
+	for _, n := range nodes[1:] {
+		if !n.AlwaysOn {
+			t.Fatalf("%s should have AlwaysOn=true", n.Name)
+		}
 	}
 }
 

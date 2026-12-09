@@ -136,6 +136,7 @@ Unsupported provider/transport combinations are rejected before the process star
 | `room-channel` | — | Optional channel name inside the room |
 | `transport` | depends on `provider` | `datachannel`, `vp8channel`, `seichannel`, `videochannel` |
 | `dns-server` | `system` | `system` or `host:port` |
+| `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
 | `transport-options` | — | Video/SEI transport options; forbidden for `datachannel` |
 
 `vp8channel`: `fps` (30), `batch-size` (64). `seichannel`: `fps` (30), `batch-size` (64), `fragment-size` (900), `ack-timeout` (`2s`). `videochannel`: `codec` (`qrcode`/`tile`), `width`, `height`, `fps`, `fragment-size`, `qr-recovery`, `tile-module`, `tile-rs` (defaults: `qrcode`, 1920×1080, `qr-recovery: low`; `tile` uses 1080×1080).
@@ -194,6 +195,7 @@ proxy-groups:
 | `resolvers` | `["system"]` | Resolvers: `system`, IP, `IP:port`, CIDR (up to 65536 addresses), or public `https://` list |
 | `preset` | `messenger` | Duplication and compression preset: `messenger` (`lz4`), `balanced` (`lz4`), `bulk` (`zstd`) |
 | `startup-mode` | `cached` | `cached` (from cache), `verified` (from cache with MTU re-check), `scan` (full scan) |
+| `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
 
 `resolvers` expand in order; duplicates are removed by IP keeping the first port. At most 32 public HTTPS lists per profile (without credentials/fragment or local download-server addresses; limits: 1 MiB, 15s, no redirects, refreshed every `24h`, stale cache used on failure).
 
@@ -229,6 +231,7 @@ proxy-groups:
 | `turn-servers` | VK addresses | list of `host` or `host:port` |
 | `turn-port` | VK port | 1…65535 |
 | `dns-server` | `system` | `system` or `IP:port` — the qWDTT resolver itself |
+| `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
 
 `port` is the port of the server listener that serves the chosen `tunnel`: `wdtt-server` opens separate sockets (`-listen` for `wireguard`, `-listen-direct` for `wireguard-direct`, `-listen-raw` for `raw-ip`). If the port does not match the mode, the server never answers the configuration request and the node stays disconnected.
 
@@ -242,9 +245,9 @@ Call links and VK sign-in are not required: qWDTT registers a VK Teams guest its
 
 ## 😴 Automatic node startup and sleep
 
-No lifecycle settings are needed in YAML — FlClashM manages built-in nodes automatically from mihomo’s live routing graph:
+By default, no lifecycle settings are needed in YAML — FlClashM manages built-in nodes automatically from mihomo’s live routing graph (any heavy node can opt out with `always-on: true`):
 
-- **Light nodes (`naiveproxy`, `byedpi`)** start immediately when a profile is prepared and remain ready for UI latency checks.
+- **Light nodes (`naiveproxy`, `byedpi`)** and **heavy nodes with `always-on: true`** start immediately when a profile is prepared, never sleep, and remain ready for UI latency checks.
 - **Heavy nodes (`olcrtc`, `stormdns`, `qwdtt`)** run only while the VPN is active and only when demanded by active rules or groups:
   - in `select`, only the currently selected member runs;
   - in `fallback`, nodes wake sequentially in order when earlier members are unhealthy (or immediately when pinned); on Android network changes, active `fallback` groups refresh immediately without waiting for their interval;

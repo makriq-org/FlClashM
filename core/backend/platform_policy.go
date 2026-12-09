@@ -405,7 +405,7 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 				return ctx.Err()
 			}
 			if err != nil {
-				if isHeavyNode(n.plan.Type) {
+				if isDemandManaged(n.plan) {
 					n.awake = false
 					n.observed = "sleeping"
 					n.wakeFailures++

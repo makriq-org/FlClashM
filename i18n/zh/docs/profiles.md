@@ -136,6 +136,7 @@ proxy-groups:
 | `room-channel` | — | 房间内可选通道名 |
 | `transport` | 取决于 `provider` | `datachannel`、`vp8channel`、`seichannel`、`videochannel` |
 | `dns-server` | `system` | `system` 或 `host:port` |
+| `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
 | `transport-options` | — | 视频/SEI 传输参数；`datachannel` 禁止此段 |
 
 `vp8channel`：`fps`（30）、`batch-size`（64）。`seichannel`：`fps`（30）、`batch-size`（64）、`fragment-size`（900）、`ack-timeout`（`2s`）。`videochannel`：`codec`（`qrcode`/`tile`）、`width`、`height`、`fps`、`fragment-size`、`qr-recovery`、`tile-module`、`tile-rs`（默认 `qrcode`、1920×1080、`qr-recovery: low`；`tile` 为 1080×1080）。
@@ -194,6 +195,7 @@ proxy-groups:
 | `resolvers` | `["system"]` | 解析器：`system`、IP、`IP:port`、CIDR（最多 65536 个地址）或公开 `https://` 列表 |
 | `preset` | `messenger` | 复制与压缩预设：`messenger`（`lz4`）、`balanced`（`lz4`）、`bulk`（`zstd`） |
 | `startup-mode` | `cached` | `cached`（从缓存启动）、`verified`（从缓存启动并重测 MTU）、`scan`（完整扫描） |
+| `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
 
 `resolvers` 按顺序展开；按 IP 去重并保留首次出现的端口。每个配置最多 32 个公开 HTTPS 列表（下载 URL 不得含凭据、片段或本地地址；限制：1 MiB、15 秒、禁止重定向、每 `24h` 刷新，失败时使用旧缓存）。
 
@@ -229,6 +231,7 @@ proxy-groups:
 | `turn-servers` | VK 地址 | `host` 或 `host:port` 列表 |
 | `turn-port` | VK 端口 | 1…65535 |
 | `dns-server` | `system` | `system` 或 `IP:port` — qWDTT 自身的解析器 |
+| `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
 
 `port` 是服务于所选 `tunnel` 的服务器监听端口：`wdtt-server` 使用独立套接字（`wireguard` 用 `-listen`，`wireguard-direct` 用 `-listen-direct`，`raw-ip` 用 `-listen-raw`）。端口与模式不匹配时，服务器不会响应配置请求，节点将保持未连接状态。
 
@@ -242,9 +245,9 @@ TURN 端口优先级：`turn-servers` 中的端口 → `turn-port` → VK 返回
 
 ## 😴 自动启动与休眠
 
-无需在 YAML 中编写任何生命周期配置——FlClashM 根据 mihomo 实时路由图自动管理内置节点：
+默认无需在 YAML 中编写生命周期配置——FlClashM 根据 mihomo 实时路由图自动管理内置节点（如需让某个重量节点保持常驻，可设置 `always-on: true`）：
 
-- **轻量节点（`naiveproxy`、`byedpi`）** 在准备配置时立即启动，随时可用于界面延迟测试。
+- **轻量节点（`naiveproxy`、`byedpi`）** 以及设置了 **`always-on: true` 的重量节点** 在准备配置时立即启动、不会休眠，并随时可用于界面延迟测试。
 - **重量节点（`olcrtc`、`stormdns`、`qwdtt`）** 仅在 VPN 运行期间且被活动规则或分组需要时启动：
   - 在 `select` 中仅运行当前选中的成员；
   - 在 `fallback` 中当前序成员不可用时按顺序依次唤醒（手动固定时立即唤醒）；Android 网络切换时会立即刷新活动的 `fallback` 分组，无需等待探测间隔；

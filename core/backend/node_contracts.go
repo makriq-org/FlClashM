@@ -14,6 +14,7 @@ type NodePlan struct {
 	Host     string            `json:"host"`
 	Port     int               `json:"port"`
 	UDP      bool              `json:"udp"`
+	AlwaysOn bool              `json:"alwaysOn,omitempty"`
 	Files    map[string]string `json:"files"`
 	Metadata map[string]string `json:"metadata"`
 }

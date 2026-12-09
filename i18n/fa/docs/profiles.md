@@ -158,6 +158,7 @@ proxy-groups:
 | `room-channel` | — | نام اختیاری کانال داخل اتاق |
 | `transport` | وابسته به `provider` | `datachannel`، `vp8channel`، `seichannel`، `videochannel` |
 | `dns-server` | `system` | `system` یا `host:port` |
+| `always-on` | `false` | اگر `true` باشد، خواب خودکار غیرفعال شده و نود همیشه فعال می‌ماند |
 | `transport-options` | — | گزینه‌های ویدیو/SEI؛ برای `datachannel` ممنوع است |
 
 برای `vp8channel`: مقدار `fps` (30)، `batch-size` (64). برای `seichannel`: `fps` (30)، `batch-size` (64)، `fragment-size` (900)، `ack-timeout` (`2s`). در `videochannel`: `codec` (`qrcode`/`tile`)، `width`، `height`، `fps`، `fragment-size`، `qr-recovery`، `tile-module`، `tile-rs` (پیش‌فرض: `qrcode`، 1920×1080، `qr-recovery: low`؛ برای `tile` اندازهٔ 1080×1080).
@@ -224,6 +225,7 @@ proxy-groups:
 | `resolvers` | `["system"]` | حل‌کننده‌ها: `system`، IP، `IP:port`، CIDR (تا 65536 نشانی) یا فهرست عمومی `https://` |
 | `preset` | `messenger` | پیش‌تنظیم تکرار و فشرده‌سازی: `messenger` (`lz4`)، `balanced` (`lz4`)، `bulk` (`zstd`) |
 | `startup-mode` | `cached` | `cached` (از کش)، `verified` (از کش با بررسی دوبارهٔ MTU)، `scan` (پویش کامل) |
+| `always-on` | `false` | اگر `true` باشد، خواب خودکار غیرفعال شده و نود همیشه فعال می‌ماند |
 
 منابع `resolvers` به‌ترتیب باز می‌شوند؛ موارد تکراری بر اساس IP حذف و اولین پورت نگه داشته می‌شود. هر پروفایل حداکثر 32 فهرست عمومی HTTPS دارد (بدون اعتبارنامه، fragment یا آدرس سرور محلی؛ محدودیت: 1 MiB، 15 ثانیه، بدون تغییرمسیر، تازه‌سازی هر `24h`، استفاده از کش قبلی در خطا).
 
@@ -263,6 +265,7 @@ proxy-groups:
 | `turn-servers` | آدرس‌های VK | فهرست `host` یا `host:port` |
 | `turn-port` | پورت VK | 1…65535 |
 | `dns-server` | `system` | `system` یا `IP:port` — خودِ resolver در qWDTT |
+| `always-on` | `false` | اگر `true` باشد، خواب خودکار غیرفعال شده و نود همیشه فعال می‌ماند |
 
 `port` پورت همان listener سروری است که `tunnel` انتخاب‌شده را سرویس می‌دهد: `wdtt-server` سوکت‌های جداگانه باز می‌کند (`-listen` برای `wireguard`، `-listen-direct` برای `wireguard-direct`، `-listen-raw` برای `raw-ip`). اگر پورت با حالت هم‌خوانی نداشته باشد، سرور به درخواست پیکربندی پاسخ نمی‌دهد و نود متصل نمی‌شود.
 
@@ -276,9 +279,9 @@ proxy-groups:
 
 ## 😴 راه‌اندازی خودکار و خواب نودها
 
-نیازی به تنظیم چرخهٔ حیات در YAML نیست — FlClashM نودهای داخلی را به‌طور خودکار بر اساس گراف مسیریابی زندهٔ mihomo مدیریت می‌کند:
+به‌طور پیش‌فرض نیازی به تنظیم چرخهٔ حیات در YAML نیست — FlClashM نودهای داخلی را بر اساس گراف مسیریابی زندهٔ mihomo مدیریت می‌کند (برای غیرفعال کردن خواب خودکار هر نود سنگین می‌توانید `always-on: true` بگذارید):
 
-- **نودهای سبک (`naiveproxy`، `byedpi`)** بلافاصله پس از آماده‌سازی پروفایل آماده می‌شوند و برای آزمایش تأخیر در رابط کاربری در دسترس‌اند.
+- **نودهای سبک (`naiveproxy`، `byedpi`)** و **نودهای سنگین با `always-on: true`** بلافاصله پس از آماده‌سازی پروفایل آماده می‌شوند، نمی‌خوابند و برای آزمایش تأخیر در رابط کاربری در دسترس‌اند.
 - **نودهای سنگین (`olcrtc`، `stormdns`، `qwdtt`)** فقط هنگام روشن بودن VPN و زمانی که قوانین یا گروه‌های فعال به آن‌ها نیاز دارند اجرا می‌شوند:
   - در `select` فقط عضو انتخاب‌شده اجرا می‌شود؛
   - در `fallback` نودها هنگام خرابی اعضای قبلی به‌ترتیب یکی‌یکی بیدار می‌شوند (یا در صورت پین دستی فوراً بیدار می‌شوند)؛ در تغییر شبکهٔ Android گروه‌های `fallback` فعال بلافاصله بازبررسی می‌شوند؛

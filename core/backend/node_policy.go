@@ -130,7 +130,7 @@ func (c *runtimeCoordinator) persistedNodes() map[string]NodePersisted {
 
 func (c *runtimeCoordinator) hasHeavyNodes() bool {
 	for _, id := range c.nodeOrder {
-		if isHeavyNode(c.nodes[id].plan.Type) {
+		if isDemandManaged(c.nodes[id].plan) {
 			return true
 		}
 	}
@@ -140,7 +140,7 @@ func (c *runtimeCoordinator) hasHeavyNodes() bool {
 func (c *runtimeCoordinator) resetHeavyBackoff() {
 	for _, id := range c.nodeOrder {
 		n := c.nodes[id]
-		if isHeavyNode(n.plan.Type) {
+		if isDemandManaged(n.plan) {
 			n.wakeFailures = 0
 			n.retryUntil = time.Time{}
 		}
@@ -170,7 +170,7 @@ func (c *runtimeCoordinator) prepareNodes(ctx context.Context, plan *RuntimePlan
 			return errors.New("duplicate external node identity")
 		}
 		n := &nodeRuntime{plan: node.Clone(), observed: "stopped"}
-		if isHeavyNode(node.Type) {
+		if isDemandManaged(node) {
 			n.awake = false
 			n.observed = "sleeping"
 		} else {
@@ -206,15 +206,15 @@ func (c *runtimeCoordinator) prepareNodes(ctx context.Context, plan *RuntimePlan
 }
 
 func (c *runtimeCoordinator) startNodes(ctx context.Context) error {
-	// Light nodes (naiveproxy, byedpi) start immediately in parallel so loopback
-	// listeners exist before engine.Apply. Heavy nodes (olcrtc, stormdns, qwdtt)
-	// stay sleeping here and are reconciled against mihomo's live routing graph
-	// once the VPN is actually running.
+	// Light nodes (naiveproxy, byedpi) and heavy nodes marked always-on start
+	// immediately in parallel so loopback listeners exist before engine.Apply.
+	// Demand-managed heavy nodes stay sleeping here and are reconciled against
+	// mihomo's live routing graph once the VPN is actually running.
 	workers, startCtx := errgroup.WithContext(ctx)
 	workers.SetLimit(4)
 	for _, id := range c.nodeOrder {
 		n := c.nodes[id]
-		if isHeavyNode(n.plan.Type) {
+		if isDemandManaged(n.plan) {
 			n.awake = false
 			n.observed = "sleeping"
 			continue
@@ -283,7 +283,7 @@ func (c *runtimeCoordinator) launchNode(ctx context.Context, n *nodeRuntime, asy
 	n.startDeadline = now.Add(startup)
 	if async {
 		n.observed = "starting"
-		if isHeavyNode(n.plan.Type) {
+		if isDemandManaged(n.plan) {
 			n.nextObservation = now.Add(heavyStartPollInterval)
 		} else {
 			n.nextObservation = now.Add(time.Second)

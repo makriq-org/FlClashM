@@ -150,7 +150,7 @@ func (c *runtimeCoordinator) reconcileDemand(ctx context.Context, generation uin
 	heavy := map[string]HeavyNodeState{}
 	for _, id := range c.nodeOrder {
 		n := c.nodes[id]
-		if !isHeavyNode(n.plan.Type) {
+		if !isDemandManaged(n.plan) {
 			continue
 		}
 		heavy[n.plan.Name] = HeavyNodeState{
@@ -179,7 +179,7 @@ func (c *runtimeCoordinator) reconcileDemand(ctx context.Context, generation uin
 
 	for _, id := range c.nodeOrder {
 		node := c.nodes[id]
-		if !isHeavyNode(node.plan.Type) {
+		if !isDemandManaged(node.plan) {
 			continue
 		}
 		d := demands[node.plan.Name]
@@ -431,7 +431,7 @@ func (c *runtimeCoordinator) observeNode(ctx context.Context, node *nodeRuntime,
 	if now.Before(node.nextObservation) {
 		return nil
 	}
-	if isHeavyNode(node.plan.Type) {
+	if isDemandManaged(node.plan) {
 		return c.observeHeavyNode(ctx, node, generation)
 	}
 	node.nextObservation = now.Add(30 * time.Second)
@@ -461,7 +461,7 @@ func (c *runtimeCoordinator) observeNode(ctx context.Context, node *nodeRuntime,
 			return nil
 		}
 		_ = c.nodeOptions.Adapter.Stop(ctx, node.plan.ID)
-		if err = c.launchNode(ctx, node); err != nil {
+		if err = c.launchNode(ctx, node, isHeavyNode(node.plan.Type)); err != nil {
 			node.observed = "degraded"
 			node.restartFailures++
 			delay := time.Second * time.Duration(min(30, 1<<min(node.restartFailures-1, 5)))

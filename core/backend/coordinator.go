@@ -914,7 +914,7 @@ func (c *runtimeCoordinator) stopPreparedRuntime() error {
 	engineErr := c.engine.Stop(ctx)
 	var nodeErr error
 	for _, node := range c.nodes {
-		if isHeavyNode(node.plan.Type) {
+		if isDemandManaged(node.plan) {
 			if node.awake {
 				err := c.nodeOptions.Adapter.Stop(ctx, node.plan.ID)
 				nodeErr = errors.Join(nodeErr, err)

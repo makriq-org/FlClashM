@@ -13,8 +13,9 @@ const (
 	heavyProbeRetryInterval  = 2 * time.Second
 )
 
-// isHeavyNode reports whether a transport is managed by the demand-driven
-// sleep/wake lifecycle rather than kept warm whenever the UI is attached.
+// isHeavyNode reports whether a transport is a heavy external transport
+// (olcrtc, stormdns, qwdtt) with long cold-start times and demand-managed
+// sleep/wake by default.
 func isHeavyNode(kind string) bool {
 	switch kind {
 	case "olcrtc", "stormdns", "qwdtt":
@@ -22,6 +23,12 @@ func isHeavyNode(kind string) bool {
 	default:
 		return false
 	}
+}
+
+// isDemandManaged reports whether a compiled node uses the automatic
+// demand-driven sleep/wake lifecycle rather than staying always-on.
+func isDemandManaged(plan NodePlan) bool {
+	return isHeavyNode(plan.Type) && !plan.AlwaysOn
 }
 
 func heavyStartupTimeout(kind string) time.Duration {

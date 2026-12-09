@@ -402,6 +402,83 @@ func TestStartingHeavyNodeStopsImmediatelyWhenNoLongerDemanded(t *testing.T) {
 	}
 }
 
+func TestAlwaysOnHeavyNodeStaysActiveAndBypassesDemandLifecycle(t *testing.T) {
+	qwdttAlways := NodePlan{ID: "qwdtt-1", Type: "qwdtt", Name: "QwdttAlways", Host: "127.0.0.1", Port: 36500, AlwaysOn: true}
+	olcDemand := NodePlan{ID: "olcrtc-1", Type: "olcrtc", Name: "OlcDemand", Host: "127.0.0.1", Port: 35900}
+
+	mechanism := newNodeHost()
+	mechanism.proxyProbeOK["OlcDemand"] = true
+	mechanism.graph = RoutingGraph{
+		Mode:  "rule",
+		Roots: []string{"FB"},
+		Groups: map[string]RoutingGroup{
+			"FB": {
+				Type:    "fallback",
+				Members: []string{"QwdttAlways", "OlcDemand"},
+				Now:     "QwdttAlways",
+				TestURL: "https://example.com/204",
+				Alive:   map[string]bool{"QwdttAlways": true, "OlcDemand": false},
+			},
+		},
+	}
+
+	engine := newHost()
+	b, err := Open(newStore(t), engine, hostEngine{engine}, nil, hostPlatform{engine}, NodeOptions{
+		Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
+		Now: mechanism.now, ManualTicks: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// Connect: QwdttAlways starts immediately even before demand reconciliation; OlcDemand stays sleeping.
+	run(t, b, "connect", "connect", nodeInput(qwdttAlways, olcDemand))
+	if s := b.Snapshot(); !s.Nodes[0].Awake || s.Nodes[0].State != "starting" || s.Nodes[1].Awake || s.Nodes[1].State != "sleeping" {
+		t.Fatalf("unexpected initial states: %+v", s.Nodes)
+	}
+	mechanism.advance(time.Second)
+	_ = b.ReconcileNodes(context.Background())
+	if s := b.Snapshot(); !s.Nodes[0].Awake || s.Nodes[0].State != "running" || s.Nodes[1].Awake || s.Nodes[1].State != "sleeping" {
+		t.Fatalf("expected QwdttAlways running and OlcDemand sleeping, got %+v", s.Nodes)
+	}
+
+	// Switch mode to direct (nothing demanded) and idle past heavyIdleTimeout:
+	// QwdttAlways must remain awake and running, never sleeping.
+	mechanism.mu.Lock()
+	mechanism.graph.Mode = "direct"
+	mechanism.mu.Unlock()
+	mechanism.advance(heavyIdleTimeout + time.Minute)
+	_ = b.ReconcileNodes(context.Background())
+	if s := b.Snapshot(); !s.Nodes[0].Awake || s.Nodes[0].State != "running" {
+		t.Fatalf("always-on heavy node slept when idle/unselected: %+v", s.Nodes[0])
+	}
+
+	// Back to rule mode and QwdttAlways fails mihomo's health check -> OlcDemand wakes up as fallback,
+	// while QwdttAlways stays awake (managed like an ordinary always-on node).
+	mechanism.mu.Lock()
+	mechanism.graph.Mode = "rule"
+	fb := mechanism.graph.Groups["FB"]
+	fb.Alive["QwdttAlways"] = false
+	mechanism.graph.Groups["FB"] = fb
+	mechanism.mu.Unlock()
+	mechanism.advance(heavyDemandCheckInterval)
+	_ = b.ReconcileNodes(context.Background())
+	if s := b.Snapshot(); !s.Nodes[0].Awake || !s.Nodes[1].Awake || s.Nodes[1].State != "starting" {
+		t.Fatalf("expected QwdttAlways awake and OlcDemand waking, got %+v", s.Nodes)
+	}
+
+	// If QwdttAlways's process crashes, observeNode restarts it asynchronously (state -> starting, not sleeping).
+	mechanism.mu.Lock()
+	delete(mechanism.processes, qwdttAlways.ID)
+	mechanism.mu.Unlock()
+	mechanism.advance(30 * time.Second)
+	_ = b.ReconcileNodes(context.Background())
+	if s := b.Snapshot(); !s.Nodes[0].Awake || s.Nodes[0].State != "starting" {
+		t.Fatalf("expected crashed always-on heavy node to restart asynchronously, got %+v", s.Nodes[0])
+	}
+}
+
 type testDemandPlatformEngine struct{ hostEngine }
 
 func (testDemandPlatformEngine) SystemDNS(context.Context, []string) error { return nil }

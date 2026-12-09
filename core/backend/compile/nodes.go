@@ -130,7 +130,8 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object) ([
 		if kind != "byedpi" && kind != "qwdtt" && udp {
 			return nil, errors.New("external transport does not support UDP")
 		}
-		node := Node{ID: kind + "-" + md5Text(name), Type: kind, Name: name, Host: "127.0.0.1", Port: port, UDP: udp, Files: map[string]string{}, Metadata: map[string]string{}}
+		alwaysOn := raw["always-on"] == true
+		node := Node{ID: kind + "-" + md5Text(name), Type: kind, Name: name, Host: "127.0.0.1", Port: port, UDP: udp, AlwaysOn: alwaysOn, Files: map[string]string{}, Metadata: map[string]string{}}
 		username, password := e.serviceCredentials(node.ID)
 		node.Metadata["service-auth-user"] = username
 		node.Metadata["service-auth-password"] = password
