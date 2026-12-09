@@ -71,7 +71,7 @@ RuntimeCoordinator تنها مالک وضعیت تغییرپذیر اجراست.
 
 هنگام تغییر نمونهٔ backend یا بازیابی اتصال Binder، رابط زنده `ui.attach` را با `operationId` تازه و `restore: true` تکرار می‌کند. Go حضور UI و آماده‌سازی نودها را بدون اجرای دوبارهٔ `autoRun` بازیابی می‌کند؛ نیت توقف پس از Stop صریح حفظ می‌شود. بدون `restore`، نخستین بازکردن از سیاست معمول `autoRun` استفاده می‌کند.
 
-کد پایه از طریق `tool/product_touchpoints.json` به `lib/product/**` دسترسی دارد؛ ابزارک‌ها در `allowedProductUi` ثبت می‌شوند. صفحه‌های فعال را در `lib/views/**` نگه دارید و در product تکرار نکنید؛ توسعهٔ آن‌ها مطابق معماری FlClashM با رعایت guards و allowlist و ثبت ارتباط با product در touchpoints مجاز است. تغییرات پایهٔ تحت بررسی در `tool/base_drift_allowlist.json` دلیل می‌خواهند؛ touchpoint جایگزین آن ثبت نیست. هماهنگی یا SharedPreferences قدیمی را به‌عنوان مرجع وضعیت به Dart/Kotlin برنگردانید.
+ثابت‌های معماری با `dart tool/check_product_boundaries.dart` بررسی می‌شوند: backend Go (`core/backend/**`) تنها مالک runtime، پروفایل‌ها و تنظیمات است، دسترسی مستقیم به `SharedPreferences` در `lib/` ممنوع است (به‌جز ژورنال محلی و ضدبازگشت به‌روزرسان داخلی APK) و وابستگی‌های دسکتاپ، Firebase/دورسنجی و اجرای مستقیم فرایند در Dart مجاز نیست. هماهنگی یا SharedPreferences قدیمی را به‌عنوان مرجع وضعیت به Dart/Kotlin برنگردانید.
 
 <details>
 <summary>قراردادهای backend هنگام تغییر اجرا</summary>
@@ -116,9 +116,9 @@ JS در Goja بدون host bindings و با deadline/cancel اجرا می‌شو
 
 معماری و قابلیت اطمینان backend مستقل Go بر کمینه‌کردن اختلاف با بالادست اولویت دارد. اصلاحات و قابلیت‌ها را گزینشی منتقل کنید؛ ادغام کامل را پس از ارزیابی سود، تعارض‌ها و اثر بر runtime انتخاب کنید. مرزهای Flutter ↔ backend و base ↔ product حفظ می‌شوند.
 
-از شاخهٔ هدف فورک شاخهٔ کاری بسازید. پس از fetch، مرجع بالادست (شاخه یا برچسب) را صریحاً انتخاب و SHA کامل آن را در شرح کار یا PR ثبت کنید؛ سپس تغییرات منتخب را منتقل کنید یا با دلیل آن SHA را ادغام کنید. نام بستهٔ Dart ما `flclashx` است؛ نام بستهٔ بالادست (مثلاً `fl_clash`) را بررسی و در صورت نیاز importها و تولید کد را تطبیق دهید.
+از شاخهٔ هدف شاخهٔ کاری بسازید. پس از fetch، اصلاحات یا کامیت‌های موردنیاز بالادست را انتخاب کرده، SHA را در شرح PR ثبت کنید و تغییرات را به‌صورت دستی متناسب با معماری ما منتقل کنید. نام بستهٔ Dart ما `flclashx` است؛ نام بستهٔ بالادست (مثلاً `fl_clash`) را بررسی و در صورت نیاز importها و تولید کد را تطبیق دهید.
 
-بلافاصله با `dart tool/check_base_drift.dart --upstream-ref=<upstream-sha>` اختلاف را نسبت به SHA منتخب بررسی کنید. می‌توان نیای مشترک را نیز با `--merge-base=<sha>` یا `BASE_DRIFT_MERGE_BASE` مشخص کرد. guards، touchpoints و allowlist همچنان الزامی‌اند. مبنای پیش‌فرض guard و CI مقدار `upstreamImport.commit` در `tool/base_drift_allowlist.json` است. فایل‌های واردشده با همان SHA مقایسه می‌شوند و فقط تغییر نام بستهٔ Dart مجاز است. سایر تغییرات base به دلیل در allowlist و ارتباط با product به touchpoint نیاز دارند. با تغییر pin، fetch در CI را نیز به‌روز کنید. تغییرات runtime ابتدا با `-preN` و بررسی روی Android واقعی منتشر می‌شوند.
+پس از انتقال، مرزهای معماری و آزمون‌ها را با `nix develop -c make check go-check` بررسی کنید. تغییرات runtime ابتدا با `-preN` و بررسی روی Android واقعی منتشر می‌شوند.
 
 <div dir="ltr">
 

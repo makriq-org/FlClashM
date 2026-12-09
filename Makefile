@@ -3,7 +3,7 @@
 	android_stable android_arm64_core
 .NOTPARALLEL: check
 
-ANALYZE_PATHS := lib/product test/product test/tool \
+ANALYZE_PATHS := lib/database lib/product test/product test/tool \
 	tool/check_product_boundaries.dart \
 	tool/generate_flutter.dart \
 	tool/check_actions_pinning.dart \

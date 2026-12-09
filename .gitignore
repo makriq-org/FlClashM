@@ -62,8 +62,6 @@ android/local.properties
 # Project assets
 store/
 
-# Helper
-/services/helper/target/
 #libclash
 /libclash/
 

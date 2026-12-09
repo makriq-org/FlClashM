@@ -28,12 +28,6 @@ subprojects {
             compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
         }
     }
-    // flutter_js configures Java 11 but leaves Kotlin at its old JVM 1.8 default.
-    if (name == "flutter_js") {
-        tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().configureEach {
-            compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
-        }
-    }
 }
 
 tasks.register<Delete>("clean") {
