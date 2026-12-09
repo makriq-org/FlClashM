@@ -43,11 +43,28 @@ class ProjectionQuery<T> {
 
   Future<List<T>> get() async => _read();
 
-  Stream<List<T>> watch() async* {
-    yield _read();
-    await for (final _ in _changes) {
-      yield _read();
-    }
+  Stream<List<T>> watch() {
+    late StreamController<List<T>> controller;
+    StreamSubscription<void>? sub;
+    controller = StreamController<List<T>>(
+      onListen: () {
+        sub = _changes.listen(
+          (_) {
+            if (!controller.isClosed) {
+              controller.add(_read());
+            }
+          },
+          onDone: () {
+            if (!controller.isClosed) {
+              unawaited(controller.close());
+            }
+          },
+        );
+        controller.add(_read());
+      },
+      onCancel: () => sub?.cancel(),
+    );
+    return controller.stream;
   }
 
   Future<T?> getSingleOrNull() async {
@@ -63,14 +80,35 @@ class ProjectionQuery<T> {
     return rows.first;
   }
 
-  Stream<T> watchSingle() async* {
-    yield await getSingle();
-    await for (final _ in _changes) {
-      final rows = _read();
-      if (rows.isNotEmpty) {
-        yield rows.first;
-      }
-    }
+  Stream<T> watchSingle() {
+    late StreamController<T> controller;
+    StreamSubscription<void>? sub;
+    controller = StreamController<T>(
+      onListen: () {
+        sub = _changes.listen(
+          (_) {
+            if (controller.isClosed) return;
+            final rows = _read();
+            if (rows.isNotEmpty) {
+              controller.add(rows.first);
+            }
+          },
+          onDone: () {
+            if (!controller.isClosed) {
+              unawaited(controller.close());
+            }
+          },
+        );
+        final rows = _read();
+        if (rows.isEmpty) {
+          controller.addError(StateError('Projection query returned no rows'));
+        } else {
+          controller.add(rows.first);
+        }
+      },
+      onCancel: () => sub?.cancel(),
+    );
+    return controller.stream;
   }
 
   ProjectionQuery<R> map<R>(R Function(T item) convert) =>
@@ -129,8 +167,6 @@ class _CatalogState {
   );
 }
 
-final _txZoneKey = Object();
-
 class _TransactionContext {
   _TransactionContext(this.draft);
 
@@ -154,7 +190,9 @@ class Database {
   Database._(this.client);
 
   final BackendClient? client;
-  final _changes = StreamController<void>.broadcast(sync: true);
+  final _txZoneKey = Object();
+  final _changes = StreamController<void>.broadcast();
+  Future<void> _serialQueue = Future<void>.value();
   _CatalogState _state = _CatalogState();
   List<String> projectedProfileIds = [];
   int authoringRevision = 0;
@@ -193,21 +231,31 @@ class Database {
   late final ProxyGroupsTable proxyGroups = ProxyGroupsTable._(this);
   late final CustomProxiesTable customProxies = CustomProxiesTable._(this);
 
-  Future<T> transaction<T>(Future<T> Function() action) async {
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    final next = _serialQueue.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    _serialQueue = next.then<void>((_) {}, onError: (Object _) {});
+    return completer.future;
+  }
+
+  Future<T> transaction<T>(Future<T> Function() action) {
     if (_activeTx != null) {
       return action();
     }
-    final tx = _TransactionContext(_state.clone());
-    final T result;
-    try {
-      result = await runZoned(action, zoneValues: {_txZoneKey: tx});
+    return _serialized(() async {
+      final tx = _TransactionContext(_state.clone());
+      final result = await runZoned(action, zoneValues: {_txZoneKey: tx});
       if (tx.dirty) {
         await _commitDraft(tx.draft);
       }
-    } catch (_) {
-      rethrow;
-    }
-    return result;
+      return result;
+    });
   }
 
   Future<void> batch(FutureOr<void> Function(DatabaseBatch b) action) =>
@@ -287,12 +335,19 @@ class Database {
     });
     _state = draft;
     _notify();
-    await refreshFromGo();
+    await _refreshFromGoUnlocked();
   }
 
   /// Explicit reads always rebuild; runtime notifications reuse the last
   /// committed projection when neither source nor catalog revision moved.
-  Future<void> refreshFromGo({bool ifChanged = false}) async {
+  Future<void> refreshFromGo({bool ifChanged = false}) {
+    if (_activeTx != null) {
+      return _refreshFromGoUnlocked(ifChanged: ifChanged);
+    }
+    return _serialized(() => _refreshFromGoUnlocked(ifChanged: ifChanged));
+  }
+
+  Future<void> _refreshFromGoUnlocked({bool ifChanged = false}) async {
     final backend = client;
     if (backend == null) return;
     final sourceRevision = backend.sourceRevision;

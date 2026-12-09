@@ -701,4 +701,141 @@ void main() {
       expect(host.profiles.single['label'], 'Updated First');
     },
   );
+
+  test(
+    'concurrent transactions serialize without losing earlier writes',
+    () async {
+      final host = AuthoringHost();
+      final client = BackendClient(
+        transport: host.invoke,
+        events: const Stream.empty(),
+      );
+      final db = Database.backend(client);
+      addTearDown(db.close);
+      addTearDown(client.detach);
+      await client.attach();
+      await db.refreshFromGo();
+
+      final firstEntered = Completer<void>();
+      final releaseFirst = Completer<void>();
+      var replaceCalls = 0;
+      host.beforeAuthoringReplace = () async {
+        replaceCalls++;
+        if (replaceCalls == 1) {
+          firstEntered.complete();
+          await releaseFirst.future;
+        }
+      };
+
+      final firstWrite = db.scripts.put(
+        Script(
+          id: 11,
+          label: 'First Script',
+          lastUpdateTime: DateTime.utc(2026),
+          source: 'function main(c){return c;}',
+        ),
+      );
+      await firstEntered.future;
+
+      final secondWrite = db.iconRecordsDao.put('https://example.com/icon.png');
+      releaseFirst.complete();
+      await Future.wait([firstWrite, secondWrite]);
+
+      expect(host.revision, 3);
+      expect(db.authoringRevision, 3);
+      expect((await db.scriptsDao.query().get()).map((s) => s.id), [11]);
+      expect(
+        (await db.iconRecordsDao.query('example.com')).map((r) => r.url),
+        ['https://example.com/icon.png'],
+      );
+      expect((host.collections['scripts'] as List), hasLength(1));
+      expect((host.collections['iconRecords'] as List), hasLength(1));
+    },
+  );
+
+  test(
+    'concurrent refreshFromGo cannot clobber a newer committed write',
+    () async {
+      final host = AuthoringHost();
+      final client = BackendClient(
+        transport: host.invoke,
+        events: const Stream.empty(),
+      );
+      final db = Database.backend(client);
+      addTearDown(db.close);
+      addTearDown(client.detach);
+      await client.attach();
+      await db.refreshFromGo();
+
+      final snapshotEntered = Completer<void>();
+      final releaseSnapshot = Completer<void>();
+      host.beforeAuthoringSnapshot = () async {
+        host.beforeAuthoringSnapshot = null;
+        snapshotEntered.complete();
+        await releaseSnapshot.future;
+      };
+
+      final refreshTask = db.refreshFromGo();
+      await snapshotEntered.future;
+
+      final profile = (await db.profilesDao.query().get()).single;
+      final writeTask = db.profiles.put(profile.copyWith(label: 'Committed'));
+      releaseSnapshot.complete();
+      await Future.wait([refreshTask, writeTask]);
+
+      expect((await db.profilesDao.query().get()).single.label, 'Committed');
+      expect(host.profiles.single['label'], 'Committed');
+    },
+  );
+
+  test(
+    'nested transactions on separate Database instances stay isolated',
+    () async {
+      final db1 = Database.memory();
+      final db2 = Database.memory();
+      addTearDown(db1.close);
+      addTearDown(db2.close);
+
+      await db1.transaction(() async {
+        await db1.profiles.put(
+          const Profile(
+            id: 'p1',
+            label: 'One',
+            autoUpdateDuration: Duration.zero,
+          ),
+        );
+        await db2.profiles.put(
+          const Profile(
+            id: 'p2',
+            label: 'Two',
+            autoUpdateDuration: Duration.zero,
+          ),
+        );
+      });
+
+      expect((await db1.profilesDao.query().get()).map((p) => p.id), ['p1']);
+      expect((await db2.profilesDao.query().get()).map((p) => p.id), ['p2']);
+    },
+  );
+
+  test('ProjectionQuery.watch delivers updates emitted right after listen', () async {
+    final db = Database.memory();
+    addTearDown(db.close);
+
+    final emissions = <List<String>>[];
+    final sub = db.profilesDao.ids().watch().listen(emissions.add);
+    addTearDown(sub.cancel);
+
+    await db.profiles.put(
+      const Profile(
+        id: 'live-1',
+        label: 'Live',
+        autoUpdateDuration: Duration.zero,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(emissions.first, isEmpty);
+    expect(emissions.last, ['live-1']);
+  });
 }
