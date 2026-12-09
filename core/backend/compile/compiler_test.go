@@ -300,6 +300,8 @@ func TestGhostlaneProviders(t *testing.T) {
 		{"vkcalls", "videochannel", "https://vk.ru/call/join/example", ""},
 		{"mtslink", "vp8channel", "https://my.mts-link.ru/j/owner/event", ""},
 		{"max", "datachannel", "https://max.ru/joincall/example", "test-token"},
+		{"dion", "vp8channel", "https://dion.vc/event/example", ""},
+		{"ktalk", "datachannel", "https://space.ktalk.ru/example", ""},
 	} {
 		t.Run(tc.provider+"/"+tc.transport, func(t *testing.T) {
 			raw := Object{"name": "Olc", "type": "olcrtc", "provider": tc.provider, "room": tc.room,

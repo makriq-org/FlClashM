@@ -133,6 +133,8 @@ proxy-groups:
 | `mtslink` | `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | Постоянная встреча МТС Линк |
 | `salutejazz` | `datachannel` | `<code>:<password>` | Код и пароль комнаты SaluteJazz |
 | `max` | `datachannel` | `https://max.ru/joincall/<hash>` | Обязателен `provider-token`: calls session key или calls token MAX |
+| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | Ссылка на встречу DION, `dion://<slug>` или `<slug>` |
+| `ktalk` | `datachannel` | `https://<space>.ktalk.ru/<room>` | Ссылка на комнату Контур.Толк (гостевой вход) |
 
 Токен передаётся только процессу OlcRTC в приватном конфиге; не публикуйте профиль с ним.
 Неподдерживаемое сочетание нового сервиса и транспорта отклоняется до запуска процесса.
@@ -142,7 +144,7 @@ proxy-groups:
 
 | Параметр | Описание |
 |----------|----------|
-| `provider` | Поставщик соединения: `jitsi`, `telemost`, `wbstream`, `salutejazz`, `vkcalls`, `mtslink`, `max`, `none` |
+| `provider` | Поставщик соединения: `jitsi`, `telemost`, `wbstream`, `salutejazz`, `vkcalls`, `mtslink`, `max`, `dion`, `ktalk`, `none` |
 | `room` | URL или ID комнаты; обязателен, кроме `provider: none` |
 | `encryption-key` | 256-битный ключ — **ровно 64 hex-символа** |
 | `transport` | `datachannel`, `vp8channel`, `seichannel`, `videochannel` |

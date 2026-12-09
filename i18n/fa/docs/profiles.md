@@ -155,6 +155,8 @@ proxy-groups:
 | `mtslink` | `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | جلسهٔ دائمی MTS Link |
 | `salutejazz` | `datachannel` | `<code>:<password>` | کد و رمز اتاق SaluteJazz |
 | `max` | `datachannel` | `https://max.ru/joincall/<hash>` | `provider-token` الزامی: calls session key یا calls token در MAX |
+| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | لینک جلسهٔ DION، `dion://<slug>` یا `<slug>` |
+| `ktalk` | `datachannel` | `https://<space>.ktalk.ru/<room>` | لینک اتاق Kontur Talk (ورود مهمان) |
 
 توکن فقط در پیکربندی خصوصی به فرایند OlcRTC داده می‌شود؛ پروفایل حاوی آن را منتشر نکنید.
 ترکیب پشتیبانی‌نشدهٔ ارائه‌دهنده و transport پیش از اجرای فرایند رد می‌شود.
@@ -164,7 +166,7 @@ proxy-groups:
 
 | پارامتر | توضیح |
 |---------|-------|
-| `provider` | ارائه‌دهندهٔ اتصال: `jitsi`، `telemost`، `wbstream`، `salutejazz`، `vkcalls`، `mtslink`، `max`، `none` |
+| `provider` | ارائه‌دهندهٔ اتصال: `jitsi`، `telemost`، `wbstream`، `salutejazz`، `vkcalls`، `mtslink`، `max`، `dion`، `ktalk`، `none` |
 | `room` | URL یا شناسهٔ اتاق؛ به‌جز `provider: none` الزامی است |
 | `encryption-key` | کلید رمزنگاری 256بیتی — **دقیقاً 64 کاراکتر هگز** |
 | `transport` | ترابری: `datachannel`، `vp8channel`، `seichannel`، `videochannel` |

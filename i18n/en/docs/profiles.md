@@ -133,6 +133,8 @@ Use these combinations for the new services:
 | `mtslink` | `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | Permanent MTS Link meeting |
 | `salutejazz` | `datachannel` | `<code>:<password>` | SaluteJazz room code and password |
 | `max` | `datachannel` | `https://max.ru/joincall/<hash>` | Required `provider-token`: MAX calls session key or calls token |
+| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | DION event link, `dion://<slug>`, or `<slug>` |
+| `ktalk` | `datachannel` | `https://<space>.ktalk.ru/<room>` | Kontur Talk room link (guest access) |
 
 The token is passed only to the OlcRTC process in its private config; do not publish profiles containing it.
 Unsupported provider/transport combinations are rejected before the process starts.
@@ -142,7 +144,7 @@ Unsupported provider/transport combinations are rejected before the process star
 
 | Parameter | Description |
 |-----------|-------------|
-| `provider` | Connection provider: `jitsi`, `telemost`, `wbstream`, `salutejazz`, `vkcalls`, `mtslink`, `max`, `none` |
+| `provider` | Connection provider: `jitsi`, `telemost`, `wbstream`, `salutejazz`, `vkcalls`, `mtslink`, `max`, `dion`, `ktalk`, `none` |
 | `room` | Room URL or ID; required except for `provider: none` |
 | `encryption-key` | 256-bit encryption key — **exactly 64 hex characters** |
 | `transport` | Transport: `datachannel`, `vp8channel`, `seichannel`, `videochannel` |
