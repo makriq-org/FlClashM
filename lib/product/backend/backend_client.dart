@@ -88,6 +88,7 @@ class BackendClient {
   StreamSubscription<void>? _reconnectSubscription;
   final _engineQueue = Queue<Completer<void>>();
   int _engineRunning = 0;
+  Future<void> _catalogWriteTail = Future<void>.value();
   Future<void>? _refreshing;
   bool _refreshAgain = false;
   (String, Future<Map<String, dynamic>>)? _runCommand;
@@ -97,6 +98,9 @@ class BackendClient {
   int _sequence = -1;
   int _viewGeneration = 0;
   int _sourceRevision = 0;
+  String? _authoringFingerprint;
+  int? _authoringBaseRevision;
+  int? _authoringLatestRevision;
   bool _uiOpened = false;
   bool _restoreUIRequested = false;
 
@@ -128,6 +132,7 @@ class BackendClient {
     // delivered them; only a full snapshot restores the projection.
     _reconnectSubscription ??= _reconnects.listen((_) {
       _sourceRevision++;
+      _resetAuthoringRevisionTracking();
       _restoreUIRequested = _uiOpened;
       _resync();
     });
@@ -137,6 +142,7 @@ class BackendClient {
   Future<void> detach() async {
     _uiOpened = false;
     _restoreUIRequested = false;
+    _resetAuthoringRevisionTracking();
     await _subscription?.cancel();
     _subscription = null;
     await _reconnectSubscription?.cancel();
@@ -216,6 +222,9 @@ class BackendClient {
     if (method == 'engine.command') {
       return _limitEngine(() => _command(method, params, id));
     }
+    if (method == 'settings.patch' || method == 'profile.select') {
+      return runCatalogWrite(() => _command(method, params, id));
+    }
     if (id != null ||
         (params != null && params.isNotEmpty) ||
         (method != 'runtime.start' && method != 'runtime.stop')) {
@@ -229,6 +238,59 @@ class BackendClient {
     });
     _runCommand = (method, task);
     return task;
+  }
+
+  /// Serializes catalog-mutating client writes so settings/selection patches
+  /// and authoring replacements never race each other on the shared catalog
+  /// revision counter.
+  Future<T> runCatalogWrite<T>(Future<T> Function() action) {
+    final run = _catalogWriteTail.then((_) => action());
+    _catalogWriteTail = run.then<void>((_) {}, onError: (Object _) {});
+    return run;
+  }
+
+  /// Advances [expectedRevision] to the current catalog revision when every
+  /// intervening snapshot kept profiles and authoring collections identical
+  /// (for example, only settings or `currentProfileId` changed).
+  int resolveAuthoringRevision(int expectedRevision) {
+    final base = _authoringBaseRevision;
+    final latest = _authoringLatestRevision;
+    if (base != null &&
+        latest != null &&
+        latest == catalogRevision &&
+        expectedRevision >= base &&
+        expectedRevision <= latest) {
+      return latest;
+    }
+    return expectedRevision;
+  }
+
+  void _resetAuthoringRevisionTracking() {
+    _authoringFingerprint = null;
+    _authoringBaseRevision = null;
+    _authoringLatestRevision = null;
+  }
+
+  void _trackAuthoringRevision(Map<String, dynamic> catalog) {
+    final revision = (catalog['revision'] as num?)?.toInt();
+    if (revision == null || !catalog.containsKey('profiles')) {
+      _resetAuthoringRevisionTracking();
+      return;
+    }
+    final fingerprint = jsonEncode({
+      'profiles': catalog['profiles'],
+      'authoring': catalog['authoring'],
+    });
+    if (_authoringFingerprint == fingerprint &&
+        _authoringBaseRevision != null &&
+        _authoringLatestRevision != null &&
+        revision >= _authoringLatestRevision!) {
+      _authoringLatestRevision = revision;
+    } else {
+      _authoringFingerprint = fingerprint;
+      _authoringBaseRevision = revision;
+      _authoringLatestRevision = revision;
+    }
   }
 
   Future<T> _limitEngine<T>(Future<T> Function() task) async {
@@ -371,10 +433,14 @@ class BackendClient {
       }
       final restoreUI =
           _uiOpened && (_restoreUIRequested || instance != _instance);
-      if (instance != _instance) _sourceRevision++;
+      if (instance != _instance) {
+        _sourceRevision++;
+        _resetAuthoringRevisionTracking();
+      }
       _instance = instance;
       _sequence = sequence;
       _snapshot = _copy(second);
+      _trackAuthoringRevision(_map(_snapshot['catalog']));
       _view = _copy(view);
       _viewGeneration =
           (nextRuntime['appliedGeneration'] as num?)?.toInt() ?? 0;

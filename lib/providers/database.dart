@@ -201,31 +201,38 @@ class Profiles extends _$Profiles {
 
   /// A new provider label follows into custom profiles whatever path set it.
   void put(Profile profile) {
+    unawaited(putAsync(profile));
+  }
+
+  /// Persists [profile] and reports whether the optimistic write committed.
+  Future<bool> putAsync(Profile profile) async {
     final newProfile = labeled(profile);
-    final previousLabel = state.getProfile(profile.id)?.realLabel;
+    final existing = state.getProfile(profile.id);
+    if (existing == newProfile) {
+      return true;
+    }
+    final previousLabel = existing?.realLabel;
     var next = state.copyAndPut(newProfile, (item) => item.id == newProfile.id);
+    final Future<void> Function() action;
     if (newProfile.type == ProfileType.custom ||
         previousLabel == null ||
         previousLabel == newProfile.realLabel) {
-      _optimistic(next, () => _serial(() => _putLatest([newProfile.id])));
-      return;
-    }
-    final names = {previousLabel: newProfile.realLabel};
-    final users = [
-      for (final item in next)
-        if (item.type == ProfileType.custom)
-          if (item.copyWith(
-                overrides: item.overrides.renamedProxyProviders(names),
-              )
-              case final user when user != item)
-            user,
-    ];
-    for (final user in users) {
-      next = next.copyAndPut(user, (item) => item.id == user.id);
-    }
-    _optimistic(
-      next,
-      () => _serial(
+      action = () => _serial(() => _putLatest([newProfile.id]));
+    } else {
+      final names = {previousLabel: newProfile.realLabel};
+      final users = [
+        for (final item in next)
+          if (item.type == ProfileType.custom)
+            if (item.copyWith(
+                  overrides: item.overrides.renamedProxyProviders(names),
+                )
+                case final user when user != item)
+              user,
+      ];
+      for (final user in users) {
+        next = next.copyAndPut(user, (item) => item.id == user.id);
+      }
+      action = () => _serial(
         () => database.transaction(() async {
           await database.proxyGroupsDao.renameUse(
             await database.profilesDao.customIds().get(),
@@ -234,8 +241,15 @@ class Profiles extends _$Profiles {
           );
           await _putLatest([for (final user in users) user.id, newProfile.id]);
         }),
-      ),
-    );
+      );
+    }
+    try {
+      await _optimisticAsync(next, action);
+      return true;
+    } catch (e, s) {
+      _reportOptimisticFailure(e, s);
+      return false;
+    }
   }
 
   /// Applies the changes [body] returns to the state too, so a put landing
