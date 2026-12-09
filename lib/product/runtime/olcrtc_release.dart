@@ -36,18 +36,18 @@ const olcRtcReleaseAssets = <String, OlcRtcReleaseAsset>{
     cliArch: 'arm',
     goArch: 'arm',
     goArm: '7',
-    sha256: 'c5422c3ced7f29efede8e655dd75a8ceb35517409762e50f62fde0888d20e17e',
+    sha256: 'f85b2a67b65176c9a38cd55d26f69fadccf809f682b900817dbb39e75438303c',
   ),
   'arm64-v8a': OlcRtcReleaseAsset(
     abi: 'arm64-v8a',
     cliArch: 'arm64',
     goArch: 'arm64',
-    sha256: 'd77b6fe9710bdd920c6399283e24495b2f994cf269b27f1e39eaeb84d167d47c',
+    sha256: '6638bc5e40ad49e94db257b3955176299ea0ccda588320ea2ef471512762db04',
   ),
   'x86_64': OlcRtcReleaseAsset(
     abi: 'x86_64',
     cliArch: 'amd64',
     goArch: 'amd64',
-    sha256: 'c3763e36faa7cdd27f89e0f82e281242696a5f3d458ff486558abae93800097e',
+    sha256: '16f5a88d5f95e8460b312da51f7a3bc83e081aa08d7cefa4987de46f3845334f',
   ),
 };
