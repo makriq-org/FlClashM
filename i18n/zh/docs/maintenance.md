@@ -86,7 +86,7 @@ Go 无需 UI 即可更新订阅及应用列表，网络失败时保留旧缓存�
 
 可信 host 提供可执行文件路径、应用目录、ABI、证书和本地端口。节点端口被占用时在启动前拒绝。参数不经 shell，SOCKS 仅监听回环；Linux/Android 在主进程死亡时终止子进程。普通、dev 和测试包绕过 VPN，使用不同端口范围。Go SecurityPolicy 在验证和封装计划前执行。保留用户的 VPN 选择；`androidsecure` 仅关闭 mixed-port。
 
-JS 在 Goja 中运行，无主机绑定，支持 deadline/cancel。公共列表和探测限制见[配置指南](profiles.md#checks)；允许私有订阅与应用列表服务器。HTTP 控制器在命令前检查 secret；任意配置路径、升级和旧运行时 setter 被阻止。DocumentsProvider 不公开内部日志和可执行产物。
+JS 在 Goja 中运行，无主机绑定，支持 deadline/cancel。公共列表和探测限制见[配置指南](profiles.md#lifecycle)；允许私有订阅与应用列表服务器。HTTP 控制器在命令前检查 secret；任意配置路径、升级和旧运行时 setter 被阻止。DocumentsProvider 不公开内部日志和可执行产物。
 
 <a id="diagnostics"></a>
 

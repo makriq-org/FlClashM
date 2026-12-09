@@ -6,7 +6,7 @@
 
 برای استفاده از تنظیمات آماده، اشتراک را در برنامه وارد کنید. این راهنما برای ویرایش YAML یا آماده‌کردن اشتراک برای دیگران است.
 
-[نودها](#nodes) · [نود ذخیره](#activation) · [بررسی](#checks) · [برنامه‌ها](#apps) · [هدرهای اشتراک](#headers)
+[نودها](#nodes) · [چرخهٔ حیات](#lifecycle) · [برنامه‌ها](#apps) · [هدرهای اشتراک](#headers)
 
 ## سازنده و ویرایشگر پروفایل
 
@@ -58,7 +58,7 @@ proxies:
 
 </div>
 
-فیلدهای الزامی: `name`، `type`، `server`، `port`، `username`، `password`. مقدار پیش‌فرض `transport` برابر `https` است؛ `quic` هم مجاز است. اختیاری: `insecure-concurrency` (1–4)، `tunnel-timeout`، `idle-timeout`، `post-quantum`، `headers`، `host-resolver-rules`. فیلد قدیمی `proxy`، مقدار محلی `listen`، فایل‌های تشخیصی، زنجیره‌ها و فیلدهای ناشناخته رد می‌شوند.
+فیلدهای الزامی: `name`، `type`، `server`، `port`، `username`، `password`. مقدار پیش‌فرض `transport` برابر `https` است؛ `quic` هم مجاز است. اختیاری: `insecure-concurrency` (1–4، پیش‌فرض `1`)، `post-quantum` (پیش‌فرض `true`)، `headers`، `host-resolver-rules`. فیلد `udp`، فیلد قدیمی `proxy`، مقدار محلی `listen`، فایل‌های تشخیصی، زنجیره‌ها و فیلدهای ناشناخته رد می‌شوند.
 
 ### ByeDPI
 
@@ -76,7 +76,7 @@ proxies:
 
 </div>
 
-در `mode: auto` راهبردها آزمایش و نتیجه برای هر شبکهٔ فیزیکی ذخیره می‌شود (تا 16 شبکه، بدون دسترسی به SSID). پس از مهلت راه‌اندازی، راهبرد موقت استفاده و انتخاب در پس‌زمینه ادامه می‌یابد. کش، نتیجه را تأییدشده یا موقت علامت می‌زند؛ راهبرد موقت از `retry-after` خود استفاده می‌کند. `mode: manual` از `strategy` استفاده می‌کند؛ بدون `mode`، وجود `strategy` حالت manual و نبود آن حالت auto را انتخاب می‌کند.
+انتخاب خودکار راهبرد به‌طور پیش‌فرض فعال است و نتیجه برای هر شبکهٔ فیزیکی کش می‌شود (تا 16 شبکه، بدون دسترسی به SSID). نود بلافاصله با راهبرد ذخیره‌شده یا جایگزین اجرا می‌شود و انتخاب در پس‌زمینه ادامه می‌یابد. برای تعیین یک راهبرد ثابت بدون انتخاب خودکار، `strategy` را تنظیم کنید (قابل ترکیب با `strategies`، `test-urls`، `sni` یا `dns-server` نیست):
 
 <div dir="ltr">
 
@@ -84,37 +84,24 @@ proxies:
 proxies:
   - name: "dpi-fixed"
     type: byedpi
-    mode: manual
     strategy: "--disorder 1 --auto=torst --tlsrec 1+s"
 ```
 
 </div>
 
-فهرست HTTPS در هر خط یک راهبرد دارد؛ خطوط خالی و خطوط شروع‌شده با `#` نادیده گرفته می‌شوند. `{sni}` پشتیبانی می‌شود. محدودیت دانلود مانند فهرست حل‌کننده‌های پایین است. `strategy-test` فقط برای انتخاب راهبرد است و جای `connectivity-check` را نمی‌گیرد؛ فیلد قدیمی `test` پشتیبانی نمی‌شود.
+فهرست HTTPS در هر خط یک راهبرد دارد؛ خطوط خالی و خطوط شروع‌شده با `#` نادیده گرفته می‌شوند. `{sni}` پشتیبانی می‌شود. محدودیت دانلود مانند فهرست حل‌کننده‌های پایین است.
 
 <details>
-<summary>پارامترهای انتخاب خودکار</summary>
+<summary>پارامترهای ByeDPI</summary>
 
 | پارامتر | پیش‌فرض | توضیح |
 |---------|---------|-------|
+| `udp` | `true` | عبور ترافیک UDP از ByeDPI |
+| `strategy` | — | آرگومان‌های ثابت `ciadpi` (انتخاب خودکار را خاموش می‌کند) |
 | `strategies` | `[builtin:byebyeedpi]` | ترکیب مرتب فهرست داخلی، راهبردهای inline و فهرست عمومی HTTPS |
-| `strategy-test.urls` | endpoint داخلی YouTube | آدرس‌های انتخاب |
-| `strategy-test.sni` | `google.com` | نام میزبان برای جای‌گذاری `{sni}` |
-| `strategy-test.dns-resolver` | `https://1.1.1.1/dns-query` | حل‌کنندهٔ DoH نشانی تست؛ `system` از حل‌کنندهٔ سیستم استفاده می‌کند |
-| `strategy-test.timeout` | `5s` | مهلت هر بررسی |
-| `strategy-test.requests` | `1` | درخواست به‌ازای هر راهبرد |
-| `strategy-test.request-concurrency` | `4` | درخواست‌های HTTP موازی درون یک نامزد |
-| `strategy-test.min-success-ratio` | `1.0` | کمترین نسبت درخواست‌های موفق |
-| `strategy-selection.strategy-concurrency` | `4` | راهبردهای هم‌زمان بررسی‌شونده |
-| `strategy-selection.startup-timeout` | `0s` | بودجهٔ انتخاب پیش از شروع نود |
-| `strategy-selection.continue-in-background` | `true` | ادامهٔ فهرست در پس‌زمینه پس از fallback |
-| `strategy-selection.fallback-strategy` | راهبرد داخلی | راهبرد موقت اگر انتخاب به‌موقع تمام نشد |
-| `strategy-selection.retry-after` | `5m` | مکث پیش از انتخاب تازه پس از fallback |
-| `strategy-selection.cache.ttl` | `7d` | عمر کش |
-| `strategy-selection.cache.recheck-after` | `1d` | فاصلهٔ بررسی مجدد |
-| `strategy-selection.cache.failure-threshold` | `2` | تعداد خطا تا بازنشانی کش |
-
-با `0s` نود بلافاصله با راهبرد ذخیره‌شده یا جایگزین آغاز می‌شود و انتخاب در پس‌زمینه ادامه می‌یابد. بدون انتخاب پس‌زمینه، بودجهٔ پیش‌فرض `15s` است.
+| `test-urls` | `["https://youtube.com/generate_204"]` | آدرس‌های HTTP(S) عمومی برای انتخاب راهبرد |
+| `sni` | `google.com` | نام میزبان برای جای‌گذاری `{sni}` |
+| `dns-server` | `https://1.1.1.1/dns-query` | حل‌کنندهٔ DoH برای آزمایش راهبرد یا `system` |
 
 </details>
 
@@ -131,8 +118,6 @@ proxies:
     provider: jitsi
     room: "https://meet.example.org/room"
     encryption-key: "<64-hex-key>"
-    transport: datachannel
-    dns-server: "1.1.1.1:53"
 proxy-groups:
   - name: "main"
     type: fallback
@@ -142,21 +127,21 @@ proxy-groups:
 
 </div>
 
-فقط حالت کلاینت CNC مجاز است. به‌جای `<64-hex-key>` کلید سرور را قرار دهید: دقیقاً 64 نویسهٔ hexadecimal. `provider: none` به `engine`، `engine-url`، `engine-token` نیاز دارد؛ برای سایر ارائه‌دهندگان این فیلدها ممنوع‌اند. `profiles`، `failover`، `video.hw`، listener محلی و کلید از فایل مجاز نیستند.
+فقط حالت کلاینت CNC مجاز است. به‌جای `<64-hex-key>` کلید سرور را قرار دهید: دقیقاً 64 نویسهٔ hexadecimal. پیش‌فرض `dns-server` برابر `system` است (نخستین DNS شبکهٔ فیزیکی Android: `host:53` برای IPv4 و `[IPv6]:53` برای IPv6؛ تغییر آن نود فعال وابسته را دوباره اجرا می‌کند). اگر `transport` مشخص نشود، بر اساس `provider` به‌طور خودکار انتخاب می‌شود (باید با سرور هم‌خوان باشد). کلاینت و سرور باید از OLC2 و OLVC 5 پشتیبانی کنند.
 
-`dns-server: system` از نخستین DNS شبکهٔ فیزیکی Android استفاده می‌کند: `host:53` برای IPv4 و `[IPv6]:53` برای IPv6. تغییر آن نود فعال وابسته را دوباره اجرا می‌کند. اگر DNS در دسترس نباشد، راه‌اندازی فوراً با خطای `physical DNS is unavailable` متوقف می‌شود. خطای راه‌اندازی هنگام اعمال نقشه، اعمال آن را متوقف می‌کند؛ پس از بیدارسازی ناموفق در پس‌زمینه، مکث `retry-after` اعمال می‌شود. کلاینت و سرور باید از OLC2 و OLVC 5 پشتیبانی کنند.
+نسخهٔ داخلی از [فورک Ghostlane](https://github.com/ghostlane-project/olcrtc) است. ارائه‌دهندگان پشتیبانی‌شده:
 
-نسخهٔ داخلی از [فورک Ghostlane](https://github.com/ghostlane-project/olcrtc) است.
-برای سرویس‌های جدید از ترکیب‌های زیر استفاده کنید:
-
-| `provider` | `transport` | `room` | نیاز اضافی |
+| `provider` | `transport` (پیش‌فرض) | `room` | نیاز اضافی |
 |---|---|---|---|
-| `vkcalls` | `vp8channel` یا `videochannel` | `https://vk.ru/call/join/<id>` | لینک ورود تماس VK؛ `provider-token` غیرخالی ممنوع است |
-| `mtslink` | `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | جلسهٔ دائمی MTS Link |
-| `salutejazz` | `datachannel` | `<code>:<password>` | کد و رمز اتاق SaluteJazz |
-| `max` | `datachannel` | `https://max.ru/joincall/<hash>` | `provider-token` الزامی: calls session key یا calls token در MAX |
-| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | لینک جلسهٔ DION، `dion://<slug>` یا `<slug>` (نیازمند دسترسی مهمان) |
-| `ktalk` | `datachannel` | `https://<space>.ktalk.ru/<room>` | لینک اتاق Kontur Talk (ورود مهمان) |
+| `jitsi` | هرکدام (`datachannel`) | URL یا شناسهٔ اتاق | — |
+| `telemost` | هرکدام (`datachannel`) | URL اتاق | — |
+| `wbstream` | هرکدام (`datachannel`) | URL اتاق | — |
+| `vkcalls` | `vp8channel` یا `videochannel` (`vp8channel`) | `https://vk.ru/call/join/<id>` | لینک ورود تماس VK؛ `provider-token` غیرخالی ممنوع است |
+| `mtslink` | فقط `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | جلسهٔ دائمی MTS Link |
+| `salutejazz` | فقط `datachannel` | `<code>:<password>` | کد و رمز اتاق SaluteJazz |
+| `max` | فقط `datachannel` | `https://max.ru/joincall/<hash>` | `provider-token` الزامی: calls session key یا calls token در MAX |
+| `dion` | فقط `vp8channel` | `https://dion.vc/event/<slug>` | لینک جلسهٔ DION، `dion://<slug>` یا `<slug>` (نیازمند دسترسی مهمان) |
+| `ktalk` | فقط `datachannel` | `https://<space>.ktalk.ru/<room>` | لینک اتاق Kontur Talk (ورود مهمان) |
 
 توکن فقط در پیکربندی خصوصی به فرایند OlcRTC داده می‌شود؛ پروفایل حاوی آن را منتشر نکنید.
 ترکیب پشتیبانی‌نشدهٔ ارائه‌دهنده و transport پیش از اجرای فرایند رد می‌شود.
@@ -164,16 +149,18 @@ proxy-groups:
 <details>
 <summary>فیلدها و انتقال OlcRTC</summary>
 
-| پارامتر | توضیح |
-|---------|-------|
-| `provider` | ارائه‌دهندهٔ اتصال: `jitsi`، `telemost`، `wbstream`، `salutejazz`، `vkcalls`، `mtslink`، `max`، `dion`، `ktalk`، `none` |
-| `room` | URL یا شناسهٔ اتاق؛ به‌جز `provider: none` الزامی است |
-| `encryption-key` | کلید رمزنگاری 256بیتی — **دقیقاً 64 کاراکتر هگز** |
-| `transport` | ترابری: `datachannel`، `vp8channel`، `seichannel`، `videochannel` |
-| `dns-server` | الزامی: `host:port` یا `system` |
-| `transport-options` | گزینه‌های اختیاری transport انتخاب‌شده؛ برای `datachannel` ممنوع است |
+| پارامتر | پیش‌فرض | توضیح |
+|---------|---------|-------|
+| `provider` | الزامی | `jitsi`، `telemost`، `wbstream`، `salutejazz`، `vkcalls`، `mtslink`، `max`، `dion`، `ktalk` |
+| `room` | الزامی | URL یا شناسهٔ اتاق |
+| `encryption-key` | الزامی | کلید رمزنگاری 256بیتی — **دقیقاً 64 کاراکتر هگز** |
+| `provider-token` | — | توکن احراز هویت سرویس تماس (برای `max` الزامی، برای `vkcalls` ممنوع) |
+| `room-channel` | — | نام اختیاری کانال داخل اتاق |
+| `transport` | وابسته به `provider` | `datachannel`، `vp8channel`، `seichannel`، `videochannel` |
+| `dns-server` | `system` | `system` یا `host:port` |
+| `transport-options` | — | گزینه‌های ویدیو/SEI؛ برای `datachannel` ممنوع است |
 
-برای `datachannel`، بخش `transport-options` ممنوع است. پیش‌فرض `vp8channel`: مقدار `fps: 30` و `batch-size: 64`؛ برای `seichannel` همچنین `fragment-size: 900` و `ack-timeout: 2s`. در `videochannel`: فیلدهای `codec` (`qrcode`/`tile`)، `width`، `height`، `fps`، `fragment-size`، `qr-recovery`، `tile-module`، `tile-rs`. پیش‌فرض: `qrcode`، اندازهٔ 1920×1080 و `qr-recovery: low`؛ برای tile اندازهٔ 1080×1080 است. `bitrate` قدیمی پذیرفته اما نادیده گرفته می‌شود.
+برای `vp8channel`: مقدار `fps` (30)، `batch-size` (64). برای `seichannel`: `fps` (30)، `batch-size` (64)، `fragment-size` (900)، `ack-timeout` (`2s`). در `videochannel`: `codec` (`qrcode`/`tile`)، `width`، `height`، `fps`، `fragment-size`، `qr-recovery`، `tile-module`، `tile-rs` (پیش‌فرض: `qrcode`، 1920×1080، `qr-recovery: low`؛ برای `tile` اندازهٔ 1080×1080).
 
 <div dir="ltr">
 
@@ -227,101 +214,20 @@ proxy-groups:
 `domains`، `encryption`، `encryption-key` الزامی‌اند، پیش‌فرض ندارند و باید با سرور یکسان باشند. `none` و `xor` محتوا را از گردانندهٔ حل‌کننده پنهان نمی‌کنند. نخستین راه‌اندازی حل‌کننده‌ها را اسکن می‌کند و ممکن است تا دو دقیقه طول بکشد.
 
 <details>
-<summary>حل‌کننده‌ها و حافظهٔ نهان</summary>
+<summary>پارامترهای StormDNS، حل‌کننده‌ها و پیش‌تنظیم‌ها</summary>
 
-| فیلد | توضیح |
-|------|-------|
-| `domains` | دامنه‌های واگذارشده به سرور StormDNS |
-| `encryption` | `none`، `xor`، `chacha20`، `aes-128-gcm`، `aes-192-gcm`، `aes-256-gcm` |
-| `encryption-key` | کلید مشترک؛ باید با سرور یکی باشد |
+| پارامتر | پیش‌فرض | توضیح |
+|---------|---------|-------|
+| `domains` | الزامی | دامنه‌های واگذارشده به سرور StormDNS |
+| `encryption` | الزامی | `none`، `xor`، `chacha20`، `aes-128-gcm`، `aes-192-gcm`، `aes-256-gcm` |
+| `encryption-key` | الزامی | کلید مشترک؛ باید با سرور یکی باشد |
+| `resolvers` | `["system"]` | حل‌کننده‌ها: `system`، IP، `IP:port`، CIDR (تا 65536 نشانی) یا فهرست عمومی `https://` |
+| `preset` | `messenger` | پیش‌تنظیم تکرار و فشرده‌سازی: `messenger` (`lz4`)، `balanced` (`lz4`)، `bulk` (`zstd`) |
+| `startup-mode` | `cached` | `cached` (از کش)، `verified` (از کش با بررسی دوبارهٔ MTU)، `scan` (پویش کامل) |
 
-مقدار خالی یا نبود `resolvers` به‌معنی `[system]` است. منابع به‌ترتیب باز می‌شوند؛ موارد تکراری بر اساس IP حذف و اولین پورت نگه داشته می‌شود. نتیجهٔ خالی رد می‌شود. CIDR پروفایل حداکثر 65536 آدرس دارد.
+منابع `resolvers` به‌ترتیب باز می‌شوند؛ موارد تکراری بر اساس IP حذف و اولین پورت نگه داشته می‌شود. هر پروفایل حداکثر 32 فهرست عمومی HTTPS دارد (بدون اعتبارنامه، fragment یا آدرس سرور محلی؛ محدودیت: 1 MiB، 15 ثانیه، بدون تغییرمسیر، تازه‌سازی هر `24h`، استفاده از کش قبلی در خطا).
 
-| مورد | چه اضافه می‌کند |
-|------|-----------------|
-| `system` | DNS شبکهٔ فیزیکی (نه VPN) |
-| `8.8.8.8` | یک resolver روی پورت 53 |
-| `1.1.1.1:5353` | یک resolver با پورت اختصاصی |
-| `192.168.1.0/30` | CIDR تا 65536 نشانی. در IPv4 با بیش از 2 نشانی، اولین و آخرین کنار گذاشته می‌شوند؛ `/31` و `/32` کامل حفظ می‌شوند. در IPv6 با بیش از 2 نشانی، اولین کنار گذاشته می‌شود |
-| `https://…` | resolverها از یک فهرست راه دور |
-
-هر پروفایل حداکثر 32 فهرست HTTPS دارد؛ آدرس دانلود نباید اعتبارنامه، fragment یا آدرس سرور محلی داشته باشد؛ IP/CIDR خصوصی داخل فهرست مجاز است. محدودیت پاسخ: 1 MiB و 15 ثانیه؛ تغییرمسیر ممنوع است. در خطا حتی پس از `refresh` از کش قبلی استفاده می‌شود؛ بدون کش، از منبع صرف‌نظر می‌شود. `refresh` هنگام اعمال پروفایل بررسی می‌شود.
-
-| `resolver-policy` | پیش‌فرض | توضیح |
-|-------------------|---------|-------|
-| `refresh` | `24h` | فاصلهٔ به‌روزرسانی فهرست‌های راه دور |
-| `strategy` | `least-loss` | `random`، `round-robin`، `least-loss`، `lowest-latency` |
-| `auto-disable` | `true` | غیرفعال‌کردن resolverهایی که پاسخ نمی‌دهند |
-| `recheck` | `true` | آزمایش دوره‌ای resolverهای غیرفعال |
-
-| `startup.mode` | چه می‌کند |
-|----------------|-----------|
-| `scan` | پویش کامل resolverها (کندترین شروع) |
-| `cached` (پیش‌فرض) | شروع از کش بدون بررسی دوبارهٔ MTU |
-| `verified` | شروع از کش با بررسی دوبارهٔ MTU |
-
-کش به حل‌کننده‌ها، `domains` و نسخهٔ StormDNS وابسته است. `startup.max-age` رشتهٔ مدت با تعداد صحیح روز، از `0s` تا `365d` است (پیش‌فرض `30d`؛ `720h` معتبر است ولی عدد `30` معتبر نیست). بدون کش مناسب اسکن تکرار می‌شود. تغییر DNS سیستم کش MTU را پاک و نودهای فعال وابسته را بدون UI دوباره اجرا می‌کند. DNS/SOCKS محلی، فایل حل‌کننده، مسیر لاگ و `startup.mode: ask` در پروفایل ممنوع‌اند.
-
-</details>
-
-<details>
-<summary>پیش‌تنظیم‌ها و تنظیم دقیق</summary>
-
-ترتیب: مقادیر پیش‌فرض → `preset` → فیلدهای صریح. مدت‌ها رشتهٔ دارای واحد هستند (`600ms`، `30s`، `24h`، `30d`). مقادیر خارج از محدوده پیش از اجرا رد می‌شوند.
-
-| `preset` | تکرار (upload / download / upload-setup / download-setup) | فشرده‌سازی |
-|----------|-------------------------------------------------------------|------------|
-| `messenger` (پیش‌فرض) | 1 / 7 / 3 / 8 | `lz4` |
-| `balanced` | 2 / 5 / 3 / 6 | `lz4` |
-| `bulk` | 3 / 3 / 4 / 4 | `zstd` |
-
-<div dir="ltr">
-
-```yaml
-proxies:
-- name: storm
-  type: stormdns
-  domains:
-  - v.example.com
-  encryption: chacha20
-  encryption-key: "<key>"
-  preset: bulk
-  duplication:
-    upload: 2
-  compression:
-    upload: zlib
-proxy-groups:
-- name: main
-  type: fallback
-  url: https://example.org/generate_204
-  proxies:
-  - DIRECT
-  - storm
-```
-
-</div>
-
-| بلوک | فیلدها و مرزها |
-|------|----------------|
-| `duplication` | `upload`، `download`، `upload-setup`، `download-setup` — 1 تا 8 |
-| `compression` | `upload`، `download` — `none`، `zstd`، `lz4`، `zlib`؛ `min-size` — 100 تا 65535 |
-| `mtu.upload`، `mtu.download` | `min` — 1 تا 65535؛ `max` — 0 تا 65535 که در آن `0` سقف را برمی‌دارد |
-| `arq` | `window` 1 تا 6000، `nack-max-gap` 0 تا 1500، `max-control-retries` 5 تا 5000، `max-data-retries` 60 تا 100000؛ بقیه مدت‌زمان‌اند |
-| `ping` | فقط مدت‌زمان: بازه‌های `aggressive`/`lazy`/`cooldown`/`cold` و آستانه‌های `warm`/`cool`/`cold` |
-| `runtime` | `workers` و `process-workers` 1 تا 64، اندازهٔ صف‌ها و استخرها، مدت‌زمان تلاش مجدد؛ `base-encode` پرچم است |
-
-محدودیت‌های وابسته به‌طور کامل بررسی می‌شوند:
-
-- `duplication.upload-setup` ≥ `upload`، `download-setup` ≥ `download`
-- `mtu.<جهت>.max` ≥ `min`
-- `arq.initial-rto` ≤ `max-rto`، `arq.control-initial-rto` ≤ `control-max-rto`
-- `arq.nack-max-gap` ≤ `arq.window / 4`
-- `ping.aggressive-interval` ≤ `lazy-interval` ≤ `cooldown-interval` ≤ `cold-interval`
-- `ping.warm-threshold` ≤ `cool-threshold` ≤ `cold-threshold`
-- `runtime.process-workers` ≥ `runtime.workers`
-- `runtime.session-retry-base` ≤ `session-retry-max`
-
-فیلدهای پروفایل با `core/backend/compile/storm_schema.json` به کلید بومی نگاشت می‌شوند؛ مانند `arq.window` → `ARQ_WINDOW_SIZE`.
+کش به حل‌کننده‌ها، `domains`، رمزنگاری و نسخهٔ StormDNS وابسته است و تا 30 روز نگهداری می‌شود. تغییر DNS سیستم نودهای فعال وابسته را دوباره اجرا می‌کند. `udp`، DNS/SOCKS محلی، فایل حل‌کننده و مسیر لاگ ممنوع‌اند.
 
 </details>
 
@@ -336,32 +242,6 @@ proxies:
     server: vpn.example.com
     port: 56003
     password: "password"
-    tunnel: raw-ip
-    workers: 9
-    obfs: audio
-    udp: true
-    turn-transport: udp
-    turn-servers: ["192.0.2.10", "192.0.2.20:443"]
-    turn-port: 3478
-    dns-server: system
-    activation:
-      mode: auto
-      wake:
-        urls: ["https://www.gstatic.com/generate_204"]
-        interval: 30s
-        failures: 2
-        retry-after: 5m
-      sleep:
-        idle: 15m
-    connectivity-check:
-      urls: ["https://www.gstatic.com/generate_204"]
-      required: false
-      timeout: 5s
-      startup-timeout: 120s
-      retry-interval: 1s
-      requests: 1
-      concurrency: 1
-      min-success-ratio: 1
 proxy-groups:
   - name: "main"
     type: fallback
@@ -392,101 +272,21 @@ proxy-groups:
 
 لینک تماس و ورود به حساب VK لازم نیست: qWDTT خودش مهمان VK Teams را ثبت می‌کند و تماس را می‌سازد، و کِردهای TURN از پاسخ VK می‌آیند. کپچا فقط به‌صورت بومی حل می‌شود، بدون WebView و بدون دخالت کاربر؛ اگر اتصال خودکار ممکن نباشد، نود در وضعیت در دسترس نبودن قرار می‌گیرد. FlClashM کش کِردهای VK Teams (`teams-cache`) را کنار پیکربندی نود نگه می‌دارد تا راه‌اندازی مجدد فرایند مهمان جدید ثبت نکند. پورت‌های محلی و اعتبارنامه‌های سرویس SOCKS5 توسط FlClashM تعیین می‌شوند، نه پروفایل.
 
-<a id="activation"></a>
+<a id="lifecycle"></a>
 
-## 😴 نود ذخیرهٔ خوابیده
+## 😴 راه‌اندازی خودکار و خواب نودها
 
-پیش‌فرض OlcRTC، StormDNS و qWDTT برابر `activation: auto` است: با انتخاب دستی یا خرابی گروه تحت نظر اجرا می‌شوند. نود باید عضو مستقیم گروه باشد. بدون انتخاب یا اتصال، پس از `sleep.idle` می‌خوابد؛ `0s` خواب را تا راه‌اندازی مجدد VPN غیرفعال می‌کند. برای اجرا همراه پروفایل از `activation: always` استفاده کنید.
+نیازی به تنظیم چرخهٔ حیات در YAML نیست — FlClashM نودهای داخلی را به‌طور خودکار بر اساس گراف مسیریابی زندهٔ mihomo مدیریت می‌کند:
 
-`activation` و `connectivity-check` داخل نود مشخص در `proxies` قرار می‌گیرند. `activation: auto` به گروهِ دربرگیرندهٔ مستقیم و URL بیداری نیاز دارد (صریح یا به‌ارث‌رسیده از بررسی نود، گروه یا تنظیم برنامه)؛ در غیر این صورت پروفایل رد می‌شود. مدت این دو بخش باید مضرب ثانیه باشد (`1s`، `1m`)؛ `500ms` نامعتبر است.
+- **نودهای سبک (`naiveproxy`، `byedpi`)** بلافاصله پس از آماده‌سازی پروفایل آماده می‌شوند و برای آزمایش تأخیر در رابط کاربری در دسترس‌اند.
+- **نودهای سنگین (`olcrtc`، `stormdns`، `qwdtt`)** فقط هنگام روشن بودن VPN و زمانی که قوانین یا گروه‌های فعال به آن‌ها نیاز دارند اجرا می‌شوند:
+  - در `select` فقط عضو انتخاب‌شده اجرا می‌شود؛
+  - در `fallback` نودها هنگام خرابی اعضای قبلی به‌ترتیب یکی‌یکی بیدار می‌شوند (یا در صورت پین دستی فوراً بیدار می‌شوند)؛ در تغییر شبکهٔ Android گروه‌های `fallback` فعال بلافاصله بازبررسی می‌شوند؛
+  - در `url-test` و `load-balance` اعضا زمانی بیدار می‌شوند که خود گروه از قوانین فعال یا شاخهٔ انتخاب‌شدهٔ `select` قابل دسترس باشد؛
+  - زنجیره‌های `dialer-proxy`، قوانین تک‌نودی (`MATCH, <node>`) و حالت‌های `Rule` / `Global` / `Direct` رعایت می‌شوند (در `Direct` همهٔ نودهای سنگین می‌خوابند).
+- پس از باز شدن سوکت نود سنگین، FlClashM آن را با `url` گروه درخواست‌کننده آزمایش می‌کند تا mihomo فوراً ترافیک را منتقل کند. اگر نود دیگر مورد نیاز نباشد و به مدت 10 دقیقه هیچ اتصال فعالی نداشته باشد، فرایند متوقف می‌شود (`خوابیده`). بیدارسازی ناموفق با تأخیر نمایی (`15s` → `5m`) تکرار و با انتخاب دستی یا تغییر شبکه بازنشانی می‌شود.
 
-<div dir="ltr">
-
-```yaml
-proxies:
-- name: rtc
-  type: olcrtc
-  provider: jitsi
-  room: https://meet.example.org/room
-  encryption-key: "<64-hex-key>"
-  transport: datachannel
-  dns-server: 1.1.1.1:53
-  activation:
-    mode: auto
-    wake:
-      urls:
-      - https://example.org/generate_204
-      interval: 30s
-      failures: 2
-      retry-after: 5m
-    sleep:
-      idle: 15m
-proxy-groups:
-- name: main
-  type: fallback
-  url: https://example.org/generate_204
-  proxies:
-  - DIRECT
-  - rtc
-```
-
-</div>
-
-<details>
-<summary>پارامترهای بیداری و خواب</summary>
-
-| پارامتر | پیش‌فرض | توضیح |
-|---------|---------|-------|
-| `mode` | `auto` | `auto` نود ذخیره را می‌خواباند؛ `always` راه‌اندازی همیشگی قدیمی |
-| `wake.urls` | زنجیرهٔ `connectivity-check` | آدرس‌های HTTP(S) عمومی برای وارسی گروه زیرنظر |
-| `wake.interval` | `30s` | فاصلهٔ وارسی هنگام خواب |
-| `wake.failures` | `2` | دورهای ناموفق پیاپی تا بیدارشدن |
-| `wake.retry-after` | `5m` | مکث پس از راه‌اندازی ناموفق |
-| `sleep.idle` | `15m` | مدت بدون اتصال و انتخاب تا خواب؛ `0s` یعنی تا راه‌اندازی مجدد VPN نخوابد |
-
-</details>
-
-<a id="checks"></a>
-
-## 🩺 بررسی دسترسی
-
-فرایند و پورت SOCKS همیشه بررسی می‌شوند. آدرس HTTP(S) از `connectivity-check.urls` نود، نزدیک‌ترین گروه یا آدرس تست عمومی برنامه گرفته می‌شود. `required: false` بررسی را در پس‌زمینه انجام می‌دهد؛ `true` به آدرس نیاز دارد و در شکست، راه‌اندازی را لغو و تغییرات را بازمی‌گرداند. هر پاسخ معتبر HTTP از جمله 4xx/5xx موفق است.
-
-<div dir="ltr">
-
-```yaml
-proxies:
-- name: naive
-  type: naiveproxy
-  server: example.com
-  port: 443
-  username: user
-  password: pass
-  connectivity-check:
-    urls:
-    - https://example.org/generate_204
-    required: true
-```
-
-</div>
-
-فقط URL عمومی HTTP(S) بدون اعتبارنامه یا fragment مجاز است. DNS پیش از درخواست بررسی می‌شود؛ ترافیک از SOCKS نود آزمایشی عبور می‌کند و مسیر مستقیم جایگزین ندارد. TLS نام اصلی میزبان را تأیید می‌کند.
-
-<details>
-<summary>همهٔ پارامترهای بررسی</summary>
-
-| فیلد | پیش‌فرض | چه تعیین می‌کند |
-|------|---------|-----------------|
-| `urls` | — | حداکثر 16 آدرس برای بررسی (HTTP(S) عمومی، بدون اعتبارنامه یا fragment) |
-| `required` | `false` | آیا بررسی برای راه‌اندازی الزامی است |
-| `timeout` | `5s` | مهلت هر درخواست |
-| `startup-timeout` | `30s` (برای `stormdns`: `2m`) | بودجهٔ کل بررسی در راه‌اندازی |
-| `retry-interval` | `1s` | مکث بین تلاش‌ها |
-| `requests` | `1` | چند درخواست |
-| `concurrency` | `1` | چند درخواست هم‌زمان |
-| `min-success-ratio` | — | کمترین نسبت پاسخ‌های موفق (بدون آن، یک موفقیت کافی است) |
-
-</details>
+فهرست‌های عمومی HTTPS (`byedpi.strategies`، `stormdns.resolvers`) و `byedpi.test-urls` فقط URLهای عمومی HTTP(S) بدون اعتبارنامه و fragment را می‌پذیرند؛ آدرس‌های محلی و خصوصی سرور دانلود رد می‌شوند.
 
 <a id="apps"></a>
 

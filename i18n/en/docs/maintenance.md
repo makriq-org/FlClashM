@@ -86,7 +86,7 @@ Go refreshes subscriptions and app lists without UI and retains the previous cac
 
 The trusted host supplies executable paths, app directory, ABI, certificates and local ports. An occupied node port is rejected before launch. Arguments bypass the shell, SOCKS listens on loopback, and Linux/Android terminate children when the host dies. Normal, dev and test packages bypass VPN and use separate port ranges. Go SecurityPolicy runs before validation and plan sealing. The user’s VPN choice is preserved; `androidsecure` only disables mixed-port.
 
-JS runs in Goja without host bindings, with deadline/cancel. Public-list and probe restrictions are in [profile setup](profiles.md#checks); private subscription and app-list servers are allowed. The HTTP controller checks its secret before commands; arbitrary config paths, upgrades and legacy runtime setters are blocked. DocumentsProvider does not expose internal journals or executable artifacts.
+JS runs in Goja without host bindings, with deadline/cancel. Public-list and probe restrictions are in [profile setup](profiles.md#lifecycle); private subscription and app-list servers are allowed. The HTTP controller checks its secret before commands; arbitrary config paths, upgrades and legacy runtime setters are blocked. DocumentsProvider does not expose internal journals or executable artifacts.
 
 <a id="diagnostics"></a>
 
