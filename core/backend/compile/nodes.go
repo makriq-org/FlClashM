@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +113,8 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object, te
 			start, size = 35900, 256
 		case "stormdns":
 			start, size = 36200, 256
+		case "qwdtt":
+			start, size = 36500, 256
 		}
 		start += e.PortOffset
 		seed := 0
@@ -130,11 +133,11 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object, te
 			return nil, errors.New("external listener port range exhausted")
 		}
 		reserved[port] = true
-		udp := kind == "byedpi"
+		udp := kind == "byedpi" || kind == "qwdtt"
 		if value, explicitUDP := raw["udp"]; explicitUDP {
 			udp = value == true
 		}
-		if kind != "byedpi" && udp {
+		if kind != "byedpi" && kind != "qwdtt" && udp {
 			return nil, errors.New("external transport does not support UDP")
 		}
 		check, activation, err := nodeChecks(raw, kind, name, config, testURL)
@@ -154,6 +157,8 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object, te
 			err = e.buildByeDPI(ctx, raw, &node)
 		case "stormdns":
 			err = e.buildStormDNS(ctx, raw, &node, username, password)
+		case "qwdtt":
+			err = buildQwdtt(raw, &node, username, password)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s node %q: %w", kind, name, err)
@@ -216,7 +221,7 @@ func nodeChecks(raw Object, kind, name string, config Object, testURL string) (O
 		check["required"] = false
 	}
 	startup := 30 * time.Second
-	if kind == "stormdns" {
+	if kind == "stormdns" || kind == "qwdtt" {
 		startup = 2 * time.Minute
 	}
 	for key, spec := range map[string]struct{ fallback, max time.Duration }{"timeout": {5 * time.Second, time.Minute}, "startup-timeout": {startup, 5 * time.Minute}, "retry-interval": {time.Second, 5 * time.Minute}} {
@@ -280,6 +285,16 @@ func nodeChecks(raw Object, kind, name string, config Object, testURL string) (O
 	activation["wake"] = wake
 	activation["sleep"] = sleep
 	activation["containing-groups"] = direct
+	selectorGroups, defaultSelectedGroups, resetSelectedGroups := selectGroupsForProxy(config, name)
+	if len(selectorGroups) > 0 {
+		activation["selector-groups"] = selectorGroups
+	}
+	if len(defaultSelectedGroups) > 0 {
+		activation["default-selected-groups"] = defaultSelectedGroups
+	}
+	if len(resetSelectedGroups) > 0 {
+		activation["reset-selected-groups"] = resetSelectedGroups
+	}
 	activation["watch-group"] = ""
 	if len(direct) > 0 {
 		activation["watch-group"] = direct[0]
@@ -412,4 +427,142 @@ func groupContainsProxy(config, group Object, name string) bool {
 		}
 	}
 	return false
+}
+
+// selectGroupsForProxy возвращает select-группы, содержащие узел напрямую,
+// а также отдельно группы, где узел выбран по умолчанию при начальном запуске
+// (с учётом default-selected) и после сброса через ForceSet("") (первый
+// эффективный элемент). Порядок и фильтрация согласованы с mihomo v1.19.34.
+func selectGroupsForProxy(config Object, name string) (selectors, defaults, resets []string) {
+	proxyTypes := map[string]string{}
+	allProxies := []string{}
+	for _, entry := range list(config["proxies"]) {
+		p := object(entry)
+		pName := text(p["name"])
+		if pName == "" {
+			continue
+		}
+		allProxies = append(allProxies, pName)
+		kind := strings.ToLower(strings.TrimSpace(text(p["type"])))
+		if isExternal(kind) {
+			kind = "socks5"
+		}
+		proxyTypes[pName] = normalizedMihomoType(kind)
+	}
+	slices.Sort(allProxies)
+	groupTypes := map[string]string{}
+	for _, item := range list(config["proxy-groups"]) {
+		g := object(item)
+		if gName := text(g["name"]); gName != "" {
+			groupTypes[gName] = normalizedMihomoType(text(g["type"]))
+		}
+	}
+
+	for _, item := range list(config["proxy-groups"]) {
+		group := object(item)
+		groupName := text(group["name"])
+		if groupName == "" || !strings.EqualFold(strings.TrimSpace(text(group["type"])), "select") {
+			continue
+		}
+		usesProviders := len(list(group["use"])) > 0 || group["include-all-providers"] == true || group["include-all"] == true
+		members, ok := selectGroupEffectiveMembers(group, allProxies, proxyTypes, groupTypes)
+		if !ok {
+			continue
+		}
+		containsNode := slices.Contains(members, name)
+		if !containsNode && usesProviders {
+			containsNode = groupContainsProxy(config, group, name)
+		}
+		if !containsNode {
+			continue
+		}
+		selectors = append(selectors, groupName)
+		defaultSelected := strings.TrimSpace(text(group["default-selected"]))
+		if !usesProviders && len(members) > 0 {
+			first := members[0]
+			if first == name {
+				resets = append(resets, groupName)
+			}
+			initial := first
+			if defaultSelected != "" && slices.Contains(members, defaultSelected) {
+				initial = defaultSelected
+			}
+			if initial == name {
+				defaults = append(defaults, groupName)
+			}
+		} else if defaultSelected == name {
+			defaults = append(defaults, groupName)
+		}
+	}
+	return selectors, defaults, resets
+}
+
+func selectGroupEffectiveMembers(group Object, sortedProxies []string, proxyTypes, groupTypes map[string]string) ([]string, bool) {
+	candidates := []string{}
+	for _, member := range list(group["proxies"]) {
+		if m := strings.TrimSpace(text(member)); m != "" {
+			candidates = append(candidates, m)
+		}
+	}
+	if group["include-all"] == true || group["include-all-proxies"] == true {
+		filterRegs, err := chainPatterns(group["filter"])
+		if err != nil {
+			return nil, false
+		}
+		for _, p := range sortedProxies {
+			if len(filterRegs) == 0 || chainMatches(filterRegs, p) {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+	excludeRegs, err := chainPatterns(group["exclude-filter"])
+	if err != nil {
+		return nil, false
+	}
+	excludeTypes := map[string]bool{}
+	for kind := range strings.SplitSeq(text(group["exclude-type"]), "|") {
+		if k := strings.TrimSpace(kind); k != "" {
+			excludeTypes[strings.ToLower(k)] = true
+		}
+	}
+	effective := make([]string, 0, len(candidates))
+	for _, member := range candidates {
+		if len(excludeRegs) > 0 && chainMatches(excludeRegs, member) {
+			continue
+		}
+		if len(excludeTypes) > 0 {
+			kind := proxyTypes[member]
+			if kind == "" {
+				kind = groupTypes[member]
+			}
+			if kind == "" && chainReservedNames[member] {
+				kind = strings.ToLower(strings.ReplaceAll(member, "-", ""))
+			}
+			if kind != "" && excludeTypes[kind] {
+				continue
+			}
+		}
+		effective = append(effective, member)
+	}
+	if len(effective) == 0 {
+		if fallback := strings.TrimSpace(text(group["empty-fallback"])); fallback != "" {
+			if _, isGroup := groupTypes[fallback]; !isGroup {
+				effective = append(effective, fallback)
+			}
+		}
+	}
+	return effective, true
+}
+
+func normalizedMihomoType(kind string) string {
+	kind = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(kind), "-", ""))
+	switch kind {
+	case "ss":
+		return "shadowsocks"
+	case "ssr":
+		return "shadowsocksr"
+	case "select":
+		return "selector"
+	}
+	return kind
 }
