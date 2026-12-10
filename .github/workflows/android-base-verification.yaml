@@ -83,15 +83,15 @@ jobs:
               verification=true
             fi
 
-            if grep -Eq '^(\.github/(actions/(build-arm64-smoke|setup-editor-rust)/)|\.github/workflows/android-base-verification\.yaml$|android/|assets/|plugins/|core/|lib/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/))' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/(actions/(build-arm64-smoke|setup-editor-rust)/)|\.github/workflows/android-base-verification\.yaml$|android/|assets/|plugins/|core/|lib/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/|soar_client/))' <<< "$changed_files"; then
               android=true
             fi
 
-            if grep -Eq '^(\.github/(actions/(build-arm64-smoke|setup-editor-rust)/)|\.github/workflows/android-base-verification\.yaml$|android/|plugins/|core/|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/)|lib/product/runtime/)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/(actions/(build-arm64-smoke|setup-editor-rust)/)|\.github/workflows/android-base-verification\.yaml$|android/|plugins/|core/|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/runtime/)' <<< "$changed_files"; then
               full_matrix=true
             fi
 
-            if grep -Eq '^(\.github/(actions/(build-arm64-smoke|setup-editor-rust)/)|\.github/workflows/android-base-verification\.yaml$|\.github/scripts/run-android-emulator-e2e\.sh$|android/|plugins/|core/|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/)|lib/product/(android|backend|bootstrap|runtime)/|lib/clash/|lib/(application|controller|main|state)\.dart$)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/(actions/(build-arm64-smoke|setup-editor-rust)/)|\.github/workflows/android-base-verification\.yaml$|\.github/scripts/run-android-emulator-e2e\.sh$|android/|plugins/|core/|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/(android|backend|bootstrap|runtime)/|lib/clash/|lib/(application|controller|main|state)\.dart$)' <<< "$changed_files"; then
               e2e=true
             fi
           fi

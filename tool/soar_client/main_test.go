@@ -1,0 +1,270 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/getlantern/soar"
+)
+
+func TestSOCKS5AuthAndConnectThroughSoar(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a local echo server as the remote target.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	// Start an in-process Soar authoritative server on loopback UDP.
+	dnsPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dnsPC.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		_ = soar.Serve(ctx, dnsPC, soar.ServerConfig{
+			Zone:       "t.example.test",
+			PrivateKey: priv,
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+			},
+			Logger: slog.New(slog.DiscardHandler),
+		})
+	}()
+
+	// Pick a free loopback port for the SOCKS5 listener.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socksAddr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	cfg := fileConfig{
+		Zone:      "t.example.test",
+		Pubkey:    base64.StdEncoding.EncodeToString(pub),
+		Resolvers: []string{dnsPC.LocalAddr().String()},
+		TCP:       "off",
+		Socks: socksConfig{
+			Listen:   socksAddr,
+			Username: "test-user",
+			Password: "test-password",
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, cfg, pub, slog.New(slog.DiscardHandler))
+	}()
+
+	// Wait for the SOCKS5 port to accept connections.
+	var conn net.Conn
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err = net.DialTimeout("tcp", socksAddr, 200*time.Millisecond)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("socks5 listener did not start: %v", err)
+	}
+	_ = conn.Close()
+
+	// 1. Wrong password must be rejected.
+	if err := socks5Connect(socksAddr, "test-user", "wrong", echoLn.Addr().String(), nil); err == nil {
+		t.Fatal("expected authentication failure with wrong password")
+	}
+
+	// 2. UDP ASSOCIATE must be rejected.
+	udpConn, err := net.DialTimeout("tcp", socksAddr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	if err := socks5Auth(udpConn, "test-user", "test-password"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udpConn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(udpConn, rep[:]); err != nil {
+		t.Fatal(err)
+	}
+	if rep[1] != socksRepCmdUnsup {
+		t.Fatalf("expected command unsupported (0x07), got 0x%02x", rep[1])
+	}
+
+	// 3. Valid CONNECT relays data through Soar to the echo server and back.
+	payload := []byte("hello through soar dns tunnel")
+	if err := socks5Connect(socksAddr, "test-user", "test-password", echoLn.Addr().String(), payload); err != nil {
+		t.Fatalf("socks5 connect through soar failed: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("run returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("soar client did not shut down in time")
+	}
+}
+
+func TestLoadConfigAndCache(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "cache", "resolvers.json")
+	cfgPath := filepath.Join(dir, "config.json")
+	raw, err := json.Marshal(fileConfig{
+		Zone:      "t.example.com",
+		Pubkey:    base64.StdEncoding.EncodeToString(pub),
+		Resolvers: []string{"1.1.1.1:53"},
+		TCP:       "only",
+		CachePath: cachePath,
+		Socks: socksConfig{
+			Listen:   "127.0.0.1:36800",
+			Username: "u",
+			Password: "p",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, key, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if !bytes.Equal(key, pub) || cfg.TCP != "only" {
+		t.Fatalf("unexpected loaded config: %+v", cfg)
+	}
+
+	cache := &fileResolverCache{path: cachePath}
+	want := []string{"1.1.1.1:53", "8.8.8.8:53"}
+	cache.Store(want)
+	got := cache.Load()
+	if !slices.Equal(got, want) {
+		t.Fatalf("cache roundtrip mismatch: got %v want %v", got, want)
+	}
+}
+
+func socks5Auth(conn net.Conn, user, pass string) error {
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		return err
+	}
+	var sel [2]byte
+	if _, err := io.ReadFull(conn, sel[:]); err != nil {
+		return err
+	}
+	if sel[0] != 0x05 || sel[1] != 0x02 {
+		return io.ErrUnexpectedEOF
+	}
+	req := append([]byte{0x01, byte(len(user))}, user...)
+	req = append(req, byte(len(pass)))
+	req = append(req, pass...)
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	var res [2]byte
+	if _, err := io.ReadFull(conn, res[:]); err != nil {
+		return err
+	}
+	if res[1] != 0x00 {
+		return os.ErrPermission
+	}
+	return nil
+}
+
+func socks5Connect(proxyAddr, user, pass, target string, echoPayload []byte) error {
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	if err := socks5Auth(conn, user, pass); err != nil {
+		return err
+	}
+
+	host, portText, err := net.SplitHostPort(target)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host).To4()
+	var port uint16
+	for _, ch := range portText {
+		port = port*10 + uint16(ch-'0')
+	}
+	req := make([]byte, 0, 10)
+	req = append(req, 0x05, 0x01, 0x00, 0x01)
+	req = append(req, ip...)
+	req = binary.BigEndian.AppendUint16(req, port)
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(conn, rep[:]); err != nil {
+		return err
+	}
+	if rep[1] != 0x00 {
+		return os.ErrInvalid
+	}
+	if len(echoPayload) == 0 {
+		return nil
+	}
+	if _, err := conn.Write(echoPayload); err != nil {
+		return err
+	}
+	got := make([]byte, len(echoPayload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		return err
+	}
+	if !bytes.Equal(got, echoPayload) {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}

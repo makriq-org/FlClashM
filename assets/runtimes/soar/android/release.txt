@@ -1,0 +1,11 @@
+git-8e947a7733796954418fbc0027d6f81ea8ec71fb
+https://github.com/getlantern/soar.git
+go1.27.3
+toolchain:official
+buildid=none
+buildvcs=false
+ndk-28.0.13004108
+wrapper:15b45e8a0796c2920468fae710cc45d531b43253923f8e78372c6052328868f3
+armeabi-v7a:arm:7:eeddf484858038afa4eab5c00f75251bde7442a8fced8c5e3b42f390f7c91ff0
+arm64-v8a:arm64::8c1f065b8af5d43db50cffe9fd9309a97436121f60f43c3a0a32df72200680fb
+x86_64:amd64::8ea2ab694ec8f5babf58260010ed46e3f288f39b6e213a085313a9d31a2426e1
