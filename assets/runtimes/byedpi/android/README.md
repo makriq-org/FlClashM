@@ -17,7 +17,8 @@ Renovate tracks the source repository's `master` branch through this commit.
 Its PR updates the reference only: before merging, copy the strategy file and
 updated `proxytest_*.sites` files from that exact commit into
 `core/backend/compile/byebyeedpi-strategies.list` and
-`core/backend/compile/byebyeedpi-sites/` and run `go test ./backend/compile`
+`core/backend/compile/byebyeedpi-sites/` (stripping the `proxytest_` prefix from
+each `.sites` filename) and run `go test ./backend/compile`
 from `core`. Keep the source reference and embedded lists together in the same
 update; do not restore a Flutter asset copy.
 

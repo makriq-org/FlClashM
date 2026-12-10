@@ -171,7 +171,7 @@
       dependencyDashboardApproval: true,
       minimumReleaseAge: '0 days',
       prBodyNotes: [
-        '> [!IMPORTANT]\n> Проверьте, изменились ли `app/src/main/assets/proxytest_strategies.list` и `proxytest_*.sites` в этом коммите. Если да — обновите `core/backend/compile/byebyeedpi-strategies.list` и `core/backend/compile/byebyeedpi-sites/*.sites`, затем выполните `go test ./backend/compile` из `core`.',
+        '> [!IMPORTANT]\n> Проверьте, изменились ли `app/src/main/assets/proxytest_strategies.list` и `proxytest_*.sites` в этом коммите. Если да — обновите `core/backend/compile/byebyeedpi-strategies.list` и `core/backend/compile/byebyeedpi-sites/*.sites` (убрав префикс `proxytest_` у файлов `.sites`), затем выполните `go test ./backend/compile` из `core`.',
       ],
     },
   ],
