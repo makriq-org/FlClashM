@@ -267,7 +267,7 @@ proxy-groups:
 | `tcp` | `auto` | DNS over TCP/53: `auto`, `on`, `only` (TCP/53 only), `off` |
 | `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
 
-When `resolvers` contains at most 16 explicit addresses and no `builtin:*` lists, Soar uses only those resolvers directly. Any `builtin:*` entry or pool larger than 16 addresses automatically enables batched candidate discovery (16 at a time) with a local cache keyed by the resolver set; if fewer than 16 healthy resolvers are found, Soar falls back to its built-in public list. Network changes restart nodes that depend on system DNS or use discovery. `udp`, manual `discover*`, local ports, SOCKS5 credentials, cache paths, and log paths are forbidden.
+When `resolvers` contains at most 16 explicit addresses and no `builtin:*` lists, Soar uses only those resolvers directly. Any `builtin:*` entry or pool larger than 16 addresses automatically enables batched candidate discovery (16 at a time) with a local cache keyed by the resolver set; while fewer than 16 resolvers are verified healthy, Soar may also probe its built-in public DNS list concurrently while responses from configured addresses are still pending. Network changes restart nodes that depend on system DNS or use discovery. `udp`, manual `discover*`, local ports, SOCKS5 credentials, cache paths, and log paths are forbidden.
 
 <a id="lifecycle"></a>
 
