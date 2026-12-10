@@ -755,4 +755,70 @@ func TestSOCKSProbeNXDOMAINDoesNotBanResolverAndPoisonedFailsOver(t *testing.T) 
 	if !poisoned || len(addrs) != 0 {
 		t.Fatalf("expected poisoned=true when all resolvers return private IPs, got addrs=%v poisoned=%v", addrs, poisoned)
 	}
+
+	// 4. Poisoned primary followed by NXDOMAIN or empty NOERROR secondary must continue
+	// to a third resolver, and return poisoned if no resolver supplies a public IP.
+	var secondaryMode atomic.Int32 // 0 = NXDOMAIN, 1 = empty NOERROR
+	secondaryDoH := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		_ = q.Unpack(body)
+		ans := new(dns.Msg)
+		ans.SetReply(q)
+		if secondaryMode.Load() == 0 {
+			ans.Rcode = dns.RcodeNameError
+		}
+		wire, _ := ans.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(wire)
+	}))
+	defer secondaryDoH.Close()
+	roots.AddCert(secondaryDoH.Certificate())
+	secondaryPort := secondaryDoH.Listener.Addr().(*net.TCPAddr).Port
+	secondaryURL := "https://example.com:" + strconv.Itoa(secondaryPort) + "/dns-query"
+
+	prober3 := &SOCKSProbe{
+		RootCAs: roots,
+		Direct: netpolicy.Dialer{
+			ResolveIPs: func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			},
+			Connect: func(ctx context.Context, network, address string) (net.Conn, error) {
+				_, p, _ := net.SplitHostPort(address)
+				switch p {
+				case strconv.Itoa(primaryPort):
+					return (&net.Dialer{}).DialContext(ctx, network, primaryDoH.Listener.Addr().String())
+				case strconv.Itoa(secondaryPort):
+					return (&net.Dialer{}).DialContext(ctx, network, secondaryDoH.Listener.Addr().String())
+				default:
+					return (&net.Dialer{}).DialContext(ctx, network, backupDoH.Listener.Addr().String())
+				}
+			},
+		},
+	}
+
+	// 0.0.0.0 -> NXDOMAIN -> backup 9.9.9.9
+	addrs, poisoned = prober3.resolveChain(ctx, []string{primaryURL, secondaryURL, backupURL}, "filtered.example.com")
+	if poisoned || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("9.9.9.9") {
+		t.Fatalf("poisoned -> NXDOMAIN -> backup failed: addrs=%v poisoned=%v", addrs, poisoned)
+	}
+	// 0.0.0.0 -> NXDOMAIN (no 3rd resolver) -> poisoned=true
+	prober3.ClearDNSCache()
+	addrs, poisoned = prober3.resolveChain(ctx, []string{primaryURL, secondaryURL}, "filtered.example.com")
+	if !poisoned || len(addrs) != 0 {
+		t.Fatalf("poisoned -> NXDOMAIN without public backup must remain poisoned: addrs=%v poisoned=%v", addrs, poisoned)
+	}
+	// 0.0.0.0 -> empty NOERROR -> backup 9.9.9.9
+	secondaryMode.Store(1)
+	prober3.ClearDNSCache()
+	addrs, poisoned = prober3.resolveChain(ctx, []string{primaryURL, secondaryURL, backupURL}, "filtered.example.com")
+	if poisoned || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("9.9.9.9") {
+		t.Fatalf("poisoned -> empty NOERROR -> backup failed: addrs=%v poisoned=%v", addrs, poisoned)
+	}
+	// 0.0.0.0 -> empty NOERROR (no 3rd resolver) -> poisoned=true
+	prober3.ClearDNSCache()
+	addrs, poisoned = prober3.resolveChain(ctx, []string{primaryURL, secondaryURL}, "filtered.example.com")
+	if !poisoned || len(addrs) != 0 {
+		t.Fatalf("poisoned -> empty NOERROR without public backup must remain poisoned: addrs=%v poisoned=%v", addrs, poisoned)
+	}
 }

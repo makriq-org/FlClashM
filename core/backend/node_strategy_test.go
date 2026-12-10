@@ -17,8 +17,10 @@ type smartByeDPIHost struct {
 	attemptCounts   map[string]int
 	probedOrder     []string
 	stopErrors      map[string]error
+	probeBlock      map[string]bool
 	preResolved     int
 	recentStrategy  string
+	scope           string
 }
 
 func newSmartByeDPIHost() *smartByeDPIHost {
@@ -29,6 +31,7 @@ func newSmartByeDPIHost() *smartByeDPIHost {
 		attemptNeeded:   map[string]int{},
 		attemptCounts:   map[string]int{},
 		stopErrors:      map[string]error{},
+		probeBlock:      map[string]bool{},
 	}
 	h.graph = RoutingGraph{
 		Mode:  "rule",
@@ -59,27 +62,49 @@ func (h *smartByeDPIHost) ProbeDirect(ctx context.Context, probe NodeProbe) (boo
 	return h.directResults[probe.URL], ctx.Err()
 }
 
+func (h *smartByeDPIHost) NetworkScope(ctx context.Context) (string, error) {
+	h.mu.Lock()
+	scope := h.scope
+	h.mu.Unlock()
+	if scope == "" {
+		scope = "network-a"
+	}
+	return scope, ctx.Err()
+}
+
 func (h *smartByeDPIHost) Probe(ctx context.Context, probe NodeProbe) (bool, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.probes++
 	h.lastProbe = probe
+	var found *NodeLaunch
 	for _, launch := range h.processes {
 		if launch.Node.Port == probe.Port {
-			strat := launch.Strategy
-			h.probedOrder = append(h.probedOrder, strat)
-			key := strat + "|" + probe.URL
-			h.attemptCounts[key]++
-			if need := h.attemptNeeded[strat]; need > 1 && h.attemptCounts[key] < need {
-				return false, ctx.Err()
-			}
-			if perURL, ok := h.strategyResults[strat]; ok {
-				return perURL[probe.URL], ctx.Err()
-			}
-			return strat == h.goodStrategy, ctx.Err()
+			cp := launch
+			found = &cp
+			break
 		}
 	}
-	return false, nil
+	if found == nil {
+		h.mu.Unlock()
+		return false, nil
+	}
+	strat := found.Strategy
+	h.probedOrder = append(h.probedOrder, strat)
+	if h.probeBlock[strat] {
+		h.mu.Unlock()
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	defer h.mu.Unlock()
+	key := strat + "|" + probe.URL
+	h.attemptCounts[key]++
+	if need := h.attemptNeeded[strat]; need > 1 && h.attemptCounts[key] < need {
+		return false, ctx.Err()
+	}
+	if perURL, ok := h.strategyResults[strat]; ok {
+		return perURL[probe.URL], ctx.Err()
+	}
+	return strat == h.goodStrategy, ctx.Err()
 }
 
 func (h *smartByeDPIHost) Stop(ctx context.Context, id string) error {
@@ -477,6 +502,14 @@ func TestByeDPIBatchTimeoutCoversMultiWaveAutoStrategies(t *testing.T) {
 	if multiAuto < 18*time.Second {
 		t.Fatalf("multi--A 2-wave timeout = %v, want >= 18s for 2 waves x 3 attempts x 3s", multiAuto)
 	}
+	opt.Test.URLs = make([]string, 64)
+	for i := range opt.Test.URLs {
+		opt.Test.URLs[i] = "https://example.com/"
+	}
+	fourWaves := opt.batchTimeout([]string{"-n google.com -As -d1 -As -o2 -As -r5"})
+	if fourWaves < 36*time.Second {
+		t.Fatalf("multi--A 4-wave timeout = %v, want >= 36s for 4 waves x 3 attempts x 3s", fourWaves)
+	}
 }
 
 func TestByeDPIRecheckFailureResetsScanBackoffAndPreservesConfirmDelayOnReconnect(t *testing.T) {
@@ -616,5 +649,61 @@ func TestByeDPIWinnerOwnStopErrorRejectedAndRecheckRecoveryNotifiesMihomo(t *tes
 	mechanism.mu.Unlock()
 	if probesAfterRecheck <= probesAfterVerify {
 		t.Fatalf("expected successful recheck to notify mihomo: before=%d after=%d", probesAfterVerify, probesAfterRecheck)
+	}
+}
+
+func TestByeDPIProbeBatchPropagatesStopErrorOnTimeoutAndPreservesCooldownWithinSameScope(t *testing.T) {
+	mechanism := newSmartByeDPIHost()
+	u := "https://yt.example/"
+	mechanism.directResults[u] = true
+	stopErr := errors.New("probe stop failed after timeout")
+	mechanism.stopErrors["-fallback"] = stopErr
+
+	mechanism.probeBlock["-fallback"] = true
+
+	b, _ := openSmartByeDPI(t, mechanism)
+	opt := autoOptions{
+		Strategies: []string{"-fallback"},
+		Fallback:   "-fallback",
+	}
+	opt.Test.URLs = []string{u}
+	opt.Selection.Concurrency = 1
+	node := makeByeDPINode(opt)
+
+	run(t, b, "connect", "connect", nodeInput(node))
+	c := b.coordinator
+	n := c.nodes[node.ID]
+
+	// Batch context expires during Probe AND Stop returns an error:
+	// probeBatch must return the Stop error rather than masking it with DeadlineExceeded.
+	batchCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, _, err := c.probeBatch(batchCtx, n, []string{"-fallback"})
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("expected Stop error to take precedence over batch timeout, got %v", err)
+	}
+
+	// Same-scope selectForeground preserves lastReactiveRecheckAt; different scope resets it.
+	stamp := mechanism.now()
+	n.scope = "network-a"
+	n.lastReactiveRecheckAt = stamp
+	mechanism.mu.Lock()
+	mechanism.scope = "network-a"
+	mechanism.mu.Unlock()
+	if err := c.selectForeground(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	if !n.lastReactiveRecheckAt.Equal(stamp) {
+		t.Fatalf("same-scope selectForeground reset reactive cooldown: got %v, want %v", n.lastReactiveRecheckAt, stamp)
+	}
+
+	mechanism.mu.Lock()
+	mechanism.scope = "network-b"
+	mechanism.mu.Unlock()
+	if err := c.selectForeground(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	if !n.lastReactiveRecheckAt.IsZero() {
+		t.Fatalf("cross-scope selectForeground kept old reactive cooldown: %v", n.lastReactiveRecheckAt)
 	}
 }

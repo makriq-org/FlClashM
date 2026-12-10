@@ -84,8 +84,8 @@ func (o autoOptions) batchTimeout(strategies []string) time.Duration {
 	if maxAttempts > 1 {
 		budget += 2 * time.Second
 	}
-	if budget > 30*time.Second {
-		budget = 30 * time.Second
+	if budget > 150*time.Second {
+		budget = 150 * time.Second
 	}
 	return budget
 }
@@ -215,6 +215,9 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 	if err != nil || scope == "" {
 		scope = "default"
 	}
+	if n.scope != scope {
+		n.lastReactiveRecheckAt = time.Time{}
+	}
 	n.scope = scope
 	options := n.auto
 	fingerprint := autoFingerprint(c.nodeOptions.ABI, *options)
@@ -226,7 +229,6 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 	n.nextStrategy = 0
 	n.nextSelectionAt = time.Time{}
 	n.selectionFailures = 0
-	n.lastReactiveRecheckAt = time.Time{}
 	n.resetSelectionRun()
 	now := c.now()
 	if valid && cached.Verified && now.Sub(cached.CheckedAt) <= options.cacheTTL(cached.Partial) {
@@ -576,11 +578,11 @@ func (c *runtimeCoordinator) probeBatch(ctx context.Context, n *nodeRuntime, str
 		}
 		return selected, bestPartial, bestPartialScore, nil
 	}
-	if ctx.Err() != nil {
-		return "", bestPartial, bestPartialScore, ctx.Err()
-	}
 	if resultErr != nil {
 		return "", bestPartial, bestPartialScore, resultErr
+	}
+	if ctx.Err() != nil {
+		return "", bestPartial, bestPartialScore, ctx.Err()
 	}
 	return "", bestPartial, bestPartialScore, nil
 }

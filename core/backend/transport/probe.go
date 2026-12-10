@@ -482,6 +482,9 @@ func (p *SOCKSProbe) resolveChain(ctx context.Context, resolvers []string, host 
 					break
 				}
 				if errors.Is(err, errDNSNotFound) {
+					if sawPoisoned {
+						continue
+					}
 					p.storeCache(epoch, key, dnsEntry{expires: time.Now().Add(probeDNSNegativeTTL)})
 					return resolveOutcome{}, nil
 				}
@@ -496,6 +499,9 @@ func (p *SOCKSProbe) resolveChain(ctx context.Context, resolvers []string, host 
 			}
 			if len(answers) > 0 && len(public) == 0 {
 				sawPoisoned = true
+				continue
+			}
+			if len(public) == 0 && sawPoisoned {
 				continue
 			}
 			p.markResolverHealthy(epoch, resolver)
