@@ -52,7 +52,7 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 	}
 	transport := text(raw["transport"])
 	switch provider {
-	case "salutejazz", "max":
+	case "salutejazz", "max", "ktalk":
 		if transport != "datachannel" {
 			return errors.New("selected olcrtc provider requires datachannel")
 		}
@@ -60,7 +60,7 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 		if transport != "vp8channel" && transport != "videochannel" {
 			return errors.New("olcrtc vkcalls requires vp8channel or videochannel")
 		}
-	case "mtslink":
+	case "mtslink", "dion":
 		if transport != "vp8channel" {
 			return errors.New("selected olcrtc provider requires vp8channel")
 		}

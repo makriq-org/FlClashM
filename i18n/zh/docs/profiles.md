@@ -133,6 +133,8 @@ proxy-groups:
 | `mtslink` | `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | MTS Link 永久会议 |
 | `salutejazz` | `datachannel` | `<code>:<password>` | SaluteJazz 房间代码和密码 |
 | `max` | `datachannel` | `https://max.ru/joincall/<hash>` | 必须提供 `provider-token`：MAX calls session key 或 calls token |
+| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | DION 会议链接、`dion://<slug>` 或 `<slug>`（需开启访客加入） |
+| `ktalk` | `datachannel` | `https://<space>.ktalk.ru/<room>` | Kontur Talk 房间链接（访客加入） |
 
 令牌只通过私有配置传给 OlcRTC 进程；请勿公开包含令牌的配置。
 不支持的服务与传输组合会在进程启动前被拒绝。
@@ -142,7 +144,7 @@ proxy-groups:
 
 | 参数 | 说明 |
 |------|------|
-| `provider` | 连接提供者：`jitsi`、`telemost`、`wbstream`、`salutejazz`、`vkcalls`、`mtslink`、`max`、`none` |
+| `provider` | 连接提供者：`jitsi`、`telemost`、`wbstream`、`salutejazz`、`vkcalls`、`mtslink`、`max`、`dion`、`ktalk`、`none` |
 | `room` | 房间 URL 或 ID；除 `provider: none` 外必填 |
 | `encryption-key` | 256 位加密密钥 —— **恰好 64 个十六进制字符** |
 | `transport` | 传输：`datachannel`、`vp8channel`、`seichannel`、`videochannel` |
