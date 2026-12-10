@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"reflect"
 )
 
@@ -26,18 +27,6 @@ func (c *runtimeCoordinator) tryPreparedTransition(e *execution, previous Docume
 	}
 	if err := c.current(e); err != nil {
 		return true, err
-	}
-	var prepared struct {
-		Selected map[string]string `json:"selected-map"`
-	}
-	_ = json.Unmarshal(plan.Payload(), &prepared)
-	for _, node := range c.nodes {
-		if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
-			continue
-		}
-		if nodeSelectedOnInstall(node.plan, prepared.Selected) {
-			return false, nil
-		}
 	}
 	if !c.nodesExecuting {
 		if err := c.transports.Start(e.ctx, plan); err != nil {
@@ -112,40 +101,25 @@ func (c *runtimeCoordinator) trySelection(e *execution, previous Document, next 
 	if err = c.current(e); err != nil {
 		return true, err
 	}
-	if running && c.nodeOptions != nil {
-		var before, data struct {
-			Selected map[string]string `json:"selected-map"`
-		}
-		_ = json.Unmarshal(old.Payload(), &before)
-		_ = json.Unmarshal(next.Payload(), &data)
-		for _, id := range c.nodeOrder {
-			node := c.nodes[id]
-			if node.awake || node.plan.Activation == nil || node.plan.Activation.Mode != "auto" {
-				continue
-			}
-			if !c.nodeSelectedInResident(e.ctx, node.plan, data.Selected, before.Selected) {
-				continue
-			}
-			if err = c.launchSelectedNode(e.ctx, node); err != nil {
-				return true, err
-			}
-			// Explicit selection is user intent, including an unreachable node.
-			// Connectivity only gates autonomous reserve activation.
-		}
-	}
 	c.residentDigest = ""
 	if err = updater.ApplySelection(e.ctx, old, next); err != nil {
 		return true, err
 	}
 	// Selection-only plans share node definitions, so prepared nodes match.
 	c.adoptResidentPlan(old, next)
-	c.publishNodes()
 	var before, after struct {
 		Selected map[string]string `json:"selected-map"`
 		Close    bool              `json:"closeConnectionsOnSelect"`
 	}
 	_ = json.Unmarshal(old.Payload(), &before)
 	_ = json.Unmarshal(next.Payload(), &after)
+	if c.nodeOptions != nil {
+		c.nodeSelected = maps.Clone(after.Selected)
+		if running && !reflect.DeepEqual(before.Selected, after.Selected) {
+			c.resetHeavyBackoff()
+		}
+	}
+	c.publishNodes()
 	if after.Close && !reflect.DeepEqual(before.Selected, after.Selected) {
 		if commands, ok := c.engine.(EngineCommandAdapter); ok {
 			if err = commands.Command(e.ctx, EngineCommand{Method: "connections.close"}); err != nil {
@@ -220,10 +194,26 @@ func (c *runtimeCoordinator) tryLiveSettings(e *execution, previous Document, ne
 	}
 	// Live settings never touch node definitions.
 	c.adoptResidentPlan(old, next)
+	if running && c.nodeOptions != nil && planMode(old) != planMode(next) {
+		c.resetHeavyBackoff()
+	}
 	if err = c.current(e); err != nil {
 		return true, err
 	}
 	return true, c.observe(e.ctx, running)
+}
+
+func planMode(plan *RuntimePlan) string {
+	if plan == nil {
+		return ""
+	}
+	var payload struct {
+		Config struct {
+			Mode string `json:"mode"`
+		} `json:"config"`
+	}
+	_ = json.Unmarshal(plan.Payload(), &payload)
+	return payload.Config.Mode
 }
 
 // adoptResidentPlan records an in-place engine update whose plan keeps the

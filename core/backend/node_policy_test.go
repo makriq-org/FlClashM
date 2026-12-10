@@ -11,30 +11,56 @@ import (
 )
 
 type nodeHost struct {
-	mu           sync.Mutex
-	processes    map[string]NodeLaunch
-	starts       int
-	nextPort     int
-	probes       int
-	lastProbe    NodeProbe
-	goodStrategy string
-	groupHealthy bool
-	network      bool
-	selected     map[string]string
-	chains       [][]string
-	caches       map[string]StrategyCache
-	clock        time.Time
-	blockWake    bool
-	wakeEntered  chan struct{}
+	mu              sync.Mutex
+	processes       map[string]NodeLaunch
+	starts          int
+	nextPort        int
+	probes          int
+	lastProbe       NodeProbe
+	goodStrategy    string
+	network         bool
+	graph           RoutingGraph
+	proxyProbeOK    map[string]bool
+	proxyProbeCalls []GroupProbe
+	refreshedGroups [][]string
+	pinnedGroups    map[string]string
+	chains          [][]string
+	caches          map[string]StrategyCache
+	clock           time.Time
+	blockWake       bool
+	wakeEntered     chan struct{}
 }
 
 func newNodeHost() *nodeHost {
-	return &nodeHost{processes: map[string]NodeLaunch{}, nextPort: 40000, network: true, selected: map[string]string{"Reserve": "DIRECT"}, caches: map[string]StrategyCache{}, clock: time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)}
+	return &nodeHost{
+		processes:    map[string]NodeLaunch{},
+		nextPort:     40000,
+		network:      true,
+		proxyProbeOK: map[string]bool{},
+		pinnedGroups: map[string]string{},
+		graph: RoutingGraph{
+			Mode:  "rule",
+			Roots: []string{"Reserve"},
+			Groups: map[string]RoutingGroup{
+				"Reserve": {
+					Type:    "fallback",
+					Members: []string{"DIRECT", "Storm"},
+					Now:     "DIRECT",
+					TestURL: "https://example.com/check",
+					Alive:   map[string]bool{"DIRECT": true, "Storm": false},
+				},
+			},
+			DialerProxies: map[string]string{},
+		},
+		caches: map[string]StrategyCache{},
+		clock:  time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC),
+	}
 }
+
 func (h *nodeHost) Prepare(ctx context.Context, _ NodePlan) error { return ctx.Err() }
 func (h *nodeHost) Start(ctx context.Context, launch NodeLaunch) error {
 	h.mu.Lock()
-	block := h.blockWake && launch.Node.Type == "stormdns"
+	block := h.blockWake && (launch.Node.Type == "stormdns" || launch.Node.Type == "naiveproxy")
 	entered := h.wakeEntered
 	if block {
 		h.blockWake = false
@@ -104,19 +130,70 @@ func (h *nodeHost) HasNetwork(ctx context.Context) (bool, error) {
 	defer h.mu.Unlock()
 	return h.network, ctx.Err()
 }
-func (h *nodeHost) TestGroup(ctx context.Context, name string, _ []string) (bool, error) {
+func (h *nodeHost) RoutingGraph(ctx context.Context) (RoutingGraph, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return name == "Storm" || h.groupHealthy, ctx.Err()
-}
-func (h *nodeHost) Selected(ctx context.Context, _ []string) (map[string]string, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	out := map[string]string{}
-	for k, v := range h.selected {
-		out[k] = v
+	out := RoutingGraph{
+		Mode:          h.graph.Mode,
+		Roots:         append([]string(nil), h.graph.Roots...),
+		Groups:        make(map[string]RoutingGroup, len(h.graph.Groups)),
+		DialerProxies: make(map[string]string, len(h.graph.DialerProxies)),
+	}
+	for k, v := range h.graph.DialerProxies {
+		out.DialerProxies[k] = v
+	}
+	for name, g := range h.graph.Groups {
+		copyG := g
+		copyG.Members = append([]string(nil), g.Members...)
+		if g.Alive != nil {
+			copyG.Alive = make(map[string]bool, len(g.Alive))
+			for k, v := range g.Alive {
+				copyG.Alive[k] = v
+			}
+		}
+		out.Groups[name] = copyG
 	}
 	return out, ctx.Err()
+}
+func (h *nodeHost) ProbeProxy(ctx context.Context, name string, probe GroupProbe) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.proxyProbeCalls = append(h.proxyProbeCalls, probe)
+	ok, explicit := h.proxyProbeOK[name]
+	if !explicit {
+		// Default: alive iff process is currently running.
+		for _, launch := range h.processes {
+			if launch.Node.Name == name {
+				ok = true
+				break
+			}
+		}
+	}
+	for gName, g := range h.graph.Groups {
+		if g.Alive != nil {
+			if _, exists := g.Alive[name]; exists {
+				g.Alive[name] = ok
+				h.graph.Groups[gName] = g
+			}
+		}
+	}
+	return ok, ctx.Err()
+}
+func (h *nodeHost) RefreshFallbackGroups(ctx context.Context, groups []string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.refreshedGroups = append(h.refreshedGroups, append([]string(nil), groups...))
+	return ctx.Err()
+}
+func (h *nodeHost) PinGroup(ctx context.Context, group, target string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pinnedGroups[group] = target
+	if g, ok := h.graph.Groups[group]; ok {
+		g.Fixed = target
+		h.graph.Groups[group] = g
+	}
+	return ctx.Err()
 }
 func (h *nodeHost) Connections(ctx context.Context) ([][]string, error) {
 	h.mu.Lock()
@@ -140,6 +217,7 @@ func (h *nodeHost) Write(ctx context.Context, id, scope string, value StrategyCa
 }
 func (h *nodeHost) now() time.Time          { h.mu.Lock(); defer h.mu.Unlock(); return h.clock }
 func (h *nodeHost) advance(d time.Duration) { h.mu.Lock(); h.clock = h.clock.Add(d); h.mu.Unlock() }
+
 func openNodeHost(t *testing.T, store Store, mechanism *nodeHost) *Backend {
 	t.Helper()
 	engine := newHost()
@@ -150,15 +228,15 @@ func openNodeHost(t *testing.T, store Store, mechanism *nodeHost) *Backend {
 	t.Cleanup(func() { _ = b.Close() })
 	return b
 }
-func reservePlan() NodePlan {
-	node := NodePlan{ID: "stormdns-" + strings.Repeat("a", 32), Name: "Storm", Type: "stormdns", Host: "127.0.0.1", Port: 36200, Check: NodeCheck{Timeout: 1, StartupTimeout: 1, Requests: 1, Concurrency: 1}, Activation: &NodeActivation{Mode: "auto", ContainingGroups: []string{"Reserve"}, WatchGroup: "Reserve"}}
-	node.Activation.Wake.URLs = []string{"https://example.com/check"}
-	node.Activation.Wake.Interval = 30
-	node.Activation.Wake.Failures = 2
-	node.Activation.Wake.RetryAfter = 300
-	node.Activation.Sleep.Idle = 60
-	return node
+
+func lightPlan() NodePlan {
+	return NodePlan{ID: "naiveproxy-" + strings.Repeat("a", 32), Name: "Naive", Type: "naiveproxy", Host: "127.0.0.1", Port: 35000}
 }
+
+func heavyPlan() NodePlan {
+	return NodePlan{ID: "stormdns-" + strings.Repeat("a", 32), Name: "Storm", Type: "stormdns", Host: "127.0.0.1", Port: 36200}
+}
+
 func nodeInput(nodes ...NodePlan) string {
 	raw, _ := json.Marshal(struct {
 		Nodes []NodePlan `json:"nodes"`
@@ -170,20 +248,25 @@ func TestUIWarmNodesWithoutVPNAndConnectReusesProcesses(t *testing.T) {
 	store := newStore(t)
 	mechanism := newNodeHost()
 	b := openNodeHost(t, store, mechanism)
-	node := reservePlan()
-	node.Activation = nil
-	input := nodeInput(node)
+	light := lightPlan()
+	heavy := heavyPlan()
+	input := nodeInput(light, heavy)
 	run(t, b, "configure", "apply", input)
 	run(t, b, "ui-warm", "warm", input)
-	if s := b.Snapshot(); s.DesiredRunning || s.AppliedRunning || s.Observed.State != "stopped" || s.Nodes[0].State != "starting" {
-		t.Fatal("UI preparation changed VPN intent or failed to launch node", s)
+	s := b.Snapshot()
+	if s.DesiredRunning || s.AppliedRunning || s.Observed.State != "stopped" {
+		t.Fatal("UI preparation changed VPN intent", s)
+	}
+	// Light node warms up for UI latency checks; heavy node stays sleeping while VPN is off.
+	if s.Nodes[0].State != "starting" || !s.Nodes[0].Awake || s.Nodes[1].State != "sleeping" || s.Nodes[1].Awake {
+		t.Fatalf("unexpected warm states: %+v", s.Nodes)
 	}
 	run(t, b, "connect", "connect", input)
 	mechanism.mu.Lock()
 	starts := mechanism.starts
 	mechanism.mu.Unlock()
 	if starts != 1 || b.Snapshot().Observed.State != "running" {
-		t.Fatal("connect restarted prepared node", starts, b.Snapshot())
+		t.Fatal("connect restarted prepared light node", starts, b.Snapshot())
 	}
 	run(t, b, "stop", "stop", "")
 	mechanism.mu.Lock()
@@ -209,12 +292,10 @@ func TestUISettingsCompleteMissingNodePreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	node := reservePlan()
-	node.Activation = nil
+	node := lightPlan()
 	payload := map[string]any{"nodes": []NodePlan{node}, "config": map[string]string{"mode": "rule"}, "patch": map[string]string{"mode": "rule"}}
 	input, _ := json.Marshal(payload)
 	run(t, b, "configure", "apply", string(input))
-	// UI attached, but preparation has not completed (or was superseded).
 	if err = b.PrepareForUI(); err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +313,7 @@ func TestWarmProcessDeathAndStopFence(t *testing.T) {
 		t.Run(map[bool]string{false: "dead-process", true: "stop-during-warm"}[interrupted], func(t *testing.T) {
 			mechanism := newNodeHost()
 			b := openNodeHost(t, newStore(t), mechanism)
-			node := reservePlan()
-			node.Activation = nil
+			node := lightPlan()
 			input := nodeInput(node)
 			if interrupted {
 				mechanism.blockWake = true
@@ -281,8 +361,7 @@ func TestStoppedUICommandsRestoreDeadPreparedNode(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer b.Close()
-			node := reservePlan()
-			node.Activation = nil
+			node := lightPlan()
 			payload := map[string]any{"nodes": []NodePlan{node}, "selected-map": map[string]string{"Pick": "DIRECT"}, "config": map[string]string{"mode": "rule"}, "patch": map[string]string{"mode": "rule"}}
 			input, _ := json.Marshal(payload)
 			run(t, b, "prepare", "warm", string(input))
@@ -312,17 +391,18 @@ func TestStoppedUICommandsRestoreDeadPreparedNode(t *testing.T) {
 		})
 	}
 }
-func TestNodeReserveHeadlessWakeSleepAndRecovery(t *testing.T) {
+
+func TestDemandDrivenWakeProbeSleepAndRecovery(t *testing.T) {
 	store := newStore(t)
 	mechanism := newNodeHost()
 	b := openNodeHost(t, store, mechanism)
-	node := reservePlan()
+	node := heavyPlan()
 	run(t, b, "configure", "apply", nodeInput(node))
 	mechanism.mu.Lock()
 	count := len(mechanism.processes)
 	mechanism.mu.Unlock()
 	if count != 0 {
-		t.Fatal("stopped plan preparation executed processes")
+		t.Fatal("stopped plan preparation executed heavy process")
 	}
 	run(t, b, "start", "start", "")
 	events, detach := b.Subscribe(1)
@@ -331,17 +411,43 @@ func TestNodeReserveHeadlessWakeSleepAndRecovery(t *testing.T) {
 	if len(initial.Nodes) != 1 || initial.Nodes[0].Name != node.Name || initial.Nodes[0].ID != node.ID || initial.Nodes[0].State != "sleeping" || initial.Nodes[0].Awake || initial.NodesGeneration != initial.AppliedGeneration {
 		t.Fatal("sleeping snapshot lost proxy identity or plan generation", initial)
 	}
+
+	// While DIRECT is alive in fallback, Storm stays asleep.
 	if err := b.ReconcileNodes(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	mechanism.advance(30 * time.Second)
+	if s := b.Snapshot(); s.Nodes[0].Awake || s.Nodes[0].State != "sleeping" {
+		t.Fatal("heavy node woke while primary fallback member was alive", s.Nodes[0])
+	}
+
+	// Primary fails -> Storm wakes asynchronously into starting state.
+	mechanism.mu.Lock()
+	g := mechanism.graph.Groups["Reserve"]
+	g.Alive["DIRECT"] = false
+	mechanism.graph.Groups["Reserve"] = g
+	mechanism.mu.Unlock()
+	mechanism.advance(heavyDemandCheckInterval)
 	if err := b.ReconcileNodes(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := b.Snapshot()
-	if len(snapshot.Nodes) != 1 || !snapshot.Nodes[0].Awake || snapshot.Nodes[0].State != "running" {
-		t.Fatal("headless wake", snapshot)
+	if s := b.Snapshot(); !s.Nodes[0].Awake || s.Nodes[0].State != "starting" {
+		t.Fatalf("expected starting state on wake, got %+v", s.Nodes[0])
 	}
+
+	// After poll interval, listener is ready and ProbeProxy passes -> running.
+	mechanism.advance(heavyStartPollInterval)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s := b.Snapshot(); !s.Nodes[0].Awake || s.Nodes[0].State != "running" {
+		t.Fatalf("expected running after listener+probe, got %+v", s.Nodes[0])
+	}
+	mechanism.mu.Lock()
+	if len(mechanism.proxyProbeCalls) != 1 || mechanism.proxyProbeCalls[0].TestURL != "https://example.com/check" || mechanism.proxyProbeCalls[0].Proxy != "Storm" {
+		t.Fatalf("ProbeProxy did not receive group TestURL: %+v", mechanism.proxyProbeCalls)
+	}
+	mechanism.mu.Unlock()
+
 	doc, err := store.Load()
 	if err != nil || !doc.Applied.Nodes[node.ID].Awake {
 		t.Fatal("awake state not committed", err)
@@ -351,258 +457,64 @@ func TestNodeReserveHeadlessWakeSleepAndRecovery(t *testing.T) {
 		t.Fatal("node state and receipt were not committed together", last)
 	}
 
-	if err = b.Close(); err != nil {
+	// Primary recovers, but an active connection holds Storm awake past 10m.
+	mechanism.mu.Lock()
+	g = mechanism.graph.Groups["Reserve"]
+	g.Alive["DIRECT"] = true
+	mechanism.graph.Groups["Reserve"] = g
+	mechanism.chains = [][]string{{"Reserve", "Storm"}}
+	mechanism.mu.Unlock()
+	mechanism.advance(heavyIdleTimeout + time.Minute)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	mechanism = newNodeHost()
-	b = openNodeHost(t, store, mechanism)
-	run(t, b, "recover", "recover", "")
 	if !b.Snapshot().Nodes[0].Awake {
-		t.Fatal("awake state lost on restart")
+		t.Fatal("heavy node with active connection was put to sleep")
 	}
+
+	// Active connection closes -> idle timer starts, then sleeps after 10m.
 	mechanism.mu.Lock()
-	mechanism.selected["Reserve"] = "Storm"
+	mechanism.chains = nil
 	mechanism.mu.Unlock()
-	mechanism.advance(2 * time.Minute)
-	_ = b.ReconcileNodes(context.Background())
-	mechanism.advance(2 * time.Minute)
+	mechanism.advance(heavyDemandCheckInterval)
 	_ = b.ReconcileNodes(context.Background())
 	if !b.Snapshot().Nodes[0].Awake {
-		t.Fatal("selected reserve put to sleep")
+		t.Fatal("heavy node slept immediately before idle timeout")
 	}
-	mechanism.mu.Lock()
-	mechanism.selected["Reserve"] = "DIRECT"
-	mechanism.mu.Unlock()
-	mechanism.advance(30 * time.Second)
+	mechanism.advance(heavyIdleTimeout)
 	_ = b.ReconcileNodes(context.Background())
-	mechanism.advance(time.Minute)
-	_ = b.ReconcileNodes(context.Background())
-	if b.Snapshot().Nodes[0].Awake || b.Snapshot().Nodes[0].State != "sleeping" {
-		t.Fatal("idle reserve not sleeping", b.Snapshot())
+	if s := b.Snapshot(); s.Nodes[0].Awake || s.Nodes[0].State != "sleeping" {
+		t.Fatal("idle heavy node did not sleep after 10m", s.Nodes[0])
 	}
 }
-func TestSelectedSleepingReserveWakesWithoutPolling(t *testing.T) {
-	// 1. В fallback-группе (без SelectorGroups) выбор в mihomo не обходит
-	// wake.failures, а планировщик не опрашивает ядро каждую секунду.
-	t.Run("fallback respects wake failures and interval", func(t *testing.T) {
-		store := newStore(t)
-		mechanism := newNodeHost()
-		mechanism.groupHealthy = false
-		b := openNodeHost(t, store, mechanism)
-		node := reservePlan()
-		run(t, b, "configure", "apply", nodeInput(node))
-		run(t, b, "start", "start", "")
-		if err := b.ReconcileNodes(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake {
-			t.Fatal("fallback reserve woke on first failure", snapshot)
-		}
-		if delay := b.coordinator.nextNodeDelay(); delay < 29*time.Second {
-			t.Fatalf("sleeping reserve must not busy-poll, delay=%v", delay)
-		}
-		mechanism.mu.Lock()
-		mechanism.selected["Reserve"] = node.Name
-		mechanism.mu.Unlock()
-		// До истечения Wake.Interval узел остаётся спящим.
-		if err := b.ReconcileNodes(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake {
-			t.Fatal("fallback group bypassed wake.interval", snapshot)
-		}
-	})
 
-	// 2. Явный выбор (UI или external-controller PUT /proxies/:group -> proxy.select)
-	// и сброс в select-группе, где узел стоит первым (DefaultSelectedGroups),
-	// будят спящий узел немедленно через trySelection.
-	t.Run("explicit selection and default select wake immediately", func(t *testing.T) {
-		store := newStore(t)
-		mechanism := newNodeHost()
-		mechanism.groupHealthy = true
-		h := newHost()
-		b, err := Open(store, h, selectionHostEngine{hostEngine{h}}, nil, hostPlatform{h}, NodeOptions{
-			Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
-			Now: mechanism.now, ManualTicks: true,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer b.Close()
-
-		node := reservePlan()
-		node.Activation.SelectorGroups = []string{"Main"}
-		node.Activation.DefaultSelectedGroups = nil
-		node.Activation.ResetSelectedGroups = []string{"Main"}
-		makeInput := func(selected map[string]string) string {
-			raw, _ := json.Marshal(map[string]any{"nodes": []NodePlan{node}, "selected-map": selected})
-			return string(raw)
-		}
-
-		// Пока выбрано другое прокси, резерв спит.
-		run(t, b, "apply-other", "apply", makeInput(map[string]string{"Main": "DIRECT"}))
-		run(t, b, "start", "start", "")
-		if snapshot := b.Snapshot(); len(snapshot.Nodes) != 1 || snapshot.Nodes[0].Awake {
-			t.Fatal("unselected reserve must start asleep", snapshot)
-		}
-
-		// Явный выбор узла через selected-map будит его мгновенно без reconcile.
-		run(t, b, "select-node", "apply", makeInput(map[string]string{"Main": node.Name}))
-		if snapshot := b.Snapshot(); !snapshot.Nodes[0].Awake {
-			t.Fatal("selected reserve did not wake immediately", snapshot)
-		}
-
-		// Возвращаем выбор на DIRECT и усыпляем узел.
-		run(t, b, "select-direct", "apply", makeInput(map[string]string{"Main": "DIRECT"}))
-		mechanism.mu.Lock()
-		mechanism.selected["Reserve"] = "DIRECT"
-		mechanism.mu.Unlock()
-		mechanism.advance(time.Minute)
-		_ = b.ReconcileNodes(context.Background())
-		mechanism.advance(2 * time.Minute)
-		_ = b.ReconcileNodes(context.Background())
-		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake {
-			t.Fatal("idle reserve did not sleep", snapshot)
-		}
-
-		// Сброс selected-map (DELETE /proxies/Main -> ForceSet("")): узел первый
-		// в select-группе (ResetSelectedGroups) — снова просыпается немедленно.
-		run(t, b, "reset-main", "apply", makeInput(map[string]string{}))
-		if snapshot := b.Snapshot(); !snapshot.Nodes[0].Awake {
-			t.Fatal("reset-selected reserve did not wake on reset", snapshot)
-		}
-	})
-
-	// 3. Страховка на плановом тике: если select-группа выбрала спящий узел
-	// в обход selected-map, reconcileReserve будит его как пользовательский выбор.
-	t.Run("selector group wakes on scheduled reconcile without TestGroup penalty", func(t *testing.T) {
-		store := newStore(t)
-		mechanism := newNodeHost()
-		mechanism.groupHealthy = true
-		b := openNodeHost(t, store, mechanism)
-		node := reservePlan()
-		node.Activation.SelectorGroups = []string{"Main"}
-		run(t, b, "configure", "apply", nodeInput(node))
-		run(t, b, "start", "start", "")
-		mechanism.mu.Lock()
-		mechanism.selected["Main"] = node.Name
-		mechanism.mu.Unlock()
-		if err := b.ReconcileNodes(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if snapshot := b.Snapshot(); !snapshot.Nodes[0].Awake {
-			t.Fatal("selector-chosen reserve did not wake on reconcile", snapshot)
-		}
-	})
-
-	// 4. При ошибке обязательной проверки после запуска процесса в selector-пути
-	// процесс обязан быть остановлен, а состояние узла восстановлено в sleeping.
-	t.Run("selector wake stops process on required connectivity failure", func(t *testing.T) {
-		store := newStore(t)
-		mechanism := newNodeHost()
-		mechanism.groupHealthy = true
-		mechanism.goodStrategy = "never-matches"
-		b := openNodeHost(t, store, mechanism)
-		node := reservePlan()
-		node.Check.Required = true
-		node.Check.URLs = []string{"https://example.com/check"}
-		node.Activation.SelectorGroups = []string{"Main"}
-		run(t, b, "configure", "apply", nodeInput(node))
-		run(t, b, "start", "start", "")
-		mechanism.mu.Lock()
-		mechanism.selected["Main"] = node.Name
-		mechanism.mu.Unlock()
-		_ = b.ReconcileNodes(context.Background())
-		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake || snapshot.Nodes[0].State != "sleeping" {
-			t.Fatalf("failed selector wake left bad state: %+v", snapshot.Nodes[0])
-		}
-		mechanism.mu.Lock()
-		running := len(mechanism.processes)
-		mechanism.mu.Unlock()
-		if running != 0 {
-			t.Fatalf("failed selector wake leaked %d running processes", running)
-		}
-	})
-
-	// 5. При ошибке записи журнала (commitNodeState) после успешного запуска
-	// процесс останавливается, а узел возвращается в sleeping.
-	t.Run("selector wake stops process on commit failure", func(t *testing.T) {
-		backing := newStore(t)
-		failOn := &failingCommitStore{Store: backing}
-		mechanism := newNodeHost()
-		mechanism.groupHealthy = true
-		b := openNodeHost(t, failOn, mechanism)
-		node := reservePlan()
-		node.Activation.SelectorGroups = []string{"Main"}
-		run(t, b, "configure", "apply", nodeInput(node))
-		run(t, b, "start", "start", "")
-		mechanism.mu.Lock()
-		mechanism.selected["Main"] = node.Name
-		mechanism.mu.Unlock()
-		// Первое Save — запись pending в nodeOperation, второе — commitNodeState.
-		failOn.failSaveAt = 2
-		_ = b.ReconcileNodes(context.Background())
-		if snapshot := b.Snapshot(); snapshot.Nodes[0].Awake || snapshot.Nodes[0].State != "sleeping" {
-			t.Fatalf("failed commit left inconsistent state: %+v", snapshot.Nodes[0])
-		}
-		mechanism.mu.Lock()
-		running := len(mechanism.processes)
-		mechanism.mu.Unlock()
-		if running != 0 {
-			t.Fatalf("failed commit leaked %d running processes", running)
-		}
-	})
-
-	// 6. После сброса выбора на первый элемент (не наш узел) повторный apply
-	// с неизменной пустой картой не должен будить резерв по DefaultSelectedGroups,
-	// если в фактическом Inspection.Selected выбрана другая группа/узел.
-	t.Run("unchanged empty selected-map does not falsely wake default-selected reserve", func(t *testing.T) {
-		mechanism := newNodeHost()
-		mechanism.groupHealthy = true
-		engine := newHost()
-		b, err := Open(newStore(t), engine, selectionHostEngine{hostEngine{engine}}, nil, hostPlatform{engine}, NodeOptions{
-			Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", Now: mechanism.now, ManualTicks: true,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer b.Close()
-
-		node := reservePlan()
-		node.Activation.SelectorGroups = []string{"Main"}
-		node.Activation.DefaultSelectedGroups = []string{"Main"}
-		node.Activation.ResetSelectedGroups = nil
-		makeInput := func(selected map[string]string) string {
-			raw, _ := json.Marshal(map[string]any{"nodes": []NodePlan{node}, "selected-map": selected})
-			return string(raw)
-		}
-
-		// Старт с явным Main=DIRECT — резерв спит.
-		run(t, b, "connect", "connect", makeInput(map[string]string{"Main": "DIRECT"}))
-		if b.Snapshot().Nodes[0].Awake {
-			t.Fatal("reserve woke while DIRECT selected")
-		}
-		// Сброс выбора (ForceSet("") оставляет Main на первом элементе DIRECT).
-		run(t, b, "reset", "apply", makeInput(map[string]string{}))
-		if b.Snapshot().Nodes[0].Awake {
-			t.Fatal("reserve woke on reset when first member is not the reserve")
-		}
-		// Повторный apply с другой группой, но неизменной пустой записью Main:
-		// Inspection.Selected == false, резерв обязан остаться спящим.
-		run(t, b, "other-group", "apply", makeInput(map[string]string{"Other": "DIRECT"}))
-		if b.Snapshot().Nodes[0].Awake {
-			t.Fatal("unchanged empty selected-map falsely woke default-selected reserve")
-		}
-		// Но если фактический Inspection.Selected показывает, что выбран резерв —
-		// следующий apply пробуждает его.
-		mechanism.mu.Lock()
-		mechanism.selected["Main"] = node.Name
-		mechanism.mu.Unlock()
-		run(t, b, "actual-selected", "apply", makeInput(map[string]string{"Other": "REJECT"}))
-		if !b.Snapshot().Nodes[0].Awake {
-			t.Fatal("actually selected reserve did not wake on unchanged empty selected-map")
-		}
-	})
+func TestWakeCommitFailureStopsProcessAndBackoffs(t *testing.T) {
+	backing := newStore(t)
+	failOn := &failingCommitStore{Store: backing}
+	mechanism := newNodeHost()
+	mechanism.graph = RoutingGraph{
+		Mode:  "rule",
+		Roots: []string{"Main"},
+		Groups: map[string]RoutingGroup{
+			"Main": {Type: "selector", Members: []string{"DIRECT", "Storm"}, Now: "Storm"},
+		},
+	}
+	b := openNodeHost(t, failOn, mechanism)
+	node := heavyPlan()
+	run(t, b, "configure", "apply", nodeInput(node))
+	run(t, b, "start", "start", "")
+	// First Save writes pending in nodeOperation, second Save is commitNodeState.
+	failOn.failSaveAt = 2
+	_ = b.ReconcileNodes(context.Background())
+	if s := b.Snapshot(); s.Nodes[0].Awake || s.Nodes[0].State != "sleeping" {
+		t.Fatalf("failed commit left inconsistent state: %+v", s.Nodes[0])
+	}
+	mechanism.mu.Lock()
+	running := len(mechanism.processes)
+	mechanism.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("failed commit leaked %d running processes", running)
+	}
 }
 
 type failingCommitStore struct {
@@ -626,9 +538,11 @@ func (s *failingCommitStore) Save(doc Document) error {
 
 func TestNodeWakeCancelledByStop(t *testing.T) {
 	mechanism := newNodeHost()
+	g := mechanism.graph.Groups["Reserve"]
+	g.Alive["DIRECT"] = false
+	mechanism.graph.Groups["Reserve"] = g
 	b := openNodeHost(t, newStore(t), mechanism)
-	node := reservePlan()
-	node.Activation.Wake.Failures = 1
+	node := heavyPlan()
 	run(t, b, "configure", "apply", nodeInput(node))
 	run(t, b, "start", "start", "")
 	mechanism.mu.Lock()
@@ -659,6 +573,7 @@ func TestNodeWakeCancelledByStop(t *testing.T) {
 		t.Fatal("late wake resurrected stopped runtime")
 	}
 }
+
 func TestAutoStrategyUsesVerifiedCacheAndFencesProbes(t *testing.T) {
 	mechanism := newNodeHost()
 	mechanism.goodStrategy = "-d1 -s2"
@@ -678,7 +593,7 @@ func TestAutoStrategyUsesVerifiedCacheAndFencesProbes(t *testing.T) {
 	options.Cache.Recheck = 3600
 	options.Cache.Failures = 2
 	options.Cache.Retry = 300
-	node := NodePlan{ID: "byedpi-" + strings.Repeat("b", 32), Name: "Bye", Type: "byedpi", Host: "127.0.0.1", Port: 35600, Check: NodeCheck{StartupTimeout: 1}, Files: map[string]string{}, Metadata: map[string]string{"service-auth-user": "service-user", "service-auth-password": "service-password"}}
+	node := NodePlan{ID: "byedpi-" + strings.Repeat("b", 32), Name: "Bye", Type: "byedpi", Host: "127.0.0.1", Port: 35600, Files: map[string]string{}, Metadata: map[string]string{"service-auth-user": "service-user", "service-auth-password": "service-password"}}
 	raw, _ := json.Marshal(options)
 	node.Files["built-in-proxies/byedpi/"+node.ID+"/config.json"] = string(raw)
 	run(t, b, "configure", "apply", nodeInput(node))
@@ -712,9 +627,11 @@ func TestAutoStrategyUsesVerifiedCacheAndFencesProbes(t *testing.T) {
 func TestInterruptedAutonomousWakeRecoversCommittedSleepingNode(t *testing.T) {
 	store := newStore(t)
 	mechanism := newNodeHost()
+	g := mechanism.graph.Groups["Reserve"]
+	g.Alive["DIRECT"] = false
+	mechanism.graph.Groups["Reserve"] = g
 	b := openNodeHost(t, store, mechanism)
-	node := reservePlan()
-	node.Activation.Wake.Failures = 1
+	node := heavyPlan()
 	run(t, b, "configure", "apply", nodeInput(node))
 	run(t, b, "start", "start", "")
 	mechanism.mu.Lock()
@@ -754,9 +671,6 @@ func TestInterruptedAutonomousWakeRecoversCommittedSleepingNode(t *testing.T) {
 	}
 }
 
-// A superseded install of plan B leaves B's node definitions and engine
-// configuration behind. Returning to the committed plan A must reinstall A,
-// not start B's processes and persist their state under A.
 func TestSupersededWarmInstallDoesNotLeaveForeignNodes(t *testing.T) {
 	store := newStore(t)
 	mechanism := newNodeHost()
@@ -766,13 +680,11 @@ func TestSupersededWarmInstallDoesNotLeaveForeignNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = b.Close() })
-	nodeA := reservePlan()
-	nodeA.Activation = nil
-	nodeB := reservePlan()
-	nodeB.Activation = nil
-	nodeB.ID = "stormdns-" + strings.Repeat("c", 32)
-	nodeB.Name = "StormB"
-	nodeB.Port = 36201
+	nodeA := lightPlan()
+	nodeB := lightPlan()
+	nodeB.ID = "naiveproxy-" + strings.Repeat("c", 32)
+	nodeB.Name = "NaiveB"
+	nodeB.Port = 35001
 	inputA, inputB := nodeInput(nodeA), nodeInput(nodeB)
 	run(t, b, "configure", "apply", inputA)
 	run(t, b, "ui-warm", "warm", inputA)
@@ -824,8 +736,7 @@ func TestSupersededWarmInstallDoesNotLeaveForeignNodes(t *testing.T) {
 func TestUIDetachStopsPreparedNodesAndFencesLateWarm(t *testing.T) {
 	mechanism := newNodeHost()
 	b := openNodeHost(t, newStore(t), mechanism)
-	node := reservePlan()
-	node.Activation = nil
+	node := lightPlan()
 	input := nodeInput(node)
 	processes := func() int {
 		mechanism.mu.Lock()
@@ -839,7 +750,7 @@ func TestUIDetachStopsPreparedNodesAndFencesLateWarm(t *testing.T) {
 	if processes() != 1 {
 		t.Fatal("UI preparation did not launch node")
 	}
-	for range 2 { // idempotent
+	for range 2 {
 		if err := b.ReleaseUI(); err != nil {
 			t.Fatal(err)
 		}
@@ -847,12 +758,10 @@ func TestUIDetachStopsPreparedNodesAndFencesLateWarm(t *testing.T) {
 	if s := b.Snapshot(); processes() != 0 || s.DesiredRunning || s.AppliedRunning || s.Nodes[0].State != "stopped" {
 		t.Fatal("detach kept latency preparation or changed VPN intent", processes(), s)
 	}
-	// A warm queued by the detached session prepares the plan without nodes.
 	run(t, b, "late-warm", "warm", input)
 	if processes() != 0 {
 		t.Fatal("late warm recreated UI preparation after detach")
 	}
-	// Attach/detach facts applied out of arrival order: the older one loses.
 	if err := b.SetUISession(false, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -863,7 +772,6 @@ func TestUIDetachStopsPreparedNodesAndFencesLateWarm(t *testing.T) {
 	if processes() != 0 {
 		t.Fatal("stale attach recreated UI preparation")
 	}
-	// A running VPN keeps its nodes across detach; Stop then releases them.
 	if err := b.SetUISession(true, 3); err != nil {
 		t.Fatal(err)
 	}
@@ -895,6 +803,7 @@ func (h *parallelNodeHost) Start(ctx context.Context, launch NodeLaunch) error {
 		return ctx.Err()
 	}
 }
+
 func TestIndependentNodesStartConcurrently(t *testing.T) {
 	mechanism := &parallelNodeHost{nodeHost: newNodeHost(), entered: make(chan string, 4), release: make(chan struct{})}
 	engine := newHost()
@@ -903,10 +812,9 @@ func TestIndependentNodesStartConcurrently(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	first := reservePlan()
-	first.Activation = nil
+	first := lightPlan()
 	second := first.Clone()
-	second.ID = "stormdns-" + strings.Repeat("b", 32)
+	second.ID = "naiveproxy-" + strings.Repeat("b", 32)
 	second.Port++
 	second.Name = "Second"
 	_, err = b.Submit(Request{APIVersion: 1, OperationID: "connect", Method: "connect", Input: Input(nodeInput(first, second))})
@@ -927,28 +835,6 @@ func TestIndependentNodesStartConcurrently(t *testing.T) {
 	}
 }
 
-func TestManualReserveSelectionDoesNotRequireConnectivity(t *testing.T) {
-	mechanism := newNodeHost()
-	mechanism.groupHealthy = false
-	engine := newHost()
-	b, err := Open(newStore(t), engine, selectionHostEngine{hostEngine{engine}}, nil, hostPlatform{engine}, NodeOptions{Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", ManualTicks: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	node := reservePlan()
-	node.Name = "Unreachable"
-	payload := map[string]any{"nodes": []NodePlan{node}, "selected-map": map[string]string{"Reserve": "DIRECT"}}
-	raw, _ := json.Marshal(payload)
-	run(t, b, "connect", "connect", string(raw))
-	payload["selected-map"] = map[string]string{"Reserve": node.Name}
-	raw, _ = json.Marshal(payload)
-	run(t, b, "select", "apply", string(raw))
-	if s := b.Snapshot(); s.Observed.State != "running" || !s.Nodes[0].Awake {
-		t.Fatal("manual unreachable selection failed", s)
-	}
-}
-
 type readinessNodeHost struct {
 	*nodeHost
 	listenerChecks int
@@ -958,25 +844,41 @@ func (h *readinessNodeHost) Listening(ctx context.Context, node NodePlan) (bool,
 	h.listenerChecks++
 	return h.listenerChecks >= 3, ctx.Err()
 }
-func (h *readinessNodeHost) TestGroup(ctx context.Context, name string, _ []string) (bool, error) {
-	return name == "Storm" && h.listenerChecks >= 3, ctx.Err()
-}
-func TestAutonomousWakeWaitsForListenerBeforeTestingTheTunnel(t *testing.T) {
+
+func TestAutonomousWakeWaitsForListenerBeforeProbingProxy(t *testing.T) {
 	mechanism := &readinessNodeHost{nodeHost: newNodeHost()}
+	g := mechanism.graph.Groups["Reserve"]
+	g.Alive["DIRECT"] = false
+	mechanism.graph.Groups["Reserve"] = g
 	engine := newHost()
-	b, err := Open(newStore(t), engine, hostEngine{engine}, nil, hostPlatform{engine}, NodeOptions{Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", ManualTicks: true})
+	b, err := Open(newStore(t), engine, hostEngine{engine}, nil, hostPlatform{engine}, NodeOptions{Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", Now: mechanism.now, ManualTicks: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	node := reservePlan()
-	node.Activation.Wake.Failures = 1
+	node := heavyPlan()
 	run(t, b, "connect", "connect", nodeInput(node))
 	if err = b.ReconcileNodes(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if s := b.Snapshot(); !s.Nodes[0].Awake || mechanism.listenerChecks < 3 {
-		t.Fatal("wake tested/killed the node before its listener was ready", s)
+	if b.Snapshot().Nodes[0].State != "starting" {
+		t.Fatalf("expected starting, got %+v", b.Snapshot().Nodes[0])
+	}
+	for range 2 {
+		mechanism.advance(heavyStartPollInterval)
+		if err = b.ReconcileNodes(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(mechanism.proxyProbeCalls) != 0 || b.Snapshot().Nodes[0].State != "starting" {
+			t.Fatalf("probed before listener ready: checks=%d probes=%d state=%s", mechanism.listenerChecks, len(mechanism.proxyProbeCalls), b.Snapshot().Nodes[0].State)
+		}
+	}
+	mechanism.advance(heavyStartPollInterval)
+	if err = b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s := b.Snapshot(); !s.Nodes[0].Awake || s.Nodes[0].State != "running" || len(mechanism.proxyProbeCalls) != 1 {
+		t.Fatalf("node did not transition to running after listener became ready: %+v probes=%d", s.Nodes[0], len(mechanism.proxyProbeCalls))
 	}
 }
 
@@ -992,7 +894,8 @@ func (h *recoveringNodeHost) Start(ctx context.Context, launch NodeLaunch) error
 	}
 	return h.nodeHost.Start(ctx, launch)
 }
-func TestOptionalNodeFailureDoesNotRollbackAndRetriesPromptly(t *testing.T) {
+
+func TestLightNodeFailureDoesNotRollbackAndRetriesPromptly(t *testing.T) {
 	mechanism := &recoveringNodeHost{nodeHost: newNodeHost()}
 	engine := newHost()
 	b, err := Open(newStore(t), engine, hostEngine{engine}, nil, hostPlatform{engine}, NodeOptions{Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", Now: mechanism.now, ManualTicks: true})
@@ -1000,11 +903,10 @@ func TestOptionalNodeFailureDoesNotRollbackAndRetriesPromptly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	node := reservePlan()
-	node.Activation = nil
+	node := lightPlan()
 	run(t, b, "connect", "connect", nodeInput(node))
 	if s := b.Snapshot(); s.Observed.State != "running" || s.Nodes[0].State != "degraded" {
-		t.Fatal("optional node rolled back runtime", s)
+		t.Fatal("light node rolled back runtime", s)
 	}
 	mechanism.advance(5 * time.Second)
 	if err = b.ReconcileNodes(context.Background()); err != nil {
@@ -1018,7 +920,7 @@ func TestOptionalNodeFailureDoesNotRollbackAndRetriesPromptly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s := b.Snapshot(); mechanism.attempts != 3 || s.Nodes[0].State != "running" {
-		t.Fatal("node waited five minutes after a temporary failure", s, mechanism.attempts)
+		t.Fatal("node waited too long after a temporary failure", s, mechanism.attempts)
 	}
 }
 
@@ -1039,53 +941,43 @@ func (e *strategyDiagnosticEngine) RuntimeFailure(operation string, _ error) {
 	defer e.mu.Unlock()
 	e.failures = append(e.failures, operation)
 }
-func TestStrategyCacheFailureDoesNotCancelOptionalNodeOrSibling(t *testing.T) {
-	for _, required := range []bool{false, true} {
-		t.Run(map[bool]string{false: "optional", true: "required"}[required], func(t *testing.T) {
-			mechanism := &failingStrategyCache{newNodeHost()}
-			host := newHost()
-			engine := &strategyDiagnosticEngine{hostEngine: hostEngine{host}}
-			b, err := Open(newStore(t), host, engine, nil, hostPlatform{host}, NodeOptions{Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", ManualTicks: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer b.Close()
-			options := autoOptions{Mode: "auto", Strategies: []string{"-d1"}, Fallback: "-d2"}
-			options.Test.Timeout = 1
-			options.Selection.Concurrency = 1
-			options.Selection.Background = true
-			raw, _ := json.Marshal(options)
-			node := NodePlan{ID: "byedpi-" + strings.Repeat("b", 32), Name: "Bye", Type: "byedpi", Host: "127.0.0.1", Port: 35600, Check: NodeCheck{Required: required}, Files: map[string]string{}}
-			node.Files["built-in-proxies/byedpi/"+node.ID+"/config.json"] = string(raw)
-			sibling := reservePlan()
-			sibling.Activation = nil
-			_, err = b.Submit(Request{APIVersion: 1, OperationID: "connect", Method: "connect", Input: Input(nodeInput(node, sibling))})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = b.Await(context.Background(), "connect")
-			if required {
-				if err == nil {
-					t.Fatal("required node ignored cache failure")
-				}
-				return
-			}
-			if err != nil || b.Snapshot().Observed.State != "running" {
-				t.Fatal("optional cache failure interrupted runtime", err, b.Snapshot())
-			}
-			mechanism.mu.Lock()
-			launch := mechanism.processes[node.ID]
-			count := len(mechanism.processes)
-			mechanism.mu.Unlock()
-			if launch.Strategy != "-d2" || count != 2 {
-				t.Fatal("fallback or sibling was not started", launch.Strategy, count)
-			}
-			engine.mu.Lock()
-			defer engine.mu.Unlock()
-			if len(engine.failures) != 1 || engine.failures[0] != "node.strategy.cache" {
-				t.Fatal("cache failure lost diagnostics", engine.failures)
-			}
-		})
+
+func TestStrategyCacheFailureDoesNotCancelNodeOrSibling(t *testing.T) {
+	mechanism := &failingStrategyCache{newNodeHost()}
+	host := newHost()
+	engine := &strategyDiagnosticEngine{hostEngine: hostEngine{host}}
+	b, err := Open(newStore(t), host, engine, nil, hostPlatform{host}, NodeOptions{Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", ManualTicks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	options := autoOptions{Mode: "auto", Strategies: []string{"-d1"}, Fallback: "-d2"}
+	options.Test.Timeout = 1
+	options.Selection.Concurrency = 1
+	options.Selection.Background = true
+	raw, _ := json.Marshal(options)
+	node := NodePlan{ID: "byedpi-" + strings.Repeat("b", 32), Name: "Bye", Type: "byedpi", Host: "127.0.0.1", Port: 35600, Files: map[string]string{}}
+	node.Files["built-in-proxies/byedpi/"+node.ID+"/config.json"] = string(raw)
+	sibling := lightPlan()
+	_, err = b.Submit(Request{APIVersion: 1, OperationID: "connect", Method: "connect", Input: Input(nodeInput(node, sibling))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.Await(context.Background(), "connect")
+	if err != nil || b.Snapshot().Observed.State != "running" {
+		t.Fatal("cache failure interrupted runtime", err, b.Snapshot())
+	}
+	mechanism.mu.Lock()
+	launch := mechanism.processes[node.ID]
+	count := len(mechanism.processes)
+	mechanism.mu.Unlock()
+	if launch.Strategy != "-d2" || count != 2 {
+		t.Fatal("fallback or sibling was not started", launch.Strategy, count)
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.failures) != 1 || engine.failures[0] != "node.strategy.cache" {
+		t.Fatal("cache failure lost diagnostics", engine.failures)
 	}
 }
 
@@ -1099,6 +991,7 @@ func (h *delayedListenerHost) Listening(ctx context.Context, _ NodePlan) (bool, 
 	defer h.mu.Unlock()
 	return h.ready, ctx.Err()
 }
+
 func TestAsyncNodeReadinessAndEarlyExitAreObservedAfterOneSecond(t *testing.T) {
 	for _, exits := range []bool{false, true} {
 		t.Run(map[bool]string{false: "listener", true: "exit"}[exits], func(t *testing.T) {
@@ -1109,10 +1002,7 @@ func TestAsyncNodeReadinessAndEarlyExitAreObservedAfterOneSecond(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer b.Close()
-			node := reservePlan()
-			node.Activation = nil
-			node.Check.URLs = nil
-			node.Check.StartupTimeout = 5
+			node := lightPlan()
 			run(t, b, "connect", "connect", nodeInput(node))
 			if b.Snapshot().Nodes[0].State != "starting" {
 				t.Fatal("listener readiness was reported before observation", b.Snapshot())
@@ -1147,35 +1037,5 @@ func TestAsyncNodeReadinessAndEarlyExitAreObservedAfterOneSecond(t *testing.T) {
 				t.Fatal("ready listener was not observed", b.Snapshot())
 			}
 		})
-	}
-}
-
-func TestStandbyWakeSurvivesServiceAuthenticationUpgrade(t *testing.T) {
-	store := newStore(t)
-	node := reservePlan()
-	input := Input(nodeInput(node))
-	old, err := NewRuntimePlan(1, json.RawMessage(input))
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc := newDocument()
-	doc.Generation = 1
-	doc.Desired = Desired{Input: input, Running: true}
-	doc.Applied = &Applied{Plan: old.Data(), Input: input, Running: true,
-		Nodes: map[string]NodePersisted{node.ID: {Awake: true}}}
-	if err := store.Save(doc); err != nil {
-		t.Fatal(err)
-	}
-	b := openNodeHost(t, store, newNodeHost())
-	node.Metadata = map[string]string{"service-auth-user": "new-user", "service-auth-password": "new-password"}
-	next, err := NewRuntimePlan(2, json.RawMessage(nodeInput(node)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := b.coordinator.prepareNodes(context.Background(), next); err != nil {
-		t.Fatal(err)
-	}
-	if !b.coordinator.nodes[node.ID].awake {
-		t.Fatal("upgrading the credentials put an awake standby node to sleep")
 	}
 }

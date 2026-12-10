@@ -237,7 +237,7 @@ class AndroidRuntimeE2eTest {
         ipv6: false
         dns: {enable: false}
         proxies:
-          - {name: LocalBye, type: byedpi, mode: manual, strategy: '-d1 -s2', udp: true}
+          - {name: LocalBye, type: byedpi, strategy: '-d1 -s2', udp: true}
           - {name: LocalNaive, type: naiveproxy, server: example.com, port: 443, username: fixture, password: fixture}
         proxy-groups:
           - {name: Select, type: select, proxies: [LocalBye, DIRECT]}

@@ -107,14 +107,17 @@ func (testNodeMechanism) Listening(context.Context, backend.NodePlan) (bool, err
 func (testNodeMechanism) AllocatePort(context.Context) (int, error) {
 	return 0, errors.New("unexpected external process")
 }
-func (testNodeMechanism) Probe(context.Context, backend.NodeProbe) (bool, error)    { return false, nil }
-func (testNodeMechanism) HasNetwork(context.Context) (bool, error)                  { return true, nil }
-func (testNodeMechanism) TestGroup(context.Context, string, []string) (bool, error) { return true, nil }
-func (testNodeMechanism) Selected(context.Context, []string) (map[string]string, error) {
-	return map[string]string{}, nil
+func (testNodeMechanism) Probe(context.Context, backend.NodeProbe) (bool, error) { return false, nil }
+func (testNodeMechanism) HasNetwork(context.Context) (bool, error)               { return true, nil }
+func (testNodeMechanism) RoutingGraph(context.Context) (backend.RoutingGraph, error) {
+	return backend.RoutingGraph{Mode: "rule", Groups: map[string]backend.RoutingGroup{}}, nil
 }
-func (testNodeMechanism) Connections(context.Context) ([][]string, error) { return nil, nil }
-func (testNodeMechanism) NetworkScope(context.Context) (string, error)    { return "host", nil }
+func (testNodeMechanism) ProbeProxy(context.Context, string, backend.GroupProbe) (bool, error) {
+	return true, nil
+}
+func (testNodeMechanism) RefreshFallbackGroups(context.Context, []string) error { return nil }
+func (testNodeMechanism) Connections(context.Context) ([][]string, error)       { return nil, nil }
+func (testNodeMechanism) NetworkScope(context.Context) (string, error)          { return "host", nil }
 func (testNodeMechanism) Read(context.Context, string, string) (backend.StrategyCache, error) {
 	return backend.StrategyCache{}, nil
 }
@@ -785,5 +788,59 @@ func TestLongRunningOperationKeepsIdempotencyAfterHistoryEviction(t *testing.T) 
 	final, err := store.get("long")
 	if err != nil || final.Status != "cancelled" || final.ErrorCode != backend.ErrorCodeCancelled {
 		t.Fatalf("cancelled application receipt: %+v %v", final, err)
+	}
+}
+
+func TestReconcileProxyPinsKeepsSleepingHeavyAndClearsRunningFailover(t *testing.T) {
+	opts := options(t, t.TempDir(), &testEngine{}, make(chan time.Time))
+	opts.Compiler.Nodes = &compile.ExternalCompiler{}
+	app := openTestApp(t, opts)
+
+	source := "proxies:\n" +
+		"  - {name: Olc, type: olcrtc, provider: jitsi, room: room, encryption-key: '" + strings.Repeat("a", 64) + "'}\n" +
+		"  - {name: VlessViaOlc, type: socks5, server: 198.51.100.1, port: 443, dialer-proxy: Olc}\n" +
+		"proxy-groups:\n" +
+		"  - {name: Auto, type: fallback, proxies: [DIRECT, Olc, VlessViaOlc]}\n" +
+		"rules: ['MATCH,Auto']\n"
+	request(t, app, "add", "profile.put", map[string]any{
+		"metadata": map[string]any{
+			"id":          "p",
+			"selectedMap": map[string]string{"Auto": "VlessViaOlc"},
+		},
+		"source": source,
+		"select": true,
+	})
+	waitDomain(t, app, "add")
+	request(t, app, "start", "runtime.start", nil)
+	waitRuntime(t, app, "start")
+
+	// While Olc is sleeping, pin on VlessViaOlc (dialer-proxy: Olc) must be preserved.
+	app.reconcileProxyPins(context.Background(), func(context.Context) (map[string]string, error) {
+		return map[string]string{"Auto": ""}, nil
+	})
+	rec, err := app.profiles.Get("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sel map[string]string
+	_ = json.Unmarshal(rec.Metadata["selectedMap"], &sel)
+	if sel["Auto"] != "VlessViaOlc" {
+		t.Fatalf("reconcileProxyPins dropped pin while dialer-proxy heavy node was sleeping: %+v", sel)
+	}
+
+	// Switch pin to DIRECT (no sleeping external node) -> mihomo clearing fixed removes pin.
+	request(t, app, "pin-direct", "profile.put", map[string]any{
+		"metadata":         map[string]any{"id": "p", "selectedMap": map[string]string{"Auto": "DIRECT"}},
+		"expectedRevision": rec.Revision,
+	})
+	waitDomain(t, app, "pin-direct")
+	app.reconcileProxyPins(context.Background(), func(context.Context) (map[string]string, error) {
+		return map[string]string{"Auto": ""}, nil
+	})
+	rec, _ = app.profiles.Get("p")
+	sel = map[string]string{}
+	_ = json.Unmarshal(rec.Metadata["selectedMap"], &sel)
+	if sel["Auto"] != "" {
+		t.Fatalf("reconcileProxyPins did not clear failed-over pin: %+v", sel)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const stormSystemDNS = "# @flclashm:system-dns"
@@ -81,10 +80,15 @@ func expandResolverLiteral(value string) ([]resolver, error) {
 	}
 	return entries, nil
 }
-func (e *ExternalCompiler) stormResolverLines(ctx context.Context, value any, refresh time.Duration) ([]string, error) {
-	values := list(value)
-	if value == nil || len(values) == 0 {
+func (e *ExternalCompiler) stormResolverLines(ctx context.Context, value any) ([]string, error) {
+	var values []any
+	if value == nil {
 		values = []any{"system"}
+	} else {
+		values = list(value)
+		if len(values) == 0 {
+			return nil, errors.New("resolvers must not be empty")
+		}
 	}
 	sources := make([][]resolver, 0, len(values))
 	markers := map[int]bool{}

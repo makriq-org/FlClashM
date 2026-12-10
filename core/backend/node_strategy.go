@@ -56,7 +56,7 @@ func autoFingerprint(abi string, options autoOptions) string {
 		Concurrency int             `json:"concurrency"`
 		Ratio       json.RawMessage `json:"minSuccessRatio"`
 		Fallback    string          `json:"fallbackStrategy"`
-	}{abi + "git-ba532298de7b28cfe854aea83d061369d13ca290", options.Strategies, options.Test.URLs, options.Test.SNI, options.Test.Resolver, options.Test.Timeout, options.Test.Requests, options.Test.Concurrency, json.RawMessage(ratio), options.Fallback}
+	}{abi + "git-97bdf6b4735ae0d004bed76aee4af0372cd55ab7", options.Strategies, options.Test.URLs, options.Test.SNI, options.Test.Resolver, options.Test.Timeout, options.Test.Requests, options.Test.Concurrency, json.RawMessage(ratio), options.Fallback}
 	var data bytes.Buffer
 	encoder := json.NewEncoder(&data)
 	encoder.SetEscapeHTML(false)
@@ -119,7 +119,7 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err != nil && !n.plan.Check.Required {
+	if err != nil {
 		// Cache persistence is optional: the selected/fallback strategy is
 		// already usable in memory. Probe cleanup failures above remain fatal.
 		if diagnostics, ok := c.engine.(RuntimeDiagnostics); ok {
@@ -127,7 +127,7 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 		}
 		return nil
 	}
-	return err
+	return nil
 }
 func (c *runtimeCoordinator) probeStrategies(ctx context.Context, n *nodeRuntime, start int, budget time.Duration) (string, int, error) {
 	options := n.auto
@@ -199,8 +199,14 @@ func (c *runtimeCoordinator) probeBatch(ctx context.Context, n *nodeRuntime, str
 				}
 				passed := false
 				if err == nil {
-					ratio := n.auto.Test.Ratio
-					passed, err = c.checkNode(child, launch.Node, NodeCheck{URLs: n.auto.Test.URLs, Timeout: n.auto.Test.Timeout, Requests: n.auto.Test.Requests, Concurrency: n.auto.Test.Concurrency, MinSuccessRatio: &ratio, Resolver: n.auto.Test.Resolver, RequireSuccess: true})
+					passed, err = c.checkStrategy(child, launch.Node, StrategyProbe{
+						URLs:            n.auto.Test.URLs,
+						Timeout:         n.auto.Test.Timeout,
+						Requests:        n.auto.Test.Requests,
+						Concurrency:     n.auto.Test.Concurrency,
+						MinSuccessRatio: n.auto.Test.Ratio,
+						Resolver:        n.auto.Test.Resolver,
+					})
 				}
 				cleanup, done := context.WithTimeout(context.Background(), 15*time.Second)
 				defer done()

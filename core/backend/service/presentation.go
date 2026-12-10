@@ -116,10 +116,14 @@ func (a *App) Presentation() Presentation {
 		actual := map[string]string{}
 		if a.inspection != nil {
 			ctx, cancel := context.WithTimeout(a.ctx, time.Second)
-			observed, err := a.inspection.Selected(ctx, a.presentationGroups)
+			graph, err := a.inspection.RoutingGraph(ctx)
 			cancel()
 			if err == nil {
-				actual = observed
+				for _, group := range a.presentationGroups {
+					if g, ok := graph.Groups[group]; ok && g.Now != "" {
+						actual[group] = g.Now
+					}
+				}
 			}
 		}
 		for _, group := range a.presentationGroups {

@@ -77,6 +77,7 @@ type execution struct {
 // adapter methods. The command lock fences side effects, the state lock protects
 // snapshots/acceptance, and epochs fence results from non-cooperative adapters.
 type runtimeCoordinator struct {
+	workers         sync.WaitGroup
 	policy          *platformPolicy
 	compileSlots    chan struct{}
 	eventSequence   uint64
@@ -87,6 +88,9 @@ type runtimeCoordinator struct {
 	nodeSnapshot    []NodeSnapshot
 	nodeCancel      context.CancelFunc
 	nodeContext     context.Context
+	nodeWake        chan struct{}
+	nodeSelected    map[string]string
+	nextDemandCheck time.Time
 	nodesExecuting  bool
 	keepNodesWarm   bool // UI preparation only; never persisted as a VPN intent.
 	// uiDetached fences warm commands queued by a UI session that has gone
@@ -450,6 +454,7 @@ func (b *Backend) submit(r Request, expected *uint64) (Receipt, error) {
 	c.publishLocked()
 	c.executions[r.OperationID] = e
 	c.active = e
+	c.workers.Add(1)
 	go c.execute(e)
 	return e.receipt, nil
 }
@@ -522,6 +527,7 @@ func (c *runtimeCoordinator) saveLocked(next Document) error {
 }
 
 func (c *runtimeCoordinator) execute(e *execution) {
+	defer c.workers.Done()
 	c.commands.Lock()
 	defer c.commands.Unlock()
 	defer e.cancel()
@@ -774,7 +780,7 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 		}
 		// Persisted Applied describes the last commit, not an engine resident in
 		// this process. Every in-place optimization requires fresh observations.
-		unchanged := resident && samePlan && !(c.keepNodesWarm && !next.Desired.Running && !c.nodesExecuting) && !(next.Desired.Running && c.hasSelectedSleepingNode(e.ctx, plan, previous.Applied != nil && previous.Applied.Running))
+		unchanged := resident && samePlan && !(c.keepNodesWarm && !next.Desired.Running && !c.nodesExecuting)
 		if err = c.current(e); err == nil && !unchanged {
 			var patched bool
 			var patchErr error
@@ -911,14 +917,22 @@ func (c *runtimeCoordinator) stopPreparedRuntime() error {
 	engineErr := c.engine.Stop(ctx)
 	var nodeErr error
 	for _, node := range c.nodes {
-		if node.plan.Activation != nil && node.plan.Activation.Mode == "auto" && node.awake {
-			err := c.nodeOptions.Adapter.Stop(ctx, node.plan.ID)
-			nodeErr = errors.Join(nodeErr, err)
-			node.awake = false
-			node.observed = "sleeping"
-			if err != nil {
-				node.observed = "unknown"
+		if isDemandManaged(node.plan) {
+			if node.awake {
+				err := c.nodeOptions.Adapter.Stop(ctx, node.plan.ID)
+				nodeErr = errors.Join(nodeErr, err)
+				node.awake = false
+				node.observed = "sleeping"
+				if err != nil {
+					node.observed = "unknown"
+				}
 			}
+			node.timeIdle = time.Time{}
+			node.wakeFailures = 0
+			node.retryUntil = time.Time{}
+			node.pendingProbes = nil
+			node.pendingPins = nil
+			node.pendingExplicit = false
 		}
 	}
 	c.publishNodes()
@@ -1075,6 +1089,7 @@ func (b *Backend) Close() error {
 		c.active.cancel()
 	}
 	c.mu.Unlock()
+	c.workers.Wait()
 	c.commands.Lock()
 	defer c.commands.Unlock()
 	err := c.cleanup()

@@ -156,9 +156,9 @@ func TestRemoteListsNetworkPolicyAndStaleCache(t *testing.T) {
 	}
 }
 func TestRemoteListBatchAndCancellation(t *testing.T) {
-	config := Object{"proxies": []any{Object{"name": "a", "type": "byedpi", "strategies": []any{"https://example.com/a", "https://example.com/a"}}, Object{"name": "b", "type": "stormdns", "resolver-policy": Object{"refresh": "1h"}, "resolvers": []any{"https://example.com/b"}}}}
+	config := Object{"proxies": []any{Object{"name": "a", "type": "byedpi", "strategies": []any{"https://example.com/a", "https://example.com/a"}}, Object{"name": "b", "type": "stormdns", "resolvers": []any{"https://example.com/b"}}}}
 	requests, err := collectRemoteRequests(config)
-	if err != nil || len(requests) != 2 || requests[1].Refresh != time.Hour {
+	if err != nil || len(requests) != 2 || requests[1].Refresh != 24*time.Hour {
 		t.Fatalf("collected: %#v %v", requests, err)
 	}
 	entries := []any{}

@@ -114,15 +114,15 @@ func TestCustomInspectionReportsDeclaredAccessControl(t *testing.T) {
 	}
 }
 
-func TestBundledAutoStrategyAndLegacyAliases(t *testing.T) {
-	source := `proxies: [{name: Bye, type: byedpi, selection: {concurrency: 2, foreground-timeout: 10s, background: false}, strategy-test: {resolver: system, concurrency: 3}}]`
-	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, source), defaults(), "")
+func TestBundledAutoStrategyAndFlatOptions(t *testing.T) {
+	source := `proxies: [{name: Bye, type: byedpi, test-dns: system}]`
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, source), defaults())
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := nodes[0].Files["built-in-proxies/byedpi/"+nodes[0].ID+"/config.json"]
-	if !strings.Contains(body, `"foreground-timeout":10`) || !strings.Contains(body, `"background":false`) || !strings.Contains(body, `"resolver":"system"`) {
-		t.Fatalf("legacy aliases: %s", body)
+	if !strings.Contains(body, `"foreground-timeout":0`) || !strings.Contains(body, `"background":true`) || !strings.Contains(body, `"resolver":"system"`) {
+		t.Fatalf("flat auto options: %s", body)
 	}
 	if !strings.Contains(body, `"strategies":[`) {
 		t.Fatal("bundled strategy list missing")

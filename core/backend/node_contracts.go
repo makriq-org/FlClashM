@@ -8,46 +8,27 @@ import (
 // NodePlan contains compiler-owned data only. Executable locations, file
 // descriptors, physical DNS and permissions come from the trusted host.
 type NodePlan struct {
-	ID         string            `json:"nodeId"`
-	Type       string            `json:"type"`
-	Name       string            `json:"name"`
-	Host       string            `json:"host"`
-	Port       int               `json:"port"`
-	UDP        bool              `json:"udp"`
-	Files      map[string]string `json:"files"`
-	Metadata   map[string]string `json:"metadata"`
-	Check      NodeCheck         `json:"connectivityCheck"`
-	Activation *NodeActivation   `json:"activation,omitempty"`
+	ID       string            `json:"nodeId"`
+	Type     string            `json:"type"`
+	Name     string            `json:"name"`
+	Host     string            `json:"host"`
+	Port     int               `json:"port"`
+	UDP      bool              `json:"udp"`
+	AlwaysOn bool              `json:"alwaysOn,omitempty"`
+	Files    map[string]string `json:"files"`
+	Metadata map[string]string `json:"metadata"`
 }
-type NodeCheck struct {
-	URLs            []string `json:"urls"`
-	Required        bool     `json:"required"`
-	Timeout         int64    `json:"timeout"`
-	StartupTimeout  int64    `json:"startup-timeout"`
-	RetryInterval   int64    `json:"retry-interval"`
-	Requests        int      `json:"requests"`
-	Concurrency     int      `json:"concurrency"`
-	MinSuccessRatio *float64 `json:"min-success-ratio,omitempty"`
-	Resolver        string   `json:"resolver,omitempty"`
-	RequireSuccess  bool     `json:"-"` // strategy verification, not connectivity
+
+// StrategyProbe configures internal ByeDPI strategy verification probes.
+type StrategyProbe struct {
+	URLs            []string
+	Timeout         int64
+	Requests        int
+	Concurrency     int
+	MinSuccessRatio float64
+	Resolver        string
 }
-type NodeActivation struct {
-	Mode string `json:"mode"`
-	Wake struct {
-		URLs       []string `json:"urls"`
-		Interval   int64    `json:"interval"`
-		Failures   int      `json:"failures"`
-		RetryAfter int64    `json:"retry-after"`
-	} `json:"wake"`
-	Sleep struct {
-		Idle int64 `json:"idle"`
-	} `json:"sleep"`
-	ContainingGroups      []string `json:"containing-groups"`
-	SelectorGroups        []string `json:"selector-groups,omitempty"`
-	DefaultSelectedGroups []string `json:"default-selected-groups,omitempty"`
-	ResetSelectedGroups   []string `json:"reset-selected-groups,omitempty"`
-	WatchGroup            string   `json:"watch-group"`
-}
+
 type NodeLaunch struct {
 	Node     NodePlan
 	Strategy string // ByeDPI only; already validated by the compiler.
@@ -55,6 +36,7 @@ type NodeLaunch struct {
 	Probe    bool
 	Port     int // Probe listener allocated by the host, zero uses the compiled port.
 }
+
 type NodeProbe struct {
 	ID             string
 	Host           string
@@ -63,6 +45,33 @@ type NodeProbe struct {
 	Username       string
 	Password       string
 	RequireSuccess bool
+}
+
+// GroupProbe identifies a mihomo URLTest that should be refreshed after a heavy
+// node's local listener becomes ready.
+type GroupProbe struct {
+	Proxy          string
+	TestURL        string
+	ExpectedStatus string
+}
+
+// RoutingGroup is an in-memory snapshot of one mihomo proxy group.
+type RoutingGroup struct {
+	Type           string          // "selector", "fallback", "url-test", "load-balance"
+	Members        []string        // effective member names in evaluation order
+	Now            string          // current active member reported by mihomo
+	Fixed          string          // explicitly pinned member for fallback/url-test
+	TestURL        string          // health-check URL of the group
+	ExpectedStatus string          // expected HTTP status ranges of the group
+	Alive          map[string]bool // member name -> member.AliveForTestUrl(TestURL)
+}
+
+// RoutingGraph is a read-only RAM snapshot of mihomo's active routing state.
+type RoutingGraph struct {
+	Mode          string                  // "rule", "global", "direct"
+	Roots         []string                // active targets for current mode
+	Groups        map[string]RoutingGroup // group name -> group state
+	DialerProxies map[string]string       // proxy name -> dialer-proxy name
 }
 
 // NodeAdapter implements external-process mechanisms. It makes no decisions
@@ -80,13 +89,21 @@ type NodeAdapter interface {
 }
 
 // RuntimeInspection is a read-only engine/platform view used by coordinator
-// policy. Failure to observe activity must never count as proof of idleness.
+// policy, plus targeted mihomo health-check triggers. Failure to observe
+// activity must never count as proof of idleness.
 type RuntimeInspection interface {
 	HasNetwork(context.Context) (bool, error)
-	TestGroup(context.Context, string, []string) (bool, error)
-	Selected(context.Context, []string) (map[string]string, error)
+	RoutingGraph(context.Context) (RoutingGraph, error)
 	Connections(context.Context) ([][]string, error)
 	NetworkScope(context.Context) (string, error)
+	ProbeProxy(context.Context, string, GroupProbe) (bool, error)
+	RefreshFallbackGroups(context.Context, []string) error
+}
+
+// GroupPinner may optionally be implemented by RuntimeInspection to restore a
+// user-pinned member on a fallback group after its sleeping heavy node wakes.
+type GroupPinner interface {
+	PinGroup(context.Context, string, string) error
 }
 
 func (p NodePlan) Clone() NodePlan {

@@ -504,6 +504,21 @@ func (backendEngine) ApplySelection(ctx context.Context, old, next *backend.Runt
 			runLock.Unlock()
 			return errors.New("proxy group cannot be selected")
 		}
+		if fb, isFB := proxy.Adapter().(*outboundgroup.Fallback); isFB && proxyNotReady(proxies, selected) {
+			found := false
+			for _, member := range fb.Proxies() {
+				if member.Name() == selected {
+					found = true
+					break
+				}
+			}
+			if !found {
+				runLock.Unlock()
+				return errors.New("proxy not exist")
+			}
+			fb.ForceSet(selected)
+			continue
+		}
 		if err := selector.Set(selected); err != nil {
 			runLock.Unlock()
 			return err
@@ -524,6 +539,22 @@ func (backendEngine) ApplySelection(ctx context.Context, old, next *backend.Runt
 	refreshRoute()
 	return ctx.Err()
 }
+func proxyNotReady(proxies map[string]constant.Proxy, name string) bool {
+	seen := map[string]bool{}
+	for current := name; current != "" && !seen[current]; {
+		seen[current] = true
+		if nodeNotReady(current) {
+			return true
+		}
+		p := proxies[current]
+		if p == nil {
+			return false
+		}
+		current = p.ProxyInfo().DialerProxy
+	}
+	return false
+}
+
 func (backendEngine) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -659,41 +690,159 @@ func (backendInspection) NetworkScope(ctx context.Context) (string, error) {
 	err := platformBroker.Call(ctx, "network.scope", nil, &value)
 	return value, err
 }
-func (backendInspection) Selected(ctx context.Context, names []string) (map[string]string, error) {
+func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return backend.RoutingGraph{}, err
 	}
 	for !runLock.TryLock() {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return backend.RoutingGraph{}, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
 	defer runLock.Unlock()
-	result := map[string]string{}
+
+	mode := strings.ToLower(tunnel.Mode().String())
+	graph := backend.RoutingGraph{
+		Mode:          mode,
+		Groups:        map[string]backend.RoutingGroup{},
+		DialerProxies: map[string]string{},
+	}
+
+	switch mode {
+	case "global":
+		graph.Roots = []string{"GLOBAL"}
+	case "direct":
+		graph.Roots = nil
+	default:
+		var subRules map[string][]constant.Rule
+		if currentConfig != nil {
+			subRules = currentConfig.SubRules
+		}
+		seenRoots := map[string]bool{}
+		seenSubs := map[string]bool{}
+		var walkRules func(rules []constant.Rule)
+		walkRules = func(rules []constant.Rule) {
+			for _, rule := range rules {
+				if w, ok := rule.(constant.RuleWrapper); ok && w.IsDisabled() {
+					continue
+				}
+				target := rule.Adapter()
+				if rule.RuleType() == constant.SubRules {
+					if target != "" && !seenSubs[target] {
+						seenSubs[target] = true
+						walkRules(subRules[target])
+					}
+					continue
+				}
+				if target != "" && !seenRoots[target] {
+					seenRoots[target] = true
+					graph.Roots = append(graph.Roots, target)
+				}
+			}
+		}
+		walkRules(tunnel.Rules())
+	}
+
 	proxies := proxiesWithProviders()
-	for _, name := range names {
-		p := proxies[name]
-		if p == nil {
-			continue
+	for name, p := range proxies {
+		if dialer := p.ProxyInfo().DialerProxy; dialer != "" {
+			graph.DialerProxies[name] = dialer
 		}
-		data, err := p.MarshalJSON()
-		if err != nil {
-			return nil, err
-		}
-		var value struct {
-			Now string `json:"now"`
-		}
-		if err = json.Unmarshal(data, &value); err != nil {
-			return nil, err
-		}
-		if value.Now != "" {
-			result[name] = value.Now
+		switch adapter := p.Adapter().(type) {
+		case *outboundgroup.Selector:
+			members := make([]string, 0, len(adapter.Proxies()))
+			for _, m := range adapter.Proxies() {
+				members = append(members, m.Name())
+			}
+			graph.Groups[name] = backend.RoutingGroup{
+				Type:    "selector",
+				Members: members,
+				Now:     adapter.Now(),
+			}
+		case *outboundgroup.Fallback:
+			var meta struct {
+				Now            string `json:"now"`
+				Fixed          string `json:"fixed"`
+				TestURL        string `json:"testUrl"`
+				ExpectedStatus string `json:"expectedStatus"`
+			}
+			if data, err := adapter.MarshalJSON(); err == nil {
+				_ = json.Unmarshal(data, &meta)
+			}
+			groupProxies := adapter.Proxies()
+			members := make([]string, 0, len(groupProxies))
+			alive := make(map[string]bool, len(groupProxies))
+			for _, m := range groupProxies {
+				mName := m.Name()
+				members = append(members, mName)
+				alive[mName] = m.AliveForTestUrl(meta.TestURL)
+			}
+			graph.Groups[name] = backend.RoutingGroup{
+				Type:           "fallback",
+				Members:        members,
+				Now:            meta.Now,
+				Fixed:          meta.Fixed,
+				TestURL:        meta.TestURL,
+				ExpectedStatus: meta.ExpectedStatus,
+				Alive:          alive,
+			}
+		case *outboundgroup.URLTest:
+			var meta struct {
+				Now            string `json:"now"`
+				Fixed          string `json:"fixed"`
+				TestURL        string `json:"testUrl"`
+				ExpectedStatus string `json:"expectedStatus"`
+			}
+			if data, err := adapter.MarshalJSON(); err == nil {
+				_ = json.Unmarshal(data, &meta)
+			}
+			groupProxies := adapter.Proxies()
+			members := make([]string, 0, len(groupProxies))
+			alive := make(map[string]bool, len(groupProxies))
+			for _, m := range groupProxies {
+				mName := m.Name()
+				members = append(members, mName)
+				alive[mName] = m.AliveForTestUrl(meta.TestURL)
+			}
+			graph.Groups[name] = backend.RoutingGroup{
+				Type:           "url-test",
+				Members:        members,
+				Now:            meta.Now,
+				Fixed:          meta.Fixed,
+				TestURL:        meta.TestURL,
+				ExpectedStatus: meta.ExpectedStatus,
+				Alive:          alive,
+			}
+		case *outboundgroup.LoadBalance:
+			var meta struct {
+				TestURL        string `json:"testUrl"`
+				ExpectedStatus string `json:"expectedStatus"`
+			}
+			if data, err := adapter.MarshalJSON(); err == nil {
+				_ = json.Unmarshal(data, &meta)
+			}
+			groupProxies := adapter.Proxies()
+			members := make([]string, 0, len(groupProxies))
+			alive := make(map[string]bool, len(groupProxies))
+			for _, m := range groupProxies {
+				mName := m.Name()
+				members = append(members, mName)
+				alive[mName] = m.AliveForTestUrl(meta.TestURL)
+			}
+			graph.Groups[name] = backend.RoutingGroup{
+				Type:           "load-balance",
+				Members:        members,
+				TestURL:        meta.TestURL,
+				ExpectedStatus: meta.ExpectedStatus,
+				Alive:          alive,
+			}
 		}
 	}
-	return result, nil
+	return graph, nil
 }
+
 func (backendInspection) Connections(ctx context.Context) ([][]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -705,23 +854,87 @@ func (backendInspection) Connections(ctx context.Context) ([][]string, error) {
 	})
 	return result, nil
 }
-func (backendInspection) TestGroup(ctx context.Context, name string, urls []string) (bool, error) {
+
+func (backendInspection) ProbeProxy(ctx context.Context, name string, probe backend.GroupProbe) (bool, error) {
 	runLock.Lock()
 	p := proxiesWithProviders()[name]
 	runLock.Unlock()
 	if p == nil {
-		return false, errors.New("unknown proxy group")
+		return false, errors.New("unknown proxy")
 	}
-	expected, _ := utils.NewUnsignedRanges[uint16]("")
-	for _, url := range urls {
-		if _, err := p.URLTest(ctx, url, expected); err == nil {
-			return true, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return false, err
+	targetURL := probe.TestURL
+	if targetURL == "" {
+		targetURL = constant.DefaultTestURL
+	}
+	expected, _ := utils.NewUnsignedRanges[uint16](probe.ExpectedStatus)
+	delay, err := p.URLTest(ctx, targetURL, expected)
+	return err == nil && delay > 0, err
+}
+
+func (backendInspection) RefreshFallbackGroups(ctx context.Context, names []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for !runLock.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	return false, nil
+	proxies := proxiesWithProviders()
+	seen := map[cp.ProxyProvider]bool{}
+	providers := make([]cp.ProxyProvider, 0, len(names))
+	for _, name := range names {
+		p := proxies[name]
+		if p == nil {
+			continue
+		}
+		fb, ok := p.Adapter().(*outboundgroup.Fallback)
+		if !ok {
+			continue
+		}
+		for _, provider := range fb.Providers() {
+			if provider != nil && !seen[provider] {
+				seen[provider] = true
+				providers = append(providers, provider)
+			}
+		}
+	}
+	runLock.Unlock()
+	for _, provider := range providers {
+		go func(pd cp.ProxyProvider) {
+			pd.HealthCheck()
+		}(provider)
+	}
+	return nil
+}
+
+func (backendInspection) PinGroup(ctx context.Context, group, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for !runLock.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer runLock.Unlock()
+	p := proxiesWithProviders()[group]
+	if p == nil {
+		return nil
+	}
+	if fb, ok := p.Adapter().(*outboundgroup.Fallback); ok {
+		for _, member := range fb.Proxies() {
+			if member.Name() == target {
+				fb.ForceSet(target)
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 func (backendPlatform) NotifySubscription(ctx context.Context, notice application.SubscriptionNotice) (bool, error) {

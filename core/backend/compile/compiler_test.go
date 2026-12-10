@@ -63,17 +63,17 @@ func prepared(t *testing.T, c Compiler, request Input) Prepared {
 	return p
 }
 
-func TestExplicitEmptyTestURLDisablesInheritedConnectivityProbes(t *testing.T) {
+func TestExplicitEmptyTestURLRetainsEmptySetting(t *testing.T) {
 	c := Compiler{Nodes: &ExternalCompiler{}, Validate: func(context.Context, Object) error { return nil }}
-	request := Input{Version: 1, Profile: &RawProfile{ID: "manual", Text: "proxies: [{name: Bye, type: byedpi, mode: manual, args: '--disorder 1'}]"}, Settings: Object{"appSetting": Object{"testUrl": ""}}}
+	request := Input{Version: 1, Profile: &RawProfile{ID: "manual", Text: "proxies: [{name: Bye, type: byedpi, strategy: '--disorder 1'}]"}, Settings: Object{"appSetting": Object{"testUrl": ""}}}
 	result := prepared(t, c, request)
-	if result.TestURL != "" || len(list(result.Nodes[0].Check["urls"])) != 0 {
-		t.Fatalf("explicit empty URL introduced network work: %#v", result)
+	if result.TestURL != "" || len(result.Nodes) != 1 {
+		t.Fatalf("explicit empty URL changed setting: %#v", result)
 	}
 	delete(object(request.Settings["appSetting"]), "testUrl")
 	result = prepared(t, c, request)
-	if result.TestURL != "https://www.gstatic.com/generate_204" || len(list(result.Nodes[0].Check["urls"])) != 1 {
-		t.Fatal("missing setting did not retain legacy default")
+	if result.TestURL != "https://www.gstatic.com/generate_204" {
+		t.Fatal("missing setting did not retain default testUrl")
 	}
 }
 func TestProfileSettingsSecurityAndOverrides(t *testing.T) {
@@ -173,15 +173,15 @@ func TestPreparationDoesNotMutateInputsAndRequiresValidation(t *testing.T) {
 func TestExternalTransportCompilation(t *testing.T) {
 	cases := []struct{ kind, source, file, expected string }{
 		{"naiveproxy", `{name: Naive, type: naiveproxy, server: '[2001:4860:4860::8888]', port: 443, username: 'u@x', password: 'p:y', transport: https}`, "config.json", `https://u%40x:p%3Ay@[2001:4860:4860::8888]:443`},
-		{"byedpi", `{name: Bye, type: byedpi, mode: manual, strategy: '-d1 -s2'}`, "config.json", `-d1 -s2`},
-		{"olcrtc", `{name: Olc, type: olcrtc, provider: jitsi, room: room, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: system, transport: datachannel, activation: always}`, "config.yaml", `@flclashm-system-dns@`},
-		{"stormdns", `{name: Storm, type: stormdns, domains: ['V.EXAMPLE.COM.', 'example.com'], encryption: chacha20, encryption-key: key, activation: always, preset: bulk, arq: {initial-rto: 600ms, max-rto: 3s}}`, "client_config.toml", `ARQ_INITIAL_RTO_SECONDS = 0.6`},
-		{"qwdtt", `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, tunnel: raw-ip, workers: 18, obfs: video, udp: true, turn-transport: tcp, turn-servers: ['192.0.2.10', '192.0.2.20:443'], turn-port: 3478, dns-server: system, activation: always}`, "config.json", `"captcha-mode":"native"`},
+		{"byedpi", `{name: Bye, type: byedpi, strategy: '-d1 -s2'}`, "config.json", `-d1 -s2`},
+		{"olcrtc", `{name: Olc, type: olcrtc, provider: jitsi, room: room, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`, "config.yaml", `@flclashm-system-dns@`},
+		{"stormdns", `{name: Storm, type: stormdns, domains: ['V.EXAMPLE.COM.', 'example.com'], encryption: chacha20, encryption-key: key, preset: bulk, startup-mode: verified}`, "client_config.toml", `LOG_BASED_MTU_VERIFY = true`},
+		{"qwdtt", `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, tunnel: raw-ip, workers: 18, obfs: video, udp: true, turn-transport: tcp, turn-servers: ['192.0.2.10', '192.0.2.20:443'], turn-port: 3478, dns-server: system}`, "config.json", `"captcha-mode":"native"`},
 	}
 	for _, tt := range cases {
 		t.Run(tt.kind, func(t *testing.T) {
 			config := mustProfile(t, "proxies: ["+tt.source+"]")
-			nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "https://example.com/check")
+			nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -207,7 +207,7 @@ func TestExternalTransportCompilation(t *testing.T) {
 				t.Fatal("preset not rendered")
 			}
 			nextConfig := mustProfile(t, "proxies: ["+tt.source+"]")
-			again, err := (&ExternalCompiler{}).Compile(context.Background(), nextConfig, defaults(), "https://example.com/check")
+			again, err := (&ExternalCompiler{}).Compile(context.Background(), nextConfig, defaults())
 			if err != nil || len(again) != 1 || !reflect.DeepEqual(again[0], node) || !reflect.DeepEqual(nextConfig, config) {
 				t.Fatal("unchanged listener configuration did not recompile identically")
 			}
@@ -220,8 +220,8 @@ func TestByeDPIExplicitUDPSettings(t *testing.T) {
 		field string
 		udp   bool
 	}{{"true", true}, {"false", false}} {
-		config := mustProfile(t, "proxies: [{name: Bye, type: byedpi, mode: manual, strategy: '-d1', udp: "+tc.field+"}]")
-		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "")
+		config := mustProfile(t, "proxies: [{name: Bye, type: byedpi, strategy: '-d1', udp: "+tc.field+"}]")
+		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,24 +292,30 @@ func TestAndroidAccessControlModeDefaultsFromList(t *testing.T) {
 	}
 }
 
-// TestGhostlaneProviders checks the provider/transport matrix and MAX credentials.
+// TestGhostlaneProviders checks all 9 OlcRTC providers, auto-transport defaults,
+// default system DNS, and MAX/VK credential rules.
 func TestGhostlaneProviders(t *testing.T) {
-	for _, tc := range []struct{ provider, transport, room, token string }{
+	for _, tc := range []struct{ provider, defaultTransport, room, token string }{
+		{"jitsi", "datachannel", "https://meet.example.org/room", ""},
+		{"telemost", "datachannel", "https://telemost.yandex.ru/j/example", ""},
+		{"wbstream", "datachannel", "https://wb.example/room", ""},
 		{"salutejazz", "datachannel", "example:password", ""},
 		{"vkcalls", "vp8channel", "https://vk.ru/call/join/example", ""},
-		{"vkcalls", "videochannel", "https://vk.ru/call/join/example", ""},
 		{"mtslink", "vp8channel", "https://my.mts-link.ru/j/owner/event", ""},
 		{"max", "datachannel", "https://max.ru/joincall/example", "test-token"},
 		{"dion", "vp8channel", "https://dion.vc/event/example", ""},
 		{"ktalk", "datachannel", "https://space.ktalk.ru/example", ""},
 	} {
-		t.Run(tc.provider+"/"+tc.transport, func(t *testing.T) {
+		t.Run(tc.provider, func(t *testing.T) {
 			raw := Object{"name": "Olc", "type": "olcrtc", "provider": tc.provider, "room": tc.room,
-				"provider-token": tc.token, "transport": tc.transport, "encryption-key": strings.Repeat("a", 64),
-				"dns-server": "system", "activation": "always"}
-			compile := func(raw Object) ([]Node, error) {
-				return (&ExternalCompiler{}).Compile(context.Background(), Object{"proxies": []any{raw}}, defaults(), "")
+				"encryption-key": strings.Repeat("a", 64)}
+			if tc.token != "" {
+				raw["provider-token"] = tc.token
 			}
+			compile := func(raw Object) ([]Node, error) {
+				return (&ExternalCompiler{}).Compile(context.Background(), Object{"proxies": []any{raw}}, defaults())
+			}
+			// Omitting both transport and dns-server should pick provider defaults.
 			nodes, err := compile(raw)
 			if err != nil || len(nodes) != 1 {
 				t.Fatalf("compile %s: nodes=%d error=%v", tc.provider, len(nodes), err)
@@ -321,16 +327,27 @@ func TestGhostlaneProviders(t *testing.T) {
 				}
 			}
 			if native["mode"] != "cnc" || object(native["auth"])["provider"] != tc.provider ||
-				object(native["auth"])["token"] != tc.token || object(native["room"])["id"] != tc.room ||
-				object(native["net"])["transport"] != tc.transport ||
+				object(native["room"])["id"] != tc.room ||
+				object(native["net"])["transport"] != tc.defaultTransport ||
+				object(native["net"])["dns"] != "@flclashm-system-dns@" ||
+				nodes[0].Metadata["depends-on-system-dns"] != "true" ||
 				object(native["socks"])["host"] != "127.0.0.1" || native["udp"] != nil || native["route"] != nil {
 				t.Fatalf("unexpected runtime config: %#v", native)
 			}
-			raw["transport"] = "seichannel"
-			if _, err := compile(raw); err == nil {
-				t.Fatal("accepted unsupported provider/transport pair")
+			if tc.provider == "salutejazz" || tc.provider == "max" || tc.provider == "ktalk" || tc.provider == "mtslink" || tc.provider == "dion" || tc.provider == "vkcalls" {
+				raw["transport"] = "seichannel"
+				if _, err := compile(raw); err == nil {
+					t.Fatal("accepted unsupported provider/transport pair")
+				}
+				delete(raw, "transport")
 			}
-			raw["transport"] = tc.transport
+			if tc.provider == "vkcalls" {
+				raw["transport"] = "videochannel"
+				if _, err := compile(raw); err != nil {
+					t.Fatalf("vkcalls videochannel rejected: %v", err)
+				}
+				delete(raw, "transport")
+			}
 			if tc.provider == "max" {
 				delete(raw, "provider-token")
 				if _, err := compile(raw); err == nil {
@@ -344,36 +361,83 @@ func TestGhostlaneProviders(t *testing.T) {
 // TestVKCallsRejectsProviderToken protects VK Calls' guest-only login contract.
 func TestVKCallsRejectsProviderToken(t *testing.T) {
 	for _, transport := range []string{"vp8channel", "videochannel"} {
-		for _, field := range []string{"provider-token", "auth"} {
-			t.Run(transport+"/"+field, func(t *testing.T) {
-				for _, token := range []string{"test-token", " "} {
-					config := mustProfile(t, `proxies: [{name: VK, type: olcrtc, provider: vkcalls,
-room: 'https://vk.ru/call/join/example', encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-dns-server: system, activation: always}]`)
-					raw := object(list(config["proxies"])[0])
-					raw["transport"] = transport
-					if field == "auth" {
-						raw[field] = Object{"token": token}
-					} else {
-						raw[field] = token
-					}
-					_, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "")
-					if err == nil || !strings.Contains(err.Error(), "provider-token") {
-						t.Fatalf("expected provider-token rejection, got %v", err)
-					}
+		t.Run(transport, func(t *testing.T) {
+			for _, token := range []string{"test-token", " ", ""} {
+				config := mustProfile(t, `proxies: [{name: VK, type: olcrtc, provider: vkcalls,
+room: 'https://vk.ru/call/join/example', encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}]`)
+				raw := object(list(config["proxies"])[0])
+				raw["transport"] = transport
+				raw["provider-token"] = token
+				_, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+				if err == nil || !strings.Contains(err.Error(), "provider-token") {
+					t.Fatalf("expected provider-token rejection, got %v", err)
 				}
-			})
-		}
+			}
+		})
 	}
 }
 
-func TestExternalSecurityAndRelationalValidation(t *testing.T) {
-	base := `name: Storm, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, activation: always`
-	for _, extra := range []string{", listen-port: 1", ", arq: {initial-rto: 4s, max-rto: 3s}", ", arq: {nack-max-gap: 251}", ", startup: {max-age: 36h}", ", runtime: {workers: 5}", ", mtu: {upload: {min: 201}}", ", resolvers: [10.0.0.0/8]", ", ping: {cold-interval: 1s}"} {
-		config := mustProfile(t, "proxies: [{"+base+extra+"}]")
-		if _, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), ""); err == nil {
-			t.Errorf("accepted %s", extra)
-		}
+func TestExternalSecurityAndRemovedFieldsValidation(t *testing.T) {
+	invalidNodes := map[string]string{
+		"naiveproxy udp":              `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, udp: true}`,
+		"naiveproxy udp false":        `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, udp: false}`,
+		"naiveproxy tunnel-timeout":   `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, tunnel-timeout: 10m}`,
+		"naiveproxy connectivity":     `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, connectivity-check: {required: true}}`,
+		"naiveproxy always-on":        `{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, always-on: true}`,
+		"byedpi always-on":            `{name: B, type: byedpi, always-on: true}`,
+		"byedpi mode":                 `{name: B, type: byedpi, mode: manual, strategy: '-d1'}`,
+		"byedpi legacy args":          `{name: B, type: byedpi, args: '-d1'}`,
+		"byedpi strategy+strategies":  `{name: B, type: byedpi, strategy: '-d1', strategies: ['-d2']}`,
+		"byedpi strategy+test-urls":   `{name: B, type: byedpi, strategy: '-d1', test-urls: ['https://example.com']}`,
+		"byedpi manual sni token":     `{name: B, type: byedpi, strategy: '-n {sni} -d1'}`,
+		"byedpi empty test-urls":      `{name: B, type: byedpi, test-urls: []}`,
+		"byedpi empty sni":            `{name: B, type: byedpi, sni: ''}`,
+		"byedpi untrimmed sni":        `{name: B, type: byedpi, sni: ' google.com '}`,
+		"byedpi empty test-dns":       `{name: B, type: byedpi, test-dns: ''}`,
+		"byedpi untrimmed test-dns":   `{name: B, type: byedpi, test-dns: ' system '}`,
+		"byedpi strategy-test":        `{name: B, type: byedpi, strategy-test: {sni: google.com}}`,
+		"byedpi strategy-selection":   `{name: B, type: byedpi, strategy-selection: {retry-after: 5m}}`,
+		"byedpi connectivity-check":   `{name: B, type: byedpi, connectivity-check: {required: false}}`,
+		"olcrtc provider none":        `{name: O, type: olcrtc, provider: none, engine: livekit, engine-url: 'https://example.com', engine-token: t, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`,
+		"olcrtc udp":                  `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', udp: false}`,
+		"olcrtc activation":           `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', activation: auto}`,
+		"olcrtc connectivity-check":   `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', connectivity-check: {required: false}}`,
+		"olcrtc legacy mode cnc":      `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', mode: cnc}`,
+		"olcrtc listen":               `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', listen: '127.0.0.1:1080'}`,
+		"olcrtc socks":                `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', socks: {host: '127.0.0.1', port: 1080}}`,
+		"olcrtc hostname dns":         `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: 'dns.google:53'}`,
+		"olcrtc empty dns":            `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: ''}`,
+		"olcrtc untrimmed dns":        `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: ' 1.1.1.1 '}`,
+		"olcrtc empty room-channel":   `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', room-channel: ''}`,
+		"olcrtc empty provider-token": `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', provider-token: ''}`,
+		"olcrtc qr fragment too big":  `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', transport: videochannel, transport-options: {fragment-size: 2954}}`,
+		"olcrtc legacy auth section":  `{name: O, type: olcrtc, auth: {provider: jitsi}, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`,
+		"olcrtc bitrate":              `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', transport: videochannel, transport-options: {bitrate: '2M'}}`,
+		"olcrtc liveness":             `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', liveness: {interval: 10s}}`,
+		"olcrtc debug":                `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', debug: true}`,
+		"stormdns listen-port":        `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, listen-port: 1}`,
+		"stormdns udp":                `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, udp: false}`,
+		"stormdns activation":         `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, activation: always}`,
+		"stormdns connectivity-check": `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, connectivity-check: {required: false}}`,
+		"stormdns arq":                `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, arq: {window: 100}}`,
+		"stormdns ping":               `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, ping: {cold-interval: 1s}}`,
+		"stormdns runtime":            `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, runtime: {workers: 4}}`,
+		"stormdns mtu":                `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, mtu: {upload: {min: 100}}}`,
+		"stormdns resolver-policy":    `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, resolver-policy: {refresh: 1h}}`,
+		"stormdns startup block":      `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, startup: {mode: cached}}`,
+		"stormdns oversized cidr":     `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, resolvers: [10.0.0.0/8]}`,
+		"stormdns empty resolvers":    `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, resolvers: []}`,
+		"stormdns untrimmed key":      `{name: S, type: stormdns, domains: [example.com], encryption: chacha20, encryption-key: ' secret '}`,
+		"qwdtt activation":            `{name: Q, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, activation: always}`,
+		"qwdtt connectivity-check":    `{name: Q, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, connectivity-check: {required: false}}`,
+	}
+	for name, source := range invalidNodes {
+		t.Run(name, func(t *testing.T) {
+			config := mustProfile(t, "proxies: ["+source+"]")
+			if _, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults()); err == nil {
+				t.Errorf("accepted invalid config: %s", source)
+			}
+		})
 	}
 	for _, address := range []string{"https://127.0.0.1/a", "https://[::1]/a", "http://example.com/list", "https://u:p@example.com/list", "https://example.com/a#b", "https://192.0.2.1/a"} {
 		if err := publicListURL(address); err == nil {
@@ -389,9 +453,54 @@ func TestExternalSecurityAndRelationalValidation(t *testing.T) {
 		t.Fatalf("bundled fallback rejected %v", err)
 	}
 }
+
+func TestHeavyNodesAlwaysOnOption(t *testing.T) {
+	config := mustProfile(t, `
+proxies:
+  - name: OlcDefault
+    type: olcrtc
+    provider: jitsi
+    room: https://meet.example.org/r1
+    encryption-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - name: OlcAlways
+    type: olcrtc
+    provider: jitsi
+    room: https://meet.example.org/r2
+    encryption-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    always-on: true
+  - name: StormAlways
+    type: stormdns
+    domains: [v.example.com]
+    encryption: chacha20
+    encryption-key: secret
+    always-on: true
+  - name: QwdttAlways
+    type: qwdtt
+    server: vpn.example.com
+    port: 56003
+    password: secret
+    always-on: true
+`)
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	if len(nodes) != 4 {
+		t.Fatalf("expected 4 nodes, got %d", len(nodes))
+	}
+	if nodes[0].AlwaysOn {
+		t.Fatalf("OlcDefault should default AlwaysOn=false")
+	}
+	for _, n := range nodes[1:] {
+		if !n.AlwaysOn {
+			t.Fatalf("%s should have AlwaysOn=true", n.Name)
+		}
+	}
+}
+
 func TestResolverExpansionAndOrdering(t *testing.T) {
-	config := mustProfile(t, "proxies: [{name: Storm, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, activation: always, resolvers: ['system', '1.1.1.0/30', '1.1.1.1:5353', '[2001:4860::1]:5353']}]\n")
-	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "")
+	config := mustProfile(t, "proxies: [{name: Storm, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, resolvers: ['system', '1.1.1.0/30', '1.1.1.1:5353', '[2001:4860::1]:5353']}]\n")
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,21 +535,87 @@ func TestLegacyYAMLScalarRules(t *testing.T) {
 	}
 }
 
-func TestLegacyOlcRTCModeCNCIsAcceptedAndRemoved(t *testing.T) {
-	node := `name: Olc, type: olcrtc, provider: jitsi, room: room, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: system, transport: datachannel, activation: always`
-	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, "proxies: [{"+node+", mode: ' cnc '}]"), defaults(), "")
-	if err != nil {
-		t.Fatal("legacy olcrtc mode cnc rejected:", err)
-	}
-	artifact := nodes[0].Files["built-in-proxies/olcrtc/"+nodes[0].ID+"/config.yaml"]
-	if !strings.Contains(artifact, "@flclashm-system-dns@") {
-		t.Fatalf("legacy mode changed native configuration: %s", artifact)
-	}
-	for _, mode := range []string{"p2p", "''", "1"} {
-		if _, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, "proxies: [{"+node+", mode: "+mode+"}]"), defaults(), ""); err == nil {
-			t.Errorf("accepted unsupported olcrtc mode %s", mode)
+func TestByeDPIFlatAutoOptionsAndFallback(t *testing.T) {
+	t.Run("minimal auto uses builtin fallback", func(t *testing.T) {
+		config := mustProfile(t, `proxies: [{name: Bye, type: byedpi}]`)
+		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+		if err != nil || len(nodes) != 1 {
+			t.Fatalf("compile minimal byedpi: nodes=%d err=%v", len(nodes), err)
 		}
-	}
+		var native Object
+		_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/byedpi/"+nodes[0].ID+"/config.json"]), &native)
+		if native["mode"] != "auto" || native["fallbackArgs"] != ByeDPIFallback {
+			t.Fatalf("unexpected defaults: %#v", native)
+		}
+		testCfg := object(native["strategyTest"])
+		if testCfg["sni"] != "google.com" || testCfg["resolver"] != "https://1.1.1.1/dns-query" {
+			t.Fatalf("unexpected strategyTest: %#v", testCfg)
+		}
+		sel := object(native["selection"])
+		if sel["foreground-timeout"] != float64(0) || sel["background"] != true {
+			t.Fatalf("unexpected selection defaults: %#v", sel)
+		}
+	})
+	t.Run("custom strategies use first entry as fallback", func(t *testing.T) {
+		config := mustProfile(t, `proxies: [{name: Bye, type: byedpi, strategies: ['-d1', '-d2'], test-urls: ['https://example.com/204'], sni: example.org, test-dns: SYSTEM}]`)
+		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+		if err != nil || len(nodes) != 1 {
+			t.Fatalf("compile custom byedpi: nodes=%d err=%v", len(nodes), err)
+		}
+		var native Object
+		_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/byedpi/"+nodes[0].ID+"/config.json"]), &native)
+		if native["fallbackArgs"] != "-d1" {
+			t.Fatalf("custom strategies fallback = %v, want -d1", native["fallbackArgs"])
+		}
+		testCfg := object(native["strategyTest"])
+		if testCfg["sni"] != "example.org" || testCfg["resolver"] != "system" {
+			t.Fatalf("unexpected custom strategyTest: %#v", testCfg)
+		}
+	})
+	t.Run("byedpi rejects old dns-server field and manual+test-dns mix", func(t *testing.T) {
+		for _, source := range []string{
+			`proxies: [{name: Bye, type: byedpi, dns-server: system}]`,
+			`proxies: [{name: Bye, type: byedpi, strategy: '-d1', test-dns: system}]`,
+		} {
+			if _, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, source), defaults()); err == nil {
+				t.Fatalf("invalid byedpi config accepted: %s", source)
+			}
+		}
+	})
+	t.Run("olcrtc accepts bare IPv4 and IPv6 dns-server with default port 53", func(t *testing.T) {
+		for _, tc := range []struct{ input, want string }{
+			{"1.1.1.1", "1.1.1.1:53"},
+			{"2606:4700:4700::1111", "[2606:4700:4700::1111]:53"},
+			{"[2606:4700:4700::1111]", "[2606:4700:4700::1111]:53"},
+		} {
+			config := mustProfile(t, `proxies: [{name: Olc, type: olcrtc, provider: jitsi, room: r, encryption-key: '`+strings.Repeat("a", 64)+`', dns-server: '`+tc.input+`'}]`)
+			nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+			if err != nil || len(nodes) != 1 {
+				t.Fatalf("compile olcrtc dns %s: nodes=%d err=%v", tc.input, len(nodes), err)
+			}
+			var native Object
+			_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/olcrtc/"+nodes[0].ID+"/config.yaml"]), &native)
+			if got := object(native["net"])["dns"]; got != tc.want {
+				t.Fatalf("olcrtc dns %s -> %v, want %s", tc.input, got, tc.want)
+			}
+		}
+	})
+	t.Run("olcrtc accepts max QR fragment-size 2953", func(t *testing.T) {
+		config := mustProfile(t, `proxies: [{name: Olc, type: olcrtc, provider: jitsi, room: r, encryption-key: '`+strings.Repeat("a", 64)+`', transport: videochannel, transport-options: {fragment-size: 2953}}]`)
+		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+		if err != nil || len(nodes) != 1 {
+			t.Fatalf("compile olcrtc max qr fragment-size: nodes=%d err=%v", len(nodes), err)
+		}
+	})
+	t.Run("olcrtc forbidden fields report forbidden reason", func(t *testing.T) {
+		for _, field := range []string{`listen: '127.0.0.1:1080'`, `socks: {}`, `mode: cnc`} {
+			config := mustProfile(t, `proxies: [{name: Olc, type: olcrtc, provider: jitsi, room: r, encryption-key: '`+strings.Repeat("a", 64)+`', `+field+`}]`)
+			_, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+			if err == nil || !strings.Contains(err.Error(), "is forbidden") {
+				t.Fatalf("olcrtc %s -> %v, want forbidden error", field, err)
+			}
+		}
+	})
 }
 
 func policyOrder(t *testing.T, c Compiler, input string) []string {
@@ -545,7 +720,7 @@ func TestLargeAnchorProfileIsAcceptedAndAliasBombRejected(t *testing.T) {
 	}
 }
 
-func TestStormDNSCacheChangesWithWireFormatAndMTULimits(t *testing.T) {
+func TestStormDNSCacheChangesWithWireFormat(t *testing.T) {
 	compiler := &ExternalCompiler{}
 	raw := Object{"domains": []any{"tunnel.example.com"}, "encryption": "xor", "encryption-key": "a secret key", "resolvers": []any{"8.8.8.8"}}
 	fingerprint := func() string {
@@ -565,38 +740,6 @@ func TestStormDNSCacheChangesWithWireFormatAndMTULimits(t *testing.T) {
 	raw["encryption-key"] = "another secret key"
 	if fingerprint() == changed {
 		t.Fatal("server key change reused MTU cache")
-	}
-	changed = fingerprint()
-	raw["mtu"] = Object{"download": Object{"min": 128, "max": 1200}}
-	if fingerprint() == changed {
-		t.Fatal("new MTU limits reused old cached sizes")
-	}
-}
-
-func TestByeDPIBackgroundSelectionHasNoDefaultStartupWait(t *testing.T) {
-	for _, background := range []bool{true, false} {
-		node := Node{ID: "byedpi-test", Host: "127.0.0.1", Port: 35600, Files: map[string]string{}}
-		raw := Object{"mode": "auto", "strategies": []any{"-d1"}, "strategy-selection": Object{"continue-in-background": background}}
-		if err := (&ExternalCompiler{}).buildByeDPI(context.Background(), raw, &node); err != nil {
-			t.Fatal(err)
-		}
-		var options struct {
-			Selection struct {
-				Timeout int `json:"foreground-timeout"`
-			} `json:"selection"`
-		}
-		for _, body := range node.Files {
-			if err := json.Unmarshal([]byte(body), &options); err != nil {
-				t.Fatal(err)
-			}
-		}
-		expected := 0
-		if !background {
-			expected = 15
-		}
-		if options.Selection.Timeout != expected {
-			t.Fatal("default foreground budget", background, options.Selection.Timeout)
-		}
 	}
 }
 

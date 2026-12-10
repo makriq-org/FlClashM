@@ -2,12 +2,12 @@ package compile
 
 import (
 	"errors"
-	"net"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
+
+const maxOlcRTCQRFragmentSize = 2953
 
 var keyPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
@@ -19,6 +19,15 @@ func required(raw Object, key string) (string, error) {
 	return value, nil
 }
 
+func defaultOlcRTCTransport(provider string) string {
+	switch provider {
+	case "mtslink", "dion", "vkcalls":
+		return "vp8channel"
+	default:
+		return "datachannel"
+	}
+}
+
 // buildOlcRTC compiles the public CNC contract and validates provider-specific
 // transports and credentials before a Ghostlane process can be launched.
 func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) error {
@@ -26,31 +35,33 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 	if err != nil {
 		return err
 	}
-	if provider == "none" {
-		for _, key := range []string{"engine", "engine-url", "engine-token"} {
-			if _, err = required(raw, key); err != nil {
-				return err
-			}
-		}
-	} else {
-		if _, err = required(raw, "room"); err != nil {
-			return err
-		}
-		for _, key := range []string{"engine", "engine-url", "engine-token"} {
-			if text(raw[key]) != "" {
-				return errors.New("direct engine fields require provider none")
-			}
-		}
+	room, err := required(raw, "room")
+	if err != nil {
+		return err
 	}
-	if provider == "max" {
-		if _, err = required(raw, "provider-token"); err != nil {
-			return err
-		}
-	}
-	if provider == "vkcalls" && text(raw["provider-token"]) != "" {
+	var providerToken string
+	_, hasProviderToken := raw["provider-token"]
+	if provider == "vkcalls" && hasProviderToken {
 		return errors.New("olcrtc vkcalls does not accept provider-token")
 	}
+	if provider == "max" || hasProviderToken {
+		providerToken, err = required(raw, "provider-token")
+		if err != nil {
+			return err
+		}
+	}
+	var roomChannel string
+	_, hasRoomChannel := raw["room-channel"]
+	if hasRoomChannel {
+		roomChannel, err = required(raw, "room-channel")
+		if err != nil {
+			return err
+		}
+	}
 	transport := text(raw["transport"])
+	if transport == "" {
+		transport = defaultOlcRTCTransport(provider)
+	}
 	switch provider {
 	case "salutejazz", "max", "ktalk":
 		if transport != "datachannel" {
@@ -69,19 +80,16 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 	if err != nil || !keyPattern.MatchString(key) {
 		return errors.New("encryption-key requires 64 hexadecimal characters")
 	}
-	dns, err := required(raw, "dns-server")
+	dns, err := parseBootstrapDNS(raw)
 	if err != nil {
 		return err
 	}
-	if dns != "system" {
-		host, port, err := net.SplitHostPort(dns)
-		n, _ := strconv.Atoi(port)
-		if err != nil || host == "" || n < 1 || n > 65535 || strings.ContainsAny(host, "/@?# ") || controls(host) || strings.IndexByte(host, 92) >= 0 {
-			return errors.New("dns-server must be host:port or system")
-		}
-	}
 	options := copyObject(object(raw["transport-options"]))
-	allowed := map[string][]string{"vp8channel": {"fps", "batch-size"}, "seichannel": {"fps", "batch-size", "fragment-size", "ack-timeout"}, "videochannel": {"codec", "width", "height", "fps", "bitrate", "fragment-size", "qr-recovery", "tile-module", "tile-rs"}}
+	allowed := map[string][]string{
+		"vp8channel":   {"fps", "batch-size"},
+		"seichannel":   {"fps", "batch-size", "fragment-size", "ack-timeout"},
+		"videochannel": {"codec", "width", "height", "fps", "fragment-size", "qr-recovery", "tile-module", "tile-rs"},
+	}
 	if transport == "datachannel" {
 		if _, ok := raw["transport-options"]; ok {
 			return errors.New("datachannel does not accept transport-options")
@@ -116,8 +124,10 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 					return errors.New("QR codec does not accept tile options")
 				}
 			}
+			if n, ok := number(options["fragment-size"]); ok && (n < 1 || n > maxOlcRTCQRFragmentSize) {
+				return errors.New("QR fragment size is outside supported range")
+			}
 		}
-		delete(options, "bitrate")
 	}
 	if transport == "seichannel" {
 		if n, ok := number(options["fragment-size"]); ok && (n < 1 || n > 60000) {
@@ -125,26 +135,24 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 		}
 	}
 	auth := Object{"provider": provider}
-	if value, ok := raw["provider-token"]; ok {
-		auth["token"] = value
+	if hasProviderToken {
+		auth["token"] = providerToken
 	}
-	native := Object{"mode": "cnc", "auth": auth, "crypto": Object{"key": key}, "net": Object{"transport": transport, "dns": dns}, "socks": Object{"host": "127.0.0.1", "port": node.Port, "user": serviceUser, "pass": servicePassword}}
+	roomObj := Object{"id": room}
+	if hasRoomChannel {
+		roomObj["channel"] = roomChannel
+	}
+	native := Object{
+		"mode":   "cnc",
+		"auth":   auth,
+		"room":   roomObj,
+		"crypto": Object{"key": key},
+		"net":    Object{"transport": transport, "dns": dns},
+		"socks":  Object{"host": "127.0.0.1", "port": node.Port, "user": serviceUser, "pass": servicePassword},
+	}
 	if dns == "system" {
 		object(native["net"])["dns"] = "@flclashm-system-dns@"
 		node.Metadata["depends-on-system-dns"] = "true"
-	}
-	if room, channel := raw["room"], raw["room-channel"]; room != nil || channel != nil {
-		value := Object{}
-		if room != nil {
-			value["id"] = room
-		}
-		if channel != nil {
-			value["channel"] = channel
-		}
-		native["room"] = value
-	}
-	if raw["engine"] != nil {
-		native["engine"] = Object{"name": raw["engine"], "url": raw["engine-url"], "token": raw["engine-token"]}
 	}
 	section := map[string]string{"videochannel": "video", "vp8channel": "vp8", "seichannel": "sei"}[transport]
 	if section != "" {
@@ -169,48 +177,6 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 			nativeOptions["ack_timeout_ms"] = duration.Milliseconds()
 		}
 		native[section] = nativeOptions
-	}
-	for section, keys := range map[string][]string{"liveness": {"interval", "timeout"}, "lifecycle": {"max-session-duration"}, "traffic": {"min-delay", "max-delay"}} {
-		fields, ok := asObject(raw[section])
-		if !ok {
-			continue
-		}
-		converted := Object{}
-		for key, value := range fields {
-			converted[strings.ReplaceAll(key, "-", "_")] = value
-		}
-		for _, key := range keys {
-			if value, ok := fields[key]; ok {
-				maximum := 24 * time.Hour
-				if section == "lifecycle" {
-					maximum = 365 * 24 * time.Hour
-				}
-				duration, err := Duration(value, 0, maximum, section == "traffic")
-				if err != nil {
-					return err
-				}
-				converted[strings.ReplaceAll(key, "-", "_")] = duration.String()
-			}
-		}
-		native[section] = converted
-	}
-	traffic := object(raw["traffic"])
-	min, err := Duration(traffic["min-delay"], 0, 24*time.Hour, true)
-	if err != nil {
-		return err
-	}
-	max, err := Duration(traffic["max-delay"], 0, 24*time.Hour, true)
-	if err != nil {
-		return err
-	}
-	if max > 0 && max < min {
-		return errors.New("traffic max-delay is below min-delay")
-	}
-	if n, ok := number(traffic["max-payload-size"]); ok && n != 0 && n < 53 {
-		return errors.New("traffic payload size must be zero or at least 53")
-	}
-	if value, ok := raw["debug"]; ok {
-		native["debug"] = value
 	}
 	return artifact(node, "config.yaml", native)
 }

@@ -10,7 +10,7 @@ import (
 func compileQwdtt(t *testing.T, node string) (Object, Node, error) {
 	t.Helper()
 	config := mustProfile(t, "proxies: ["+node+"]")
-	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "https://example.com/check")
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
 	if err != nil {
 		return nil, Node{}, err
 	}
@@ -29,7 +29,7 @@ func compileQwdtt(t *testing.T, node string) (Object, Node, error) {
 }
 
 func TestQwdttDefaults(t *testing.T) {
-	native, node, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, activation: always}`)
+	native, node, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,13 +56,13 @@ func TestQwdttDefaults(t *testing.T) {
 	if socks["listen"] != "127.0.0.1:"+strconv.Itoa(node.Port) || socks["auth"] != true || socks["udp-token"] != true {
 		t.Fatalf("socks: %v", socks)
 	}
-	if node.Metadata["depends-on-system-dns"] != "true" || node.UDP != true || node.Activation == nil {
+	if node.Metadata["depends-on-system-dns"] != "true" || node.UDP != true {
 		t.Fatalf("node metadata: %+v", node)
 	}
 }
 
 func TestQwdttExplicitFields(t *testing.T) {
-	native, node, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, tunnel: wireguard-direct, workers: 27, obfs: video, udp: false, turn-transport: tcp, turn-servers: ['192.0.2.10', '192.0.2.20:443', '[2001:db8::1]', '[2001:db8::2]:443'], turn-port: 3478, dns-server: '1.1.1.1:5353', activation: always}`)
+	native, node, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, tunnel: wireguard-direct, workers: 27, obfs: video, udp: false, turn-transport: tcp, turn-servers: ['192.0.2.10', '192.0.2.20:443', '[2001:db8::1]', '[2001:db8::2]:443'], turn-port: 3478, dns-server: '1.1.1.1:5353'}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestQwdttExplicitFields(t *testing.T) {
 }
 
 func TestQwdttUnifiedObfs(t *testing.T) {
-	native, _, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 54, obfs: unified, activation: always}`)
+	native, _, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 54, obfs: unified}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,28 +103,31 @@ func TestQwdttUnifiedObfs(t *testing.T) {
 
 func TestQwdttValidation(t *testing.T) {
 	cases := map[string]string{
-		"workers not a multiple of nine": `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 28, activation: always}`,
-		"workers below one call":         `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 8, activation: always}`,
-		"workers zero":                   `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 0, activation: always}`,
-		"workers above six calls":        `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 63, activation: always}`,
-		"call links are gone":            `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, vk-hashes: [h1], activation: always}`,
-		"bad tunnel":                     `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, tunnel: udp, activation: always}`,
-		"bad obfs":                       `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, obfs: text, activation: always}`,
-		"bad turn transport":             `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-transport: quic, activation: always}`,
-		"bad turn port":                  `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-port: 0, activation: always}`,
-		"bad turn server":                `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-servers: ['host:0'], activation: always}`,
-		"semicolon turn server":          `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-servers: ['192.0.2.10;192.0.2.20'], activation: always}`,
-		"semicolon server":               `{name: Qw, type: qwdtt, server: 'vpn.example.com;evil', port: 56003, password: secret, activation: always}`,
-		"bad dns":                        `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: dns.example.com, activation: always}`,
-		"hostname dns":                   `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: 'dns.example.com:53', activation: always}`,
-		"system port":                    `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: 'system:53', activation: always}`,
-		"pipe password":                  `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: 'abc|def', activation: always}`,
-		"space password":                 `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: ' abc ', activation: always}`,
-		"empty password":                 `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: '', activation: always}`,
-		"owned listener":                 `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, socks: '127.0.0.1:1', activation: always}`,
-		"owned bootstrap dns":            `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, go-dns: yandex, activation: always}`,
-		"owned teams cache":              `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, teams-cache: '/tmp/t.json', activation: always}`,
-		"unknown field":                  `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, fld: 1, activation: always}`,
+		"workers not a multiple of nine": `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 28}`,
+		"workers below one call":         `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 8}`,
+		"workers zero":                   `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 0}`,
+		"workers above six calls":        `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 63}`,
+		"call links are gone":            `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, vk-hashes: [h1]}`,
+		"bad tunnel":                     `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, tunnel: udp}`,
+		"bad obfs":                       `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, obfs: text}`,
+		"bad turn transport":             `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-transport: quic}`,
+		"bad turn port":                  `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-port: 0}`,
+		"bad turn server":                `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-servers: ['host:0']}`,
+		"semicolon turn server":          `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-servers: ['192.0.2.10;192.0.2.20']}`,
+		"semicolon server":               `{name: Qw, type: qwdtt, server: 'vpn.example.com;evil', port: 56003, password: secret}`,
+		"bad dns":                        `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: dns.example.com}`,
+		"hostname dns":                   `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: 'dns.example.com:53'}`,
+		"empty dns":                      `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: ''}`,
+		"space dns":                      `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: ' 1.1.1.1 '}`,
+		"system port":                    `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: 'system:53'}`,
+		"empty turn-servers":             `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, turn-servers: []}`,
+		"pipe password":                  `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: 'abc|def'}`,
+		"space password":                 `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: ' abc '}`,
+		"empty password":                 `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: ''}`,
+		"owned listener":                 `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, socks: '127.0.0.1:1'}`,
+		"owned bootstrap dns":            `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, go-dns: yandex}`,
+		"owned teams cache":              `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, teams-cache: '/tmp/t.json'}`,
+		"unknown field":                  `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, fld: 1}`,
 	}
 	for name, source := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -135,15 +138,12 @@ func TestQwdttValidation(t *testing.T) {
 	}
 }
 
-func TestQwdttCaseInsensitiveSystemDNSAndSelectGroups(t *testing.T) {
+func TestQwdttCaseInsensitiveSystemDNSAndIPv6Turn(t *testing.T) {
 	config := mustProfile(t, `
 proxies:
   - {name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: SYSTEM, turn-servers: ['2001:db8::1']}
-proxy-groups:
-  - {name: Main, type: select, proxies: [Qw, DIRECT]}
-  - {name: Auto, type: fallback, url: 'https://example.com/check', proxies: [DIRECT, Qw]}
 `)
-	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "https://example.com/check")
+	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,83 +161,20 @@ proxy-groups:
 	if len(servers) != 1 || text(servers[0]) != "[2001:db8::1]" {
 		t.Fatalf("bare IPv6 turn-server not bracketed: %v", servers)
 	}
-	selectors, _ := nodes[0].Activation["selector-groups"].([]string)
-	defaultsList, _ := nodes[0].Activation["default-selected-groups"].([]string)
-	resetsList, _ := nodes[0].Activation["reset-selected-groups"].([]string)
-	if len(selectors) != 1 || selectors[0] != "Main" {
-		t.Fatalf("selector-groups=%v", nodes[0].Activation["selector-groups"])
-	}
-	if len(defaultsList) != 1 || defaultsList[0] != "Main" {
-		t.Fatalf("default-selected-groups=%v", nodes[0].Activation["default-selected-groups"])
-	}
-	if len(resetsList) != 1 || resetsList[0] != "Main" {
-		t.Fatalf("reset-selected-groups=%v", nodes[0].Activation["reset-selected-groups"])
-	}
 }
 
-func TestSelectGroupDefaultsRespectDefaultSelectedFiltersAndSort(t *testing.T) {
-	// default-selected: DIRECT не должен будить Qw при старте, но сброс
-	// ForceSet("") вернёт первый элемент Qw (reset-selected-groups).
-	// include-all-proxies с filter: '^S$' исключает Qw; без фильтра mihomo
-	// сортирует имена (A-Other < Z-Qw).
-	config := mustProfile(t, `
-proxies:
-  - {name: Z-Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret}
-  - {name: A-Other, type: direct}
-  - {name: S, type: direct}
-proxy-groups:
-  - {name: WithDefault, type: select, proxies: [Z-Qw, DIRECT], default-selected: DIRECT}
-  - {name: Filtered, type: select, include-all-proxies: true, filter: '^S$'}
-  - {name: Sorted, type: select, include-all-proxies: true}
-  - {name: Excluded, type: select, proxies: [Z-Qw, DIRECT], exclude-filter: '^Z-Qw$'}
-`)
-	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "https://example.com/check")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(nodes) != 1 {
-		t.Fatalf("expected 1 node, got %d", len(nodes))
-	}
-	selectors, _ := nodes[0].Activation["selector-groups"].([]string)
-	defaultsList, _ := nodes[0].Activation["default-selected-groups"].([]string)
-	resetsList, _ := nodes[0].Activation["reset-selected-groups"].([]string)
-	if len(defaultsList) != 0 {
-		t.Fatalf("Z-Qw must not be default-selected in any group, got %v", defaultsList)
-	}
-	if len(resetsList) != 1 || resetsList[0] != "WithDefault" {
-		t.Fatalf("expected only WithDefault in reset-selected-groups, got %v", resetsList)
-	}
-	if len(selectors) != 2 || selectors[0] != "WithDefault" || selectors[1] != "Sorted" {
-		t.Fatalf("expected [WithDefault Sorted] in selector-groups, got %v", selectors)
-	}
-}
-
-func TestSelectGroupEmptyFallbackIncludesNode(t *testing.T) {
-	config := mustProfile(t, `
-proxies:
-  - {name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret}
-proxy-groups:
-  - {name: Reserve, type: fallback, proxies: [DIRECT, Qw]}
-  - {name: Main, type: select, proxies: [DIRECT], exclude-type: direct, empty-fallback: Qw}
-  - {name: NonEmpty, type: select, proxies: [DIRECT], empty-fallback: Qw}
-`)
-	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults(), "https://example.com/check")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(nodes) != 1 {
-		t.Fatalf("expected 1 node, got %d", len(nodes))
-	}
-	selectors, _ := nodes[0].Activation["selector-groups"].([]string)
-	defaultsList, _ := nodes[0].Activation["default-selected-groups"].([]string)
-	resetsList, _ := nodes[0].Activation["reset-selected-groups"].([]string)
-	if len(selectors) != 1 || selectors[0] != "Main" {
-		t.Fatalf("selector-groups=%v", selectors)
-	}
-	if len(defaultsList) != 1 || defaultsList[0] != "Main" {
-		t.Fatalf("default-selected-groups=%v", defaultsList)
-	}
-	if len(resetsList) != 1 || resetsList[0] != "Main" {
-		t.Fatalf("reset-selected-groups=%v", resetsList)
+func TestQwdttBareIPDNSDefaultsToPort53(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"1.1.1.1", "custom:1.1.1.1:53"},
+		{"2606:4700:4700::1111", "custom:[2606:4700:4700::1111]:53"},
+		{"[2606:4700:4700::1111]", "custom:[2606:4700:4700::1111]:53"},
+	} {
+		native, node, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: '`+tc.input+`'}`)
+		if err != nil {
+			t.Fatalf("compile qwdtt dns %s: %v", tc.input, err)
+		}
+		if native["go-dns"] != tc.want || node.Metadata["depends-on-system-dns"] != "" {
+			t.Fatalf("qwdtt dns %s -> %v (meta=%+v), want %s", tc.input, native["go-dns"], node.Metadata, tc.want)
+		}
 	}
 }

@@ -21,7 +21,6 @@ type Field struct {
 	Type             string   `json:"type"`
 	Additional       []string `json:"additionalTypes"`
 	Required         bool     `json:"required"`
-	Modes            []string `json:"modes"`
 	Allowed          []any    `json:"allowedValues"`
 	HasDefault       bool     `json:"hasDefault"`
 	Default          any      `json:"default"`
@@ -39,7 +38,7 @@ var schemas = func() map[string][]Field {
 	return data
 }()
 
-func ValidateNode(node Object, nodeType, mode string) error {
+func ValidateNode(node Object, nodeType string) error {
 	fields, ok := schemas[nodeType]
 	if !ok {
 		return errors.New("unknown external transport")
@@ -48,9 +47,9 @@ func ValidateNode(node Object, nodeType, mode string) error {
 	for _, field := range fields {
 		byPath[field.Path] = field
 	}
-	return validateObject(node, nodeType, mode, fields, byPath)
+	return validateObject(node, nodeType, fields, byPath)
 }
-func validateObject(node Object, parent, mode string, fields []Field, byPath map[string]Field) error {
+func validateObject(node Object, parent string, fields []Field, byPath map[string]Field) error {
 	direct := map[string]Field{}
 	for _, field := range fields {
 		key, ok := strings.CutPrefix(field.Path, parent+".")
@@ -64,10 +63,10 @@ func validateObject(node Object, parent, mode string, fields []Field, byPath map
 			return fmt.Errorf("%s.%s is unknown", parent, key)
 		}
 		if field.Forbidden != nil {
+			if *field.Forbidden != "" {
+				return fmt.Errorf("%s is forbidden: %s", field.Path, *field.Forbidden)
+			}
 			return fmt.Errorf("%s is forbidden", field.Path)
-		}
-		if len(field.Modes) > 0 && !contains(field.Modes, mode) {
-			return fmt.Errorf("%s is unavailable in mode %s", field.Path, mode)
 		}
 		if err := validateValue(value, field); err != nil {
 			return err
@@ -81,7 +80,7 @@ func validateObject(node Object, parent, mode string, fields []Field, byPath map
 				}
 			}
 			if hasChildren {
-				if err := validateObject(object, field.Path, mode, fields, byPath); err != nil {
+				if err := validateObject(object, field.Path, fields, byPath); err != nil {
 					return err
 				}
 			}
@@ -92,7 +91,7 @@ func validateObject(node Object, parent, mode string, fields []Field, byPath map
 						return err
 					}
 					if object, ok := asObject(value); ok {
-						if err := validateObject(object, item.Path, mode, fields, byPath); err != nil {
+						if err := validateObject(object, item.Path, fields, byPath); err != nil {
 							return err
 						}
 					}
@@ -101,7 +100,7 @@ func validateObject(node Object, parent, mode string, fields []Field, byPath map
 		}
 	}
 	for key, field := range direct {
-		if field.Required && field.Forbidden == nil && (len(field.Modes) == 0 || contains(field.Modes, mode)) {
+		if field.Required && field.Forbidden == nil {
 			if _, ok := node[key]; !ok {
 				return fmt.Errorf("%s is required", field.Path)
 			}

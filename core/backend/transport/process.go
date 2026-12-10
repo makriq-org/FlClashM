@@ -145,7 +145,8 @@ func (a *ProcessAdapter) renderDNS(ctx context.Context, node backend.NodePlan, d
 		if err != nil {
 			return err
 		}
-		if !strings.Contains(string(raw), "@flclashm-system-dns@") {
+		usesSystemDNS := node.Metadata["depends-on-system-dns"] == "true" || strings.Contains(string(raw), "@flclashm-system-dns@")
+		if !usesSystemDNS {
 			return nil
 		}
 		if len(dns) == 0 {
@@ -283,7 +284,9 @@ func (a *ProcessAdapter) Start(ctx context.Context, launch backend.NodeLaunch) e
 			}
 			strategy = native.Args
 		}
-		strategy = strings.ReplaceAll(strategy, "{sni}", launch.SNI)
+		if launch.SNI != "" {
+			strategy = strings.ReplaceAll(strategy, "{sni}", launch.SNI)
+		}
 		argv, e := compile.CLIArguments(strategy, "args")
 		if e != nil {
 			return e

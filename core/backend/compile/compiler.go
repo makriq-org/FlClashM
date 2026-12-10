@@ -21,7 +21,7 @@ import (
 // makes the profile package rules inert without discarding the manual list.
 const AccessControlSettingKey = "vpn.access-control"
 
-const runtimeSecurityVersion = 3
+const runtimeSecurityVersion = 4
 
 type RawProfile struct {
 	SourceMissing bool   `json:"sourceMissing,omitempty"`
@@ -49,21 +49,20 @@ type ScriptEvaluator interface {
 	Evaluate(context.Context, string, Object) (Object, error)
 }
 type NodeCompiler interface {
-	Compile(context.Context, Object, Object, string) ([]Node, error)
+	Compile(context.Context, Object, Object) ([]Node, error)
 }
 type EngineValidator func(context.Context, Object) error
 
 type Node struct {
-	ID         string            `json:"nodeId"`
-	Type       string            `json:"type"`
-	Name       string            `json:"name"`
-	Host       string            `json:"host"`
-	Port       int               `json:"port"`
-	UDP        bool              `json:"udp"`
-	Files      map[string]string `json:"files"`
-	Metadata   map[string]string `json:"metadata"`
-	Check      Object            `json:"connectivityCheck"`
-	Activation Object            `json:"activation,omitempty"`
+	ID       string            `json:"nodeId"`
+	Type     string            `json:"type"`
+	Name     string            `json:"name"`
+	Host     string            `json:"host"`
+	Port     int               `json:"port"`
+	UDP      bool              `json:"udp"`
+	AlwaysOn bool              `json:"alwaysOn,omitempty"`
+	Files    map[string]string `json:"files"`
+	Metadata map[string]string `json:"metadata"`
 }
 type Prepared struct {
 	ProfileID                string   `json:"profileId"`
@@ -253,7 +252,7 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	nodes := []Node{}
 	if c.Nodes != nil {
 		var err error
-		nodes, err = c.Nodes.Compile(ctx, config, patch, testURL)
+		nodes, err = c.Nodes.Compile(ctx, config, patch)
 		if err != nil {
 			return Prepared{}, err
 		}

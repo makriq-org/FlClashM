@@ -67,8 +67,8 @@ func buildQwdtt(raw Object, node *Node, serviceUser, servicePassword string) err
 	turnServers := []string{}
 	if value, ok := raw["turn-servers"]; ok {
 		entries, ok := value.([]any)
-		if !ok || len(entries) > 64 {
-			return errors.New("turn-servers must be a list of at most 64 addresses")
+		if !ok || len(entries) == 0 || len(entries) > 64 {
+			return errors.New("turn-servers must be a nonempty list of at most 64 addresses")
 		}
 		for _, entry := range entries {
 			address := strings.TrimSpace(text(entry))
@@ -90,20 +90,9 @@ func buildQwdtt(raw Object, node *Node, serviceUser, servicePassword string) err
 		return err
 	}
 
-	dns := strings.TrimSpace(text(raw["dns-server"]))
-	if dns == "" || strings.EqualFold(dns, "system") {
-		dns = "system"
-	}
-	if dns != "system" {
-		host, portText, err := net.SplitHostPort(dns)
-		number, _ := strconv.Atoi(portText)
-		if err != nil || host == "" || number < 1 || number > 65535 || strings.ContainsAny(host, "/@?# ") || controls(host) || strings.IndexByte(host, 92) >= 0 {
-			return errors.New("dns-server must be host:port or system")
-		}
-		address, parseErr := netip.ParseAddr(strings.Trim(host, "[]"))
-		if parseErr != nil || address.Zone() != "" {
-			return errors.New("dns-server host must be an IP address")
-		}
+	dns, err := parseBootstrapDNS(raw)
+	if err != nil {
+		return err
 	}
 
 	native := Object{
