@@ -280,3 +280,46 @@ func TestResolverExpansionBoundedBudget(t *testing.T) {
 		t.Fatal("expected invalid entry after budget exhaustion to fail validation")
 	}
 }
+
+func TestExternalNodeReservesExternalControllerPort(t *testing.T) {
+	compiler := &ExternalCompiler{}
+	baseConfig := func() Object {
+		return Object{
+			"proxies": []any{
+				Object{
+					"name":   "Soar",
+					"type":   "soar",
+					"zone":   "t.example.com",
+					"pubkey": testSoarPubkey,
+				},
+			},
+		}
+	}
+
+	nodes, err := compiler.Compile(context.Background(), baseConfig(), Object{"external-controller": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultPort := nodes[0].Port
+
+	// Active external-controller on the node's preferred port must be avoided.
+	patch := Object{"external-controller": fmt.Sprintf("127.0.0.1:%d", defaultPort)}
+	nodes, err = compiler.Compile(context.Background(), baseConfig(), patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodes[0].Port == defaultPort {
+		t.Fatalf("node collided with active external-controller port %d", defaultPort)
+	}
+
+	// Disabled external-controller in patch overrides config and keeps the default port.
+	cfgWithDisabled := baseConfig()
+	cfgWithDisabled["external-controller"] = fmt.Sprintf("127.0.0.1:%d", defaultPort)
+	nodes, err = compiler.Compile(context.Background(), cfgWithDisabled, Object{"external-controller": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodes[0].Port != defaultPort {
+		t.Fatalf("disabled external-controller changed node port: got %d want %d", nodes[0].Port, defaultPort)
+	}
+}

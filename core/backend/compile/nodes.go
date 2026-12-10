@@ -79,6 +79,15 @@ func (e *ExternalCompiler) compile(ctx context.Context, config, patch Object, pr
 			}
 		}
 	}
+	var controllerAddr string
+	if rawController, hasPatchController := patch["external-controller"]; hasPatchController {
+		controllerAddr = text(rawController)
+	} else {
+		controllerAddr = text(config["external-controller"])
+	}
+	if port, ok := controllerPort(controllerAddr); ok {
+		reserved[port] = true
+	}
 	nodes := []Node{}
 	for _, slot := range proxySlots(config) {
 		entry := slot.values[slot.index]
@@ -179,6 +188,22 @@ var processServiceKey = sync.OnceValue(func() [32]byte {
 	rand.Read(key[:])
 	return key
 })
+
+func controllerPort(raw string) (int, bool) {
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return 0, false
+	}
+	idx := strings.LastIndex(addr, ":")
+	if idx < 0 || idx+1 >= len(addr) {
+		return 0, false
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(addr[idx+1:]))
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
 
 func (e *ExternalCompiler) serviceCredentials(nodeID string) (string, string) {
 	key := e.ServiceKey
