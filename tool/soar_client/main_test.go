@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -267,4 +269,127 @@ func socks5Connect(proxyAddr, user, pass, target string, echoPayload []byte) err
 		return io.ErrUnexpectedEOF
 	}
 	return nil
+}
+
+func TestSOCKS5SlowDialClearsHandshakeDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := &socks5Server{
+		username:         "u",
+		password:         "p",
+		handshakeTimeout: 50 * time.Millisecond,
+		replyTimeout:     time.Second,
+		dialTimeout:      time.Second,
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Exceed handshakeTimeout before dial completes.
+			select {
+			case <-time.After(120 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				_, _ = io.Copy(c2, c2)
+			}()
+			return c1, nil
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.serve(ctx, ln)
+	}()
+
+	if err := socks5Connect(ln.Addr().String(), "u", "p", "127.0.0.1:80", []byte("after-slow-dial")); err != nil {
+		t.Fatalf("slow dial past handshake timeout failed: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not shut down")
+	}
+}
+
+type halfCloseMockConn struct {
+	net.Conn
+	readErr     error
+	readBlock   chan struct{}
+	closeOnce   sync.Once
+	closed      bool
+	closeWrites int
+	mu          sync.Mutex
+}
+
+func (c *halfCloseMockConn) Read(p []byte) (int, error) {
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	<-c.readBlock
+	return 0, net.ErrClosed
+}
+
+func (c *halfCloseMockConn) Write(p []byte) (int, error) { return len(p), nil }
+
+func (c *halfCloseMockConn) CloseWrite() error {
+	c.mu.Lock()
+	c.closeWrites++
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *halfCloseMockConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		if c.readBlock != nil {
+			close(c.readBlock)
+		}
+	})
+	return nil
+}
+
+func (c *halfCloseMockConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *halfCloseMockConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *halfCloseMockConn) SetDeadline(time.Time) error      { return nil }
+func (c *halfCloseMockConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *halfCloseMockConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestRelayClosesBothSidesOnCopyError(t *testing.T) {
+	client := &halfCloseMockConn{readErr: errors.New("connection reset by peer")}
+	remote := &halfCloseMockConn{readBlock: make(chan struct{})}
+
+	done := make(chan struct{})
+	go func() {
+		relay(context.Background(), client, remote)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay hung after client read error")
+	}
+
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	if !remote.closed {
+		t.Fatal("remote conn was not closed on copy error")
+	}
+	if remote.closeWrites != 0 {
+		t.Fatalf("expected full Close instead of CloseWrite on copy error, got %d CloseWrite calls", remote.closeWrites)
+	}
 }

@@ -30,18 +30,18 @@ const soarReleaseAssets = <String, SoarReleaseAsset>{
     cliArch: 'arm',
     goArch: 'arm',
     goArm: '7',
-    sha256: 'eeddf484858038afa4eab5c00f75251bde7442a8fced8c5e3b42f390f7c91ff0',
+    sha256: '80c19351a85c9b8d719a9528fd6399246d4676ecd18946fc50528b3410b1397d',
   ),
   'arm64-v8a': SoarReleaseAsset(
     abi: 'arm64-v8a',
     cliArch: 'arm64',
     goArch: 'arm64',
-    sha256: '8c1f065b8af5d43db50cffe9fd9309a97436121f60f43c3a0a32df72200680fb',
+    sha256: '1c3548fd4ee075639ed766b77c2d3ebab46389401e5abad9cce549acbee81cea',
   ),
   'x86_64': SoarReleaseAsset(
     abi: 'x86_64',
     cliArch: 'amd64',
     goArch: 'amd64',
-    sha256: '8ea2ab694ec8f5babf58260010ed46e3f288f39b6e213a085313a9d31a2426e1',
+    sha256: 'f0efcd91856deeb512d2a3180e58952bdb0bab795dbcba3eadd4f0833cb0a6b7',
   ),
 };

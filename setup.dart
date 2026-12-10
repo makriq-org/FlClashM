@@ -1220,6 +1220,7 @@ String _buildQwdttStamp() {
 }
 
 Future<void> _syncSoarAssets() async {
+  _verifySoarWrapperModulePin();
   final stamp = File(_projectPath(_soarStampFile));
   final expectedStamp = _buildSoarStamp();
   final assetFilesMatch = await _soarAssetsMatchDigests();
@@ -1296,6 +1297,23 @@ Future<void> _syncSoarAssets() async {
 
   stamp.parent.createSync(recursive: true);
   await stamp.writeAsString('$expectedStamp\n', flush: true);
+}
+
+void _verifySoarWrapperModulePin() {
+  final goMod = File(_projectPath('tool', 'soar_client', 'go.mod'));
+  final contents = goMod.readAsStringSync();
+  final shortCommit = soarPinnedCommit.substring(0, 12);
+  final match = RegExp(
+    r'^\s*(?:require\s+)?github\.com/getlantern/soar\s+\S+-([0-9a-f]{12})\b',
+    multiLine: true,
+  ).firstMatch(contents);
+  if (match == null || match.group(1) != shortCommit) {
+    throw StateError(
+      'tool/soar_client/go.mod soar pin (${match?.group(1) ?? 'missing'}) '
+      'does not match soarPinnedCommit ($shortCommit) in '
+      'lib/product/runtime/soar_release.dart',
+    );
+  }
 }
 
 Future<bool> _soarAssetsMatchDigests() async {

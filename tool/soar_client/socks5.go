@@ -30,15 +30,40 @@ const (
 	socksRepAddrUnsup   = 0x08
 
 	handshakeTimeout = 15 * time.Second
+	replyTimeout     = 5 * time.Second
 	dialTimeout      = 30 * time.Second
 )
 
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 type socks5Server struct {
-	username string
-	password string
-	dial     dialFunc
+	username         string
+	password         string
+	dial             dialFunc
+	handshakeTimeout time.Duration
+	replyTimeout     time.Duration
+	dialTimeout      time.Duration
+}
+
+func (s *socks5Server) handshakeWait() time.Duration {
+	if s.handshakeTimeout > 0 {
+		return s.handshakeTimeout
+	}
+	return handshakeTimeout
+}
+
+func (s *socks5Server) replyWait() time.Duration {
+	if s.replyTimeout > 0 {
+		return s.replyTimeout
+	}
+	return replyTimeout
+}
+
+func (s *socks5Server) dialWait() time.Duration {
+	if s.dialTimeout > 0 {
+		return s.dialTimeout
+	}
+	return dialTimeout
 }
 
 func (s *socks5Server) serve(ctx context.Context, ln net.Listener) error {
@@ -72,7 +97,7 @@ func (s *socks5Server) serve(ctx context.Context, ln net.Listener) error {
 
 func (s *socks5Server) handle(ctx context.Context, client net.Conn) {
 	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(handshakeTimeout))
+	_ = client.SetDeadline(time.Now().Add(s.handshakeWait()))
 
 	if err := s.negotiateAuth(client); err != nil {
 		return
@@ -81,20 +106,23 @@ func (s *socks5Server) handle(ctx context.Context, client net.Conn) {
 	if err != nil {
 		return
 	}
+	_ = client.SetDeadline(time.Time{})
 
-	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	dialCtx, cancel := context.WithTimeout(ctx, s.dialWait())
 	remote, err := s.dial(dialCtx, "tcp", target)
 	cancel()
 	if err != nil {
+		_ = client.SetWriteDeadline(time.Now().Add(s.replyWait()))
 		_ = writeReply(client, mapDialError(err))
 		return
 	}
 	defer remote.Close()
 
+	_ = client.SetWriteDeadline(time.Now().Add(s.replyWait()))
 	if err := writeReply(client, socksRepSuccess); err != nil {
 		return
 	}
-	_ = client.SetDeadline(time.Time{})
+	_ = client.SetWriteDeadline(time.Time{})
 
 	relay(ctx, client, remote)
 }
@@ -252,9 +280,14 @@ func relay(ctx context.Context, a, b net.Conn) {
 
 	done := make(chan struct{}, 2)
 	copySide := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(closeWriter); ok {
+		_, err := io.Copy(dst, src)
+		if err != nil {
+			_ = a.Close()
+			_ = b.Close()
+		} else if cw, ok := dst.(closeWriter); ok {
 			_ = cw.CloseWrite()
+		} else {
+			_ = dst.Close()
 		}
 		done <- struct{}{}
 	}
