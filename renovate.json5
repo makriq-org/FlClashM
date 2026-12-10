@@ -2,20 +2,24 @@
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   extends: [
     'config:recommended',
-    ':dependencyDashboard',
   ],
 
   timezone: 'Europe/Moscow',
   baseBranchPatterns: ['dev'],
-  dependencyDashboard: true,
+  useBaseBranchConfig: 'merge',
+  schedule: ['before 06:00 on Monday'],
+
+  dependencyDashboard: {
+    enabled: true,
+    title: 'build: поддерживать зависимости FlClashM в актуальном состоянии',
+    labels: ['🤖 Renovate'],
+    header: '> [!NOTE]\n> **Служебная панель Renovate** — автоматическая сводка обновлений.\n\nРутинные обновления (`minor`/`patch`) сгруппированы по экосистемам (CI, Go, Android/Gradle, Flutter/Pub) и создаются автоматически по понедельникам в `dev`. Мажорные обновления, `mihomo`, `flutter_rust_bridge`, `rquickjs`, `rust-toolchain` и встроенные runtime-компоненты требуют подтверждения в списке ниже.',
+  },
   dependencyDashboardApproval: false,
-  dependencyDashboardTitle: 'build: поддерживать зависимости FlClashM в актуальном состоянии',
-  dependencyDashboardLabels: ['🤖 Renovate'],
-  dependencyDashboardHeader: "> [!NOTE]\n> **Служебная панель Renovate** — автоматическая сводка обновлений.\n\nОбычные обновления объединены в один PR и создаются автоматически в dev. Обновления mihomo и внешних runtime-компонентов требуют подтверждения в списке ниже; runtime-компоненты также требуют пересборки бинарников и проверки поддерживаемых Android ABI.",
 
   automerge: false,
-  prConcurrentLimit: 2,
-  prHourlyLimit: 1,
+  prConcurrentLimit: 4,
+  prHourlyLimit: 2,
   minimumReleaseAge: '7 days',
   labels: ['1 · Обслуживание'],
 
@@ -36,8 +40,9 @@
   },
   prFooter: 'PR создан Renovate.',
 
+  // flake.nix закрепляет конкретные коммиты nixpkgs/rust-overlay, без веток Renovate выдаёт undefined.
   nix: {
-    enabled: true,
+    enabled: false,
   },
   lockFileMaintenance: {
     enabled: true,
@@ -45,21 +50,115 @@
   },
 
   packageRules: [
+    // --- Отключённые / заведомо невалидные обновления ---
     {
-      description: 'Обычные обновления библиотек и CI объединены без mihomo и внешних runtime-компонентов',
-      matchManagers: ['!custom.regex'],
-      matchPackageNames: ['!github.com/metacubex/mihomo'],
+      description: 'github.com/metacubex/utls закреплён через replace на коммите ветки v1.9.0-mod-meta (псевдоверсия ниже v1.8.x)',
+      matchManagers: ['gomod'],
+      matchPackageNames: ['github.com/metacubex/utls'],
+      enabled: false,
+    },
+    {
+      description: 'dev.flutter.flutter-plugin-loader подключается локально через includeBuild из Flutter SDK, а не из Maven Central',
+      matchManagers: ['gradle'],
+      matchPackageNames: ['dev.flutter.flutter-plugin-loader'],
+      enabled: false,
+    },
+    {
+      description: 'Desktop-зависимости в plugins/rust_api/rust/Cargo.toml не участвуют в Android-сборках',
+      matchManagers: ['cargo'],
+      matchPackageNames: [
+        'dispatch2',
+        'global-hotkey',
+        'interprocess',
+        'libc',
+        'tokio',
+        'windows-sys',
+      ],
+      enabled: false,
+    },
+
+    // --- Ограничения совместимости ---
+    {
+      description: 'file_picker 13 и image_picker_platform_interface требуют cross_file ^0.3.x',
+      matchManagers: ['pub'],
+      matchPackageNames: ['cross_file'],
+      allowedVersions: '<0.4.0',
+    },
+
+    // --- Группировка рутинных обновлений по экосистемам (чтобы поломка одной не блокировала остальные) ---
+    {
+      description: 'Рутинные обновления GitHub Actions',
+      matchManagers: ['github-actions'],
       matchUpdateTypes: ['minor', 'patch', 'digest', 'pin', 'pinDigest'],
-      groupName: 'обычные зависимости и CI',
-      groupSlug: 'routine-dependencies',
-      prPriority: 100,
-      prHourlyLimit: 0,
+      groupName: 'GitHub Actions',
+      groupSlug: 'ci-actions',
       commitMessageAction: 'обновлены',
       commitMessageExtra: '',
     },
     {
-      description: 'PR встроенных runtime-компонентов требуют ручной подготовки перед слиянием',
+      description: 'Рутинные обновления Go и Go-модулей (кроме mihomo)',
+      matchManagers: ['gomod'],
+      matchPackageNames: ['!github.com/metacubex/mihomo'],
+      matchUpdateTypes: ['minor', 'patch', 'digest'],
+      groupName: 'Go-зависимости',
+      groupSlug: 'go-deps',
+      commitMessageAction: 'обновлены',
+      commitMessageExtra: '',
+    },
+    {
+      description: 'Рутинные обновления Gradle, AGP, Kotlin и Android-зависимостей',
+      matchManagers: ['gradle', 'gradle-wrapper'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'Android и Gradle',
+      groupSlug: 'android-gradle',
+      commitMessageAction: 'обновлены',
+      commitMessageExtra: '',
+    },
+    {
+      description: 'Рутинные обновления Flutter/Dart-пакетов (кроме flutter_rust_bridge)',
+      matchManagers: ['pub'],
+      matchPackageNames: ['!flutter_rust_bridge', '!flutter_rust_bridge_hooks'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'Flutter-зависимости',
+      groupSlug: 'flutter-pub',
+      commitMessageAction: 'обновлены',
+      commitMessageExtra: '',
+    },
+
+    // --- Ручное подтверждение через Dependency Dashboard ---
+    {
+      description: 'Мажорные обновления требуют ручного подтверждения через Dependency Dashboard',
+      matchUpdateTypes: ['major'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'Обновления mihomo требуют ручной проверки патчей из tool/patches',
+      matchManagers: ['gomod'],
+      matchPackageNames: ['github.com/metacubex/mihomo'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'flutter_rust_bridge требует синхронного обновления Dart/Rust и перегенерации биндингов',
+      matchPackageNames: ['flutter_rust_bridge', 'flutter_rust_bridge_hooks'],
+      groupName: 'flutter_rust_bridge',
+      groupSlug: 'flutter-rust-bridge',
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'rquickjs собирается на Android через NDK bindgen и проверяется отдельно',
+      matchManagers: ['cargo'],
+      matchPackageNames: ['rquickjs'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'Rust toolchain должен обновляться синхронно с editorRust и rust-overlay в flake.nix',
+      matchManagers: ['rust-toolchain'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'Встроенные runtime-компоненты требуют ручного подтверждения и пересборки всех Android ABI',
       matchManagers: ['custom.regex'],
+      matchPackageNames: ['!https://github.com/romanvht/ByeByeDPI'],
       dependencyDashboardApproval: true,
       minimumReleaseAge: '0 days',
       prBodyNotes: [
@@ -67,9 +166,13 @@
       ],
     },
     {
-      description: 'Обновления mihomo требуют явного подтверждения',
-      matchPackageNames: ['github.com/metacubex/mihomo'],
+      description: 'Список стратегий ByeByeDPI требует ручной проверки изменений proxytest_strategies.list и синхронизации Go-ресурса',
+      matchPackageNames: ['https://github.com/romanvht/ByeByeDPI'],
       dependencyDashboardApproval: true,
+      minimumReleaseAge: '0 days',
+      prBodyNotes: [
+        '> [!IMPORTANT]\n> Проверьте, изменился ли файл `app/src/main/assets/proxytest_strategies.list` в этом коммите. Если да — скопируйте его в `core/backend/compile/byebyeedpi-strategies.list` и выполните `go test ./backend/compile` из `core`.',
+      ],
     },
   ],
 
@@ -84,6 +187,19 @@
       currentValueTemplate: 'main',
       depNameTemplate: 'StormDNS runtime',
       packageNameTemplate: 'https://github.com/nullroute1970/StormDNS',
+      datasourceTemplate: 'git-refs',
+      versioningTemplate: 'exact',
+    },
+    {
+      customType: 'regex',
+      description: 'Отслеживать HEAD ветки feat/flclashm-socks5 qWDTT',
+      managerFilePatterns: ['/^lib/product/runtime/qwdtt_release\\.dart$/'],
+      matchStrings: [
+        "const qwdttPinnedCommit = '(?<currentDigest>[0-9a-f]{40})';",
+      ],
+      currentValueTemplate: 'feat/flclashm-socks5',
+      depNameTemplate: 'qWDTT runtime',
+      packageNameTemplate: 'https://github.com/makriq-org/qwdtt',
       datasourceTemplate: 'git-refs',
       versioningTemplate: 'exact',
     },
@@ -115,10 +231,8 @@
     },
     {
       customType: 'regex',
-      description: 'Отслеживать источник списка стратегий ByeByeDPI',
-      managerFilePatterns: [
-        '/^assets/runtimes/byedpi/android/README\\.md$/',
-      ],
+      description: 'Отслеживать источник встроенного Go-списка стратегий ByeByeDPI',
+      managerFilePatterns: ['/^assets/runtimes/byedpi/android/README\\.md$/'],
       matchStrings: [
         'Strategy source commit: `(?<currentDigest>[0-9a-f]{40})`',
       ],
