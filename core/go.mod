@@ -14,7 +14,8 @@ require (
 	github.com/metacubex/mihomo v1.19.34
 	github.com/metacubex/sing v0.5.9
 	github.com/miekg/dns v1.1.74
-	go.yaml.in/yaml/v3 v3.0.6
+	go.yaml.in/yaml/v3 v3.0.5
+	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sync v0.25.0
 )
