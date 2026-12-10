@@ -20,6 +20,9 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 		if err != nil {
 			return err
 		}
+		if strings.Contains(strategy, "{sni}") {
+			return errors.New("manual strategy cannot use {sni}; specify the hostname directly or use strategies")
+		}
 		if _, err = CLIArguments(strategy, "args"); err != nil {
 			return err
 		}
@@ -109,34 +112,48 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 		return errors.New("auto node resolved an empty strategy list")
 	}
 
-	urls, err := safeURLs(raw["test-urls"])
-	if err != nil {
-		return err
-	}
-	if len(urls) == 0 {
+	var urls []string
+	if _, present := raw["test-urls"]; present {
+		var err error
+		urls, err = safeURLs(raw["test-urls"])
+		if err != nil {
+			return err
+		}
+		if len(urls) == 0 {
+			return errors.New("test-urls must not be empty")
+		}
+	} else {
 		urls = []string{"https://youtube.com/generate_204"}
 	}
-	sni := text(raw["sni"])
-	if sni == "" {
-		sni = "google.com"
+	sni := "google.com"
+	if _, present := raw["sni"]; present {
+		var err error
+		sni, err = required(raw, "sni")
+		if err != nil {
+			return err
+		}
 	}
-	if controls(sni) || strings.ContainsAny(sni, "/@: \\") || sni != strings.TrimSpace(sni) {
+	if controls(sni) || strings.ContainsAny(sni, "/@: \\") {
 		return errors.New("byedpi SNI must be a hostname")
 	}
-	resolver := strings.TrimSpace(text(raw["test-dns"]))
-	if resolver == "" {
-		resolver = "https://1.1.1.1/dns-query"
+	resolver := "https://1.1.1.1/dns-query"
+	if _, present := raw["test-dns"]; present {
+		var err error
+		resolver, err = required(raw, "test-dns")
+		if err != nil {
+			return err
+		}
 	}
 	if strings.EqualFold(resolver, "system") {
 		resolver = "system"
-	} else if err = publicListURL(resolver); err != nil {
+	} else if err := publicListURL(resolver); err != nil {
 		return err
 	}
 	fallback := ByeDPIFallback
 	if !usedBuiltin {
 		fallback = strategies[0]
 	}
-	if _, err = CLIArguments(fallback, "fallbackArgs"); err != nil {
+	if _, err := CLIArguments(fallback, "fallbackArgs"); err != nil {
 		return err
 	}
 

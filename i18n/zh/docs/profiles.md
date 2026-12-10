@@ -28,7 +28,7 @@ rules:
   - MATCH,main
 ```
 
-内置节点放在 `proxies` 中，与普通 mihomo 分组和规则一起使用。本地地址、端口和文件由应用分配；NaiveProxy 的远端 `server` 和 `port` 由配置指定。
+内置节点放在 `proxies` 中，与普通 mihomo 分组和规则一起使用。本地地址、端口和文件由应用分配；NaiveProxy 和 qWDTT 的远端 `server` 和 `port` 由配置指定。
 
 <a id="nodes"></a>
 
@@ -71,7 +71,7 @@ proxies:
     strategy: "--disorder 1 --auto=torst --tlsrec 1+s"
 ```
 
-HTTPS 列表每行一个策略；空行和以 `#` 开头的行被忽略。支持 `{sni}`。下载限制与下文的解析器列表相同。
+HTTPS 列表每行一个策略；空行和以 `#` 开头的行被忽略。`strategies` 中支持 `{sni}` 占位符（手动 `strategy` 中禁止使用，请直接填写主机名）。下载限制与下文的解析器列表相同。
 
 <details>
 <summary>ByeDPI 参数</summary>
@@ -114,7 +114,7 @@ proxy-groups:
 | `jitsi` | 任意（`datachannel`） | 房间 URL 或 ID | — |
 | `telemost` | 任意（`datachannel`） | 房间 URL | — |
 | `wbstream` | 任意（`datachannel`） | 房间 URL | — |
-| `vkcalls` | `vp8channel` 或 `videochannel`（`vp8channel`） | `https://vk.ru/call/join/<id>` | VK 通话加入链接；禁止非空 `provider-token` |
+| `vkcalls` | `vp8channel` 或 `videochannel`（`vp8channel`） | `https://vk.ru/call/join/<id>` | VK 通话加入链接；禁止 `provider-token` |
 | `mtslink` | 仅 `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | MTS Link 永久会议 |
 | `salutejazz` | 仅 `datachannel` | `<code>:<password>` | SaluteJazz 房间代码和密码 |
 | `max` | 仅 `datachannel` | `https://max.ru/joincall/<hash>` | 必须提供 `provider-token`：MAX calls session key 或 calls token |
@@ -135,11 +135,11 @@ proxy-groups:
 | `provider-token` | — | 通话服务认证令牌（`max` 必填，`vkcalls` 禁止） |
 | `room-channel` | — | 房间内可选通道名 |
 | `transport` | 取决于 `provider` | `datachannel`、`vp8channel`、`seichannel`、`videochannel` |
-| `dns-server` | `system` | `system`、`IP`（默认端口 53）或 `host:port` |
+| `dns-server` | `system` | `system`、`IP`（默认端口 53）或 `IP:port` |
 | `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
 | `transport-options` | — | 视频/SEI 传输参数；`datachannel` 禁止此段 |
 
-`vp8channel`：`fps`（30）、`batch-size`（64）。`seichannel`：`fps`（30）、`batch-size`（64）、`fragment-size`（900）、`ack-timeout`（`2s`）。`videochannel`：`codec`（`qrcode`/`tile`）、`width`、`height`、`fps`、`fragment-size`、`qr-recovery`、`tile-module`、`tile-rs`（默认 `qrcode`、1920×1080、`qr-recovery: low`；`tile` 为 1080×1080）。
+`vp8channel`：`fps`（30）、`batch-size`（64）。`seichannel`：`fps`（30）、`batch-size`（64）、`fragment-size`（900，1–60000）、`ack-timeout`（`2s`）。`videochannel`：`codec`（`qrcode`/`tile`）、`width`、`height`、`fps`、`fragment-size`（`qrcode` 为 1–2953）、`qr-recovery`、`tile-module`、`tile-rs`（默认 `qrcode`、1920×1080、`qr-recovery: low`；`tile` 为 1080×1080）。
 
 ```yaml
 proxies:
@@ -191,7 +191,7 @@ proxy-groups:
 |------|--------|------|
 | `domains` | 必填 | 委派给 StormDNS 服务端的域名 |
 | `encryption` | 必填 | `none`、`xor`、`chacha20`、`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` |
-| `encryption-key` | 必填 | 共享密钥；必须与服务端一致 |
+| `encryption-key` | 必填 | 共享密钥；必须与服务端一致（即使 `encryption: none`，StormDNS 也要求填写） |
 | `resolvers` | `["system"]` | 解析器：`system`、IP、`IP:port`、CIDR（最多 65536 个地址）或公开 `https://` 列表 |
 | `preset` | `messenger` | 复制与压缩预设：`messenger`（`lz4`）、`balanced`（`lz4`）、`bulk`（`zstd`） |
 | `startup-mode` | `cached` | `cached`（从缓存启动）、`verified`（从缓存启动并重测 MTU）、`scan`（完整扫描） |

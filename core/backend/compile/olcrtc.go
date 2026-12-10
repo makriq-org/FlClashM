@@ -2,13 +2,12 @@ package compile
 
 import (
 	"errors"
-	"net"
-	"net/netip"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
+
+const maxOlcRTCQRFragmentSize = 2953
 
 var keyPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
@@ -40,13 +39,24 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 	if err != nil {
 		return err
 	}
-	if provider == "max" {
-		if _, err = required(raw, "provider-token"); err != nil {
+	var providerToken string
+	_, hasProviderToken := raw["provider-token"]
+	if provider == "vkcalls" && hasProviderToken {
+		return errors.New("olcrtc vkcalls does not accept provider-token")
+	}
+	if provider == "max" || hasProviderToken {
+		providerToken, err = required(raw, "provider-token")
+		if err != nil {
 			return err
 		}
 	}
-	if provider == "vkcalls" && text(raw["provider-token"]) != "" {
-		return errors.New("olcrtc vkcalls does not accept provider-token")
+	var roomChannel string
+	_, hasRoomChannel := raw["room-channel"]
+	if hasRoomChannel {
+		roomChannel, err = required(raw, "room-channel")
+		if err != nil {
+			return err
+		}
 	}
 	transport := text(raw["transport"])
 	if transport == "" {
@@ -70,23 +80,9 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 	if err != nil || !keyPattern.MatchString(key) {
 		return errors.New("encryption-key requires 64 hexadecimal characters")
 	}
-	dns := "system"
-	if _, present := raw["dns-server"]; present {
-		dns, err = required(raw, "dns-server")
-		if err != nil {
-			return err
-		}
-	}
-	if strings.EqualFold(dns, "system") {
-		dns = "system"
-	} else if addr, ok := parseBareIP(dns); ok {
-		dns = net.JoinHostPort(addr.String(), "53")
-	} else {
-		host, port, splitErr := net.SplitHostPort(dns)
-		n, _ := strconv.Atoi(port)
-		if splitErr != nil || host == "" || n < 1 || n > 65535 || strings.ContainsAny(host, "/@?# ") || controls(host) || strings.IndexByte(host, 92) >= 0 {
-			return errors.New("dns-server must be IP, host:port, or system")
-		}
+	dns, err := parseBootstrapDNS(raw)
+	if err != nil {
+		return err
 	}
 	options := copyObject(object(raw["transport-options"]))
 	allowed := map[string][]string{
@@ -128,6 +124,9 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 					return errors.New("QR codec does not accept tile options")
 				}
 			}
+			if n, ok := number(options["fragment-size"]); ok && (n < 1 || n > maxOlcRTCQRFragmentSize) {
+				return errors.New("QR fragment size is outside supported range")
+			}
 		}
 	}
 	if transport == "seichannel" {
@@ -136,12 +135,12 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 		}
 	}
 	auth := Object{"provider": provider}
-	if value, ok := raw["provider-token"]; ok {
-		auth["token"] = value
+	if hasProviderToken {
+		auth["token"] = providerToken
 	}
 	roomObj := Object{"id": room}
-	if channel := raw["room-channel"]; channel != nil {
-		roomObj["channel"] = channel
+	if hasRoomChannel {
+		roomObj["channel"] = roomChannel
 	}
 	native := Object{
 		"mode":   "cnc",
@@ -180,22 +179,4 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 		native[section] = nativeOptions
 	}
 	return artifact(node, "config.yaml", native)
-}
-
-// parseBareIP accepts an IPv4/IPv6 literal (including bracketed IPv6) without
-// a zone identifier or port, allowing shorthand dns-server values like 1.1.1.1.
-func parseBareIP(value string) (netip.Addr, bool) {
-	candidate := value
-	if strings.HasPrefix(candidate, "[") && strings.HasSuffix(candidate, "]") {
-		inner := candidate[1 : len(candidate)-1]
-		if !strings.Contains(inner, ":") {
-			return netip.Addr{}, false
-		}
-		candidate = inner
-	}
-	addr, err := netip.ParseAddr(candidate)
-	if err != nil || addr.Zone() != "" {
-		return netip.Addr{}, false
-	}
-	return addr, true
 }

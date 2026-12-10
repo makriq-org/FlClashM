@@ -34,7 +34,7 @@ rules:
 
 </div>
 
-نودهای داخلی در `proxies` قرار می‌گیرند و با گروه‌ها و قوانین معمول mihomo کار می‌کنند. برنامه آدرس‌ها، پورت‌ها و فایل‌های محلی را تعیین می‌کند. `server` و `port` راه دور NaiveProxy در پروفایل مشخص می‌شوند.
+نودهای داخلی در `proxies` قرار می‌گیرند و با گروه‌ها و قوانین معمول mihomo کار می‌کنند. برنامه آدرس‌ها، پورت‌ها و فایل‌های محلی را تعیین می‌کند. `server` و `port` راه دور NaiveProxy و qWDTT در پروفایل مشخص می‌شوند.
 
 <a id="nodes"></a>
 
@@ -89,7 +89,7 @@ proxies:
 
 </div>
 
-فهرست HTTPS در هر خط یک راهبرد دارد؛ خطوط خالی و خطوط شروع‌شده با `#` نادیده گرفته می‌شوند. `{sni}` پشتیبانی می‌شود. محدودیت دانلود مانند فهرست حل‌کننده‌های پایین است.
+فهرست HTTPS در هر خط یک راهبرد دارد؛ خطوط خالی و خطوط شروع‌شده با `#` نادیده گرفته می‌شوند. جای‌گذاری `{sni}` در `strategies` پشتیبانی می‌شود (در `strategy` دستی ممنوع است — نام میزبان را مستقیم بنویسید). محدودیت دانلود مانند فهرست حل‌کننده‌های پایین است.
 
 <details>
 <summary>پارامترهای ByeDPI</summary>
@@ -136,7 +136,7 @@ proxy-groups:
 | `jitsi` | هرکدام (`datachannel`) | URL یا شناسهٔ اتاق | — |
 | `telemost` | هرکدام (`datachannel`) | URL اتاق | — |
 | `wbstream` | هرکدام (`datachannel`) | URL اتاق | — |
-| `vkcalls` | `vp8channel` یا `videochannel` (`vp8channel`) | `https://vk.ru/call/join/<id>` | لینک ورود تماس VK؛ `provider-token` غیرخالی ممنوع است |
+| `vkcalls` | `vp8channel` یا `videochannel` (`vp8channel`) | `https://vk.ru/call/join/<id>` | لینک ورود تماس VK؛ `provider-token` ممنوع است |
 | `mtslink` | فقط `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | جلسهٔ دائمی MTS Link |
 | `salutejazz` | فقط `datachannel` | `<code>:<password>` | کد و رمز اتاق SaluteJazz |
 | `max` | فقط `datachannel` | `https://max.ru/joincall/<hash>` | `provider-token` الزامی: calls session key یا calls token در MAX |
@@ -157,11 +157,11 @@ proxy-groups:
 | `provider-token` | — | توکن احراز هویت سرویس تماس (برای `max` الزامی، برای `vkcalls` ممنوع) |
 | `room-channel` | — | نام اختیاری کانال داخل اتاق |
 | `transport` | وابسته به `provider` | `datachannel`، `vp8channel`، `seichannel`، `videochannel` |
-| `dns-server` | `system` | `system`، `IP` (پورت 53 به‌طور پیش‌فرض) یا `host:port` |
+| `dns-server` | `system` | `system`، `IP` (پورت 53 به‌طور پیش‌فرض) یا `IP:port` |
 | `always-on` | `false` | اگر `true` باشد، خواب خودکار غیرفعال شده و نود همیشه فعال می‌ماند |
 | `transport-options` | — | گزینه‌های ویدیو/SEI؛ برای `datachannel` ممنوع است |
 
-برای `vp8channel`: مقدار `fps` (30)، `batch-size` (64). برای `seichannel`: `fps` (30)، `batch-size` (64)، `fragment-size` (900)، `ack-timeout` (`2s`). در `videochannel`: `codec` (`qrcode`/`tile`)، `width`، `height`، `fps`، `fragment-size`، `qr-recovery`، `tile-module`، `tile-rs` (پیش‌فرض: `qrcode`، 1920×1080، `qr-recovery: low`؛ برای `tile` اندازهٔ 1080×1080).
+برای `vp8channel`: مقدار `fps` (30)، `batch-size` (64). برای `seichannel`: `fps` (30)، `batch-size` (64)، `fragment-size` (900، بازهٔ 1–60000)، `ack-timeout` (`2s`). در `videochannel`: `codec` (`qrcode`/`tile`)، `width`، `height`، `fps`، `fragment-size` (1–2953 برای `qrcode`)، `qr-recovery`، `tile-module`، `tile-rs` (پیش‌فرض: `qrcode`، 1920×1080، `qr-recovery: low`؛ برای `tile` اندازهٔ 1080×1080).
 
 <div dir="ltr">
 
@@ -221,7 +221,7 @@ proxy-groups:
 |---------|---------|-------|
 | `domains` | الزامی | دامنه‌های واگذارشده به سرور StormDNS |
 | `encryption` | الزامی | `none`، `xor`، `chacha20`، `aes-128-gcm`، `aes-192-gcm`، `aes-256-gcm` |
-| `encryption-key` | الزامی | کلید مشترک؛ باید با سرور یکی باشد |
+| `encryption-key` | الزامی | کلید مشترک؛ باید با سرور یکی باشد (حتی با `encryption: none` توسط StormDNS الزامی است) |
 | `resolvers` | `["system"]` | حل‌کننده‌ها: `system`، IP، `IP:port`، CIDR (تا 65536 نشانی) یا فهرست عمومی `https://` |
 | `preset` | `messenger` | پیش‌تنظیم تکرار و فشرده‌سازی: `messenger` (`lz4`)، `balanced` (`lz4`)، `bulk` (`zstd`) |
 | `startup-mode` | `cached` | `cached` (از کش)، `verified` (از کش با بررسی دوبارهٔ MTU)، `scan` (پویش کامل) |

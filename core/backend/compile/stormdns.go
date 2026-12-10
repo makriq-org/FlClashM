@@ -46,9 +46,9 @@ func (e *ExternalCompiler) buildStormDNS(ctx context.Context, raw Object, node *
 	if !ok {
 		return errors.New("invalid StormDNS encryption")
 	}
-	key := strings.TrimSpace(text(raw["encryption-key"]))
-	if key == "" {
-		return errors.New("StormDNS encryption-key is required")
+	key, err := required(raw, "encryption-key")
+	if err != nil {
+		return errors.New("StormDNS encryption-key must be a nonempty trimmed string")
 	}
 	presets := map[string][4]int{"messenger": {1, 7, 3, 8}, "balanced": {2, 5, 3, 6}, "bulk": {3, 3, 4, 4}}
 	preset := text(raw["preset"])

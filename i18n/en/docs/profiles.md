@@ -28,7 +28,7 @@ rules:
   - MATCH,main
 ```
 
-Built-in nodes belong in `proxies` and work with ordinary mihomo groups and rules. The app assigns local addresses, ports and files. NaiveProxy’s remote `server` and `port` belong in the profile.
+Built-in nodes belong in `proxies` and work with ordinary mihomo groups and rules. The app assigns local addresses, ports and files. Remote `server` and `port` for NaiveProxy and qWDTT belong in the profile.
 
 <a id="nodes"></a>
 
@@ -71,7 +71,7 @@ proxies:
     strategy: "--disorder 1 --auto=torst --tlsrec 1+s"
 ```
 
-HTTPS lists contain one strategy per line; empty lines and lines starting with `#` are ignored. `{sni}` is supported. Download limits match the resolver lists below.
+HTTPS lists contain one strategy per line; empty lines and lines starting with `#` are ignored. `{sni}` substitution is supported in `strategies` (forbidden in manual `strategy` — specify the hostname directly). Download limits match the resolver lists below.
 
 <details>
 <summary>ByeDPI parameters</summary>
@@ -114,7 +114,7 @@ The bundled runtime is the [Ghostlane fork](https://github.com/ghostlane-project
 | `jitsi` | any (`datachannel`) | Room URL or ID | — |
 | `telemost` | any (`datachannel`) | Room URL | — |
 | `wbstream` | any (`datachannel`) | Room URL | — |
-| `vkcalls` | `vp8channel` or `videochannel` (`vp8channel`) | `https://vk.ru/call/join/<id>` | VK call join link; non-empty `provider-token` is forbidden |
+| `vkcalls` | `vp8channel` or `videochannel` (`vp8channel`) | `https://vk.ru/call/join/<id>` | VK call join link; `provider-token` is forbidden |
 | `mtslink` | `vp8channel` only | `https://my.mts-link.ru/j/<owner>/<event>` | Permanent MTS Link meeting |
 | `salutejazz` | `datachannel` only | `<code>:<password>` | SaluteJazz room code and password |
 | `max` | `datachannel` only | `https://max.ru/joincall/<hash>` | Required `provider-token`: MAX calls session key or calls token |
@@ -135,11 +135,11 @@ Unsupported provider/transport combinations are rejected before the process star
 | `provider-token` | — | Call service auth token (required for `max`, forbidden for `vkcalls`) |
 | `room-channel` | — | Optional channel name inside the room |
 | `transport` | depends on `provider` | `datachannel`, `vp8channel`, `seichannel`, `videochannel` |
-| `dns-server` | `system` | `system`, `IP` (port 53 by default), or `host:port` |
+| `dns-server` | `system` | `system`, `IP` (port 53 by default), or `IP:port` |
 | `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
 | `transport-options` | — | Video/SEI transport options; forbidden for `datachannel` |
 
-`vp8channel`: `fps` (30), `batch-size` (64). `seichannel`: `fps` (30), `batch-size` (64), `fragment-size` (900), `ack-timeout` (`2s`). `videochannel`: `codec` (`qrcode`/`tile`), `width`, `height`, `fps`, `fragment-size`, `qr-recovery`, `tile-module`, `tile-rs` (defaults: `qrcode`, 1920×1080, `qr-recovery: low`; `tile` uses 1080×1080).
+`vp8channel`: `fps` (30), `batch-size` (64). `seichannel`: `fps` (30), `batch-size` (64), `fragment-size` (900, 1–60000), `ack-timeout` (`2s`). `videochannel`: `codec` (`qrcode`/`tile`), `width`, `height`, `fps`, `fragment-size` (1–2953 for `qrcode`), `qr-recovery`, `tile-module`, `tile-rs` (defaults: `qrcode`, 1920×1080, `qr-recovery: low`; `tile` uses 1080×1080).
 
 ```yaml
 proxies:
@@ -191,7 +191,7 @@ proxy-groups:
 |-----------|---------|-------------|
 | `domains` | required | Domains delegated to the StormDNS server |
 | `encryption` | required | `none`, `xor`, `chacha20`, `aes-128-gcm`, `aes-192-gcm`, `aes-256-gcm` |
-| `encryption-key` | required | Shared key; must match the server |
+| `encryption-key` | required | Shared key; must match the server (required by StormDNS even with `encryption: none`) |
 | `resolvers` | `["system"]` | Resolvers: `system`, IP, `IP:port`, CIDR (up to 65536 addresses), or public `https://` list |
 | `preset` | `messenger` | Duplication and compression preset: `messenger` (`lz4`), `balanced` (`lz4`), `bulk` (`zstd`) |
 | `startup-mode` | `cached` | `cached` (from cache), `verified` (from cache with MTU re-check), `scan` (full scan) |

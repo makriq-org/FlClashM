@@ -362,7 +362,7 @@ func TestGhostlaneProviders(t *testing.T) {
 func TestVKCallsRejectsProviderToken(t *testing.T) {
 	for _, transport := range []string{"vp8channel", "videochannel"} {
 		t.Run(transport, func(t *testing.T) {
-			for _, token := range []string{"test-token", " "} {
+			for _, token := range []string{"test-token", " ", ""} {
 				config := mustProfile(t, `proxies: [{name: VK, type: olcrtc, provider: vkcalls,
 room: 'https://vk.ru/call/join/example', encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}]`)
 				raw := object(list(config["proxies"])[0])
@@ -389,6 +389,12 @@ func TestExternalSecurityAndRemovedFieldsValidation(t *testing.T) {
 		"byedpi legacy args":          `{name: B, type: byedpi, args: '-d1'}`,
 		"byedpi strategy+strategies":  `{name: B, type: byedpi, strategy: '-d1', strategies: ['-d2']}`,
 		"byedpi strategy+test-urls":   `{name: B, type: byedpi, strategy: '-d1', test-urls: ['https://example.com']}`,
+		"byedpi manual sni token":     `{name: B, type: byedpi, strategy: '-n {sni} -d1'}`,
+		"byedpi empty test-urls":      `{name: B, type: byedpi, test-urls: []}`,
+		"byedpi empty sni":            `{name: B, type: byedpi, sni: ''}`,
+		"byedpi untrimmed sni":        `{name: B, type: byedpi, sni: ' google.com '}`,
+		"byedpi empty test-dns":       `{name: B, type: byedpi, test-dns: ''}`,
+		"byedpi untrimmed test-dns":   `{name: B, type: byedpi, test-dns: ' system '}`,
 		"byedpi strategy-test":        `{name: B, type: byedpi, strategy-test: {sni: google.com}}`,
 		"byedpi strategy-selection":   `{name: B, type: byedpi, strategy-selection: {retry-after: 5m}}`,
 		"byedpi connectivity-check":   `{name: B, type: byedpi, connectivity-check: {required: false}}`,
@@ -397,6 +403,14 @@ func TestExternalSecurityAndRemovedFieldsValidation(t *testing.T) {
 		"olcrtc activation":           `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', activation: auto}`,
 		"olcrtc connectivity-check":   `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', connectivity-check: {required: false}}`,
 		"olcrtc legacy mode cnc":      `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', mode: cnc}`,
+		"olcrtc listen":               `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', listen: '127.0.0.1:1080'}`,
+		"olcrtc socks":                `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', socks: {host: '127.0.0.1', port: 1080}}`,
+		"olcrtc hostname dns":         `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: 'dns.google:53'}`,
+		"olcrtc empty dns":            `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: ''}`,
+		"olcrtc untrimmed dns":        `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: ' 1.1.1.1 '}`,
+		"olcrtc empty room-channel":   `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', room-channel: ''}`,
+		"olcrtc empty provider-token": `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', provider-token: ''}`,
+		"olcrtc qr fragment too big":  `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', transport: videochannel, transport-options: {fragment-size: 2954}}`,
 		"olcrtc legacy auth section":  `{name: O, type: olcrtc, auth: {provider: jitsi}, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}`,
 		"olcrtc bitrate":              `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', transport: videochannel, transport-options: {bitrate: '2M'}}`,
 		"olcrtc liveness":             `{name: O, type: olcrtc, provider: jitsi, room: r, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', liveness: {interval: 10s}}`,
@@ -412,6 +426,8 @@ func TestExternalSecurityAndRemovedFieldsValidation(t *testing.T) {
 		"stormdns resolver-policy":    `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, resolver-policy: {refresh: 1h}}`,
 		"stormdns startup block":      `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, startup: {mode: cached}}`,
 		"stormdns oversized cidr":     `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, resolvers: [10.0.0.0/8]}`,
+		"stormdns empty resolvers":    `{name: S, type: stormdns, domains: [example.com], encryption: none, encryption-key: k, resolvers: []}`,
+		"stormdns untrimmed key":      `{name: S, type: stormdns, domains: [example.com], encryption: chacha20, encryption-key: ' secret '}`,
 		"qwdtt activation":            `{name: Q, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, activation: always}`,
 		"qwdtt connectivity-check":    `{name: Q, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, connectivity-check: {required: false}}`,
 	}
@@ -581,6 +597,22 @@ func TestByeDPIFlatAutoOptionsAndFallback(t *testing.T) {
 			_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/olcrtc/"+nodes[0].ID+"/config.yaml"]), &native)
 			if got := object(native["net"])["dns"]; got != tc.want {
 				t.Fatalf("olcrtc dns %s -> %v, want %s", tc.input, got, tc.want)
+			}
+		}
+	})
+	t.Run("olcrtc accepts max QR fragment-size 2953", func(t *testing.T) {
+		config := mustProfile(t, `proxies: [{name: Olc, type: olcrtc, provider: jitsi, room: r, encryption-key: '`+strings.Repeat("a", 64)+`', transport: videochannel, transport-options: {fragment-size: 2953}}]`)
+		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+		if err != nil || len(nodes) != 1 {
+			t.Fatalf("compile olcrtc max qr fragment-size: nodes=%d err=%v", len(nodes), err)
+		}
+	})
+	t.Run("olcrtc forbidden fields report forbidden reason", func(t *testing.T) {
+		for _, field := range []string{`listen: '127.0.0.1:1080'`, `socks: {}`, `mode: cnc`} {
+			config := mustProfile(t, `proxies: [{name: Olc, type: olcrtc, provider: jitsi, room: r, encryption-key: '`+strings.Repeat("a", 64)+`', `+field+`}]`)
+			_, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+			if err == nil || !strings.Contains(err.Error(), "is forbidden") {
+				t.Fatalf("olcrtc %s -> %v, want forbidden error", field, err)
 			}
 		}
 	})

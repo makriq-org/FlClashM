@@ -10,7 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -220,4 +223,51 @@ func artifact(node *Node, name string, value any) error {
 	}
 	node.Files["built-in-proxies/"+node.Type+"/"+node.ID+"/"+name] = string(raw)
 	return nil
+}
+
+// parseBootstrapDNS validates and normalizes the shared `dns-server` field
+// used by OlcRTC and qWDTT: omitted -> "system", explicit value -> "system",
+// bare IP (port 53), or IP:port. Explicit empty or untrimmed strings are rejected.
+func parseBootstrapDNS(raw Object) (string, error) {
+	if _, present := raw["dns-server"]; !present {
+		return "system", nil
+	}
+	dns, err := required(raw, "dns-server")
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(dns, "system") {
+		return "system", nil
+	}
+	if addr, ok := parseBareIP(dns); ok {
+		return net.JoinHostPort(addr.String(), "53"), nil
+	}
+	host, portText, splitErr := net.SplitHostPort(dns)
+	port, portErr := strconv.Atoi(portText)
+	if splitErr != nil || portErr != nil || host == "" || port < 1 || port > 65535 {
+		return "", errors.New("dns-server must be IP, IP:port, or system")
+	}
+	addr, parseErr := netip.ParseAddr(strings.Trim(host, "[]"))
+	if parseErr != nil || addr.Zone() != "" {
+		return "", errors.New("dns-server host must be an IP address")
+	}
+	return net.JoinHostPort(addr.String(), strconv.Itoa(port)), nil
+}
+
+// parseBareIP accepts an IPv4/IPv6 literal (including bracketed IPv6) without
+// a zone identifier or port, allowing shorthand dns-server values like 1.1.1.1.
+func parseBareIP(value string) (netip.Addr, bool) {
+	candidate := value
+	if strings.HasPrefix(candidate, "[") && strings.HasSuffix(candidate, "]") {
+		inner := candidate[1 : len(candidate)-1]
+		if !strings.Contains(inner, ":") {
+			return netip.Addr{}, false
+		}
+		candidate = inner
+	}
+	addr, err := netip.ParseAddr(candidate)
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return addr, true
 }

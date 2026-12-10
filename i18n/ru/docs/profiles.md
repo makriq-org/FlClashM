@@ -28,7 +28,7 @@ rules:
   - MATCH,main
 ```
 
-Встроенные узлы задаются в `proxies` и участвуют в обычных группах и правилах mihomo. Локальные адреса, порты и файлы назначает приложение. Удалённые `server` и `port` NaiveProxy задаются в профиле.
+Встроенные узлы задаются в `proxies` и участвуют в обычных группах и правилах mihomo. Локальные адреса, порты и файлы назначает приложение. Удалённые `server` и `port` NaiveProxy и qWDTT задаются в профиле.
 
 <a id="nodes"></a>
 
@@ -71,7 +71,7 @@ proxies:
     strategy: "--disorder 1 --auto=torst --tlsrec 1+s"
 ```
 
-HTTPS-список содержит одну стратегию на строку; пустые строки и строки с `#` пропускаются. Поддерживается `{sni}`. Ограничения загрузки такие же, как у списков резольверов ниже.
+HTTPS-список содержит одну стратегию на строку; пустые строки и строки с `#` пропускаются. В `strategies` поддерживается подстановка `{sni}` (в ручной `strategy` она запрещена — указывайте домен напрямую). Ограничения загрузки такие же, как у списков резольверов ниже.
 
 <details>
 <summary>Параметры ByeDPI</summary>
@@ -114,7 +114,7 @@ proxy-groups:
 | `jitsi` | любой (`datachannel`) | URL или ID комнаты | — |
 | `telemost` | любой (`datachannel`) | URL комнаты | — |
 | `wbstream` | любой (`datachannel`) | URL комнаты | — |
-| `vkcalls` | `vp8channel` или `videochannel` (`vp8channel`) | `https://vk.ru/call/join/<id>` | Ссылка входа в звонок VK; непустой `provider-token` запрещён |
+| `vkcalls` | `vp8channel` или `videochannel` (`vp8channel`) | `https://vk.ru/call/join/<id>` | Ссылка входа в звонок VK; `provider-token` запрещён |
 | `mtslink` | только `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | Постоянная встреча МТС Линк |
 | `salutejazz` | только `datachannel` | `<code>:<password>` | Код и пароль комнаты SaluteJazz |
 | `max` | только `datachannel` | `https://max.ru/joincall/<hash>` | Обязателен `provider-token`: calls session key или calls token MAX |
@@ -135,11 +135,11 @@ proxy-groups:
 | `provider-token` | — | Токен сервиса звонков (обязателен для `max`, запрещён для `vkcalls`) |
 | `room-channel` | — | Необязательное имя канала внутри комнаты |
 | `transport` | зависит от `provider` | `datachannel`, `vp8channel`, `seichannel`, `videochannel` |
-| `dns-server` | `system` | `system`, `IP` (порт 53 по умолчанию) или `host:port` |
+| `dns-server` | `system` | `system`, `IP` (порт 53 по умолчанию) или `IP:port` |
 | `always-on` | `false` | Если `true` — отключить автосон и держать узел запущенным всегда |
 | `transport-options` | — | Параметры видео/SEI-транспорта; для `datachannel` секция запрещена |
 
-Для `vp8channel`: `fps` (30), `batch-size` (64). Для `seichannel`: `fps` (30), `batch-size` (64), `fragment-size` (900), `ack-timeout` (`2s`). Для `videochannel`: `codec` (`qrcode`/`tile`), `width`, `height`, `fps`, `fragment-size`, `qr-recovery`, `tile-module`, `tile-rs` (по умолчанию `qrcode`, 1920×1080, `qr-recovery: low`; для `tile` — 1080×1080).
+Для `vp8channel`: `fps` (30), `batch-size` (64). Для `seichannel`: `fps` (30), `batch-size` (64), `fragment-size` (900, 1–60000), `ack-timeout` (`2s`). Для `videochannel`: `codec` (`qrcode`/`tile`), `width`, `height`, `fps`, `fragment-size` (1–2953 для `qrcode`), `qr-recovery`, `tile-module`, `tile-rs` (по умолчанию `qrcode`, 1920×1080, `qr-recovery: low`; для `tile` — 1080×1080).
 
 ```yaml
 proxies:
@@ -191,7 +191,7 @@ proxy-groups:
 |----------|--------------|----------|
 | `domains` | обязателен | Домены, делегированные на сервер StormDNS |
 | `encryption` | обязателен | `none`, `xor`, `chacha20`, `aes-128-gcm`, `aes-192-gcm`, `aes-256-gcm` |
-| `encryption-key` | обязателен | Общий ключ; должен совпадать с серверным |
+| `encryption-key` | обязателен | Общий ключ; должен совпадать с серверным (требуется StormDNS даже при `encryption: none`) |
 | `resolvers` | `["system"]` | Резольверы: `system`, IP, `IP:port`, CIDR (до 65536 адресов) или публичный `https://` список |
 | `preset` | `messenger` | Режим дублирования и сжатия: `messenger` (`lz4`), `balanced` (`lz4`), `bulk` (`zstd`) |
 | `startup-mode` | `cached` | `cached` (из кэша), `verified` (из кэша с перепроверкой MTU), `scan` (полное сканирование) |

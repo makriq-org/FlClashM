@@ -284,7 +284,9 @@ func (a *ProcessAdapter) Start(ctx context.Context, launch backend.NodeLaunch) e
 			}
 			strategy = native.Args
 		}
-		strategy = strings.ReplaceAll(strategy, "{sni}", launch.SNI)
+		if launch.SNI != "" {
+			strategy = strings.ReplaceAll(strategy, "{sni}", launch.SNI)
+		}
 		argv, e := compile.CLIArguments(strategy, "args")
 		if e != nil {
 			return e
