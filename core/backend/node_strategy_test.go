@@ -18,6 +18,7 @@ type smartByeDPIHost struct {
 	probedOrder     []string
 	stopErrors      map[string]error
 	probeBlock      map[string]bool
+	probeStarted    chan struct{}
 	preResolved     int
 	recentStrategy  string
 	scope           string
@@ -91,7 +92,14 @@ func (h *smartByeDPIHost) Probe(ctx context.Context, probe NodeProbe) (bool, err
 	strat := found.Strategy
 	h.probedOrder = append(h.probedOrder, strat)
 	if h.probeBlock[strat] {
+		started := h.probeStarted
 		h.mu.Unlock()
+		if started != nil {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
 		<-ctx.Done()
 		return false, ctx.Err()
 	}
@@ -722,5 +730,144 @@ func TestByeDPIProbeBatchPropagatesStopErrorOnTimeoutAndPreservesCooldownWithinS
 	}
 	if !n.lastReactiveRecheckAt.IsZero() {
 		t.Fatalf("cross-scope selectForeground kept old reactive cooldown: %v", n.lastReactiveRecheckAt)
+	}
+}
+
+type testStrategyPlatformEngine struct{ testDemandPlatformEngine }
+
+func (testStrategyPlatformEngine) Command(context.Context, EngineCommand) error { return nil }
+
+func TestByeDPINetworkEventPreemptsLongStrategyProbe(t *testing.T) {
+	mechanism := newSmartByeDPIHost()
+	mechanism.probeStarted = make(chan struct{}, 1)
+	u := "https://yt.example/"
+	mechanism.directResults[u] = false
+	mechanism.probeBlock["-slow"] = true
+
+	h := newHost()
+	b, err := Open(newStore(t), h, testStrategyPlatformEngine{testDemandPlatformEngine{hostEngine{h}}}, nil, hostPlatform{h}, NodeOptions{
+		Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host", Now: mechanism.now, ManualTicks: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+
+	opt := autoOptions{
+		Strategies: []string{"-slow", "-fast"},
+		Fallback:   "-slow",
+	}
+	opt.Test.URLs = []string{u}
+	opt.Test.Timeout = 30
+	opt.Selection.Concurrency = 1
+	node := makeByeDPINode(opt)
+
+	run(t, b, "connect", "connect", nodeInput(node))
+	// Establish initial network sequence so the subsequent network switch triggers node refresh.
+	if err := b.runSystemCommand(context.Background(), "net-init", EngineCommand{
+		Method: "platform.event",
+		Params: mustMarshalEvent(PlatformEvent{Sequence: 1, Kind: "network", Scope: "network-a", NetworkHandle: 1, Available: true, Validated: true}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileDone := make(chan error, 1)
+	go func() {
+		reconcileDone <- b.ReconcileNodes(context.Background())
+	}()
+
+	select {
+	case <-mechanism.probeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("strategy probe did not start")
+	}
+
+	// Switch to network-b while the 30s probe is blocked; network event must preempt it promptly.
+	mechanism.mu.Lock()
+	mechanism.scope = "network-b"
+	delete(mechanism.probeBlock, "-slow")
+	mechanism.strategyResults["-fast"] = map[string]bool{u: true}
+	mechanism.mu.Unlock()
+
+	netCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := b.runSystemCommand(netCtx, "net-switch", EngineCommand{
+		Method: "platform.event",
+		Params: mustMarshalEvent(PlatformEvent{Sequence: 2, Kind: "network", Scope: "network-b", NetworkHandle: 2, Available: true, Validated: true}),
+	}); err != nil {
+		t.Fatalf("network event blocked behind long strategy probe: %v", err)
+	}
+	select {
+	case err := <-reconcileDone:
+		if err != nil {
+			t.Fatalf("preempted ReconcileNodes returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("preempted ReconcileNodes did not finish promptly")
+	}
+	n := b.coordinator.nodes[node.ID]
+	if n.scope != "network-b" || !n.pending || n.selectionFailures != 0 {
+		t.Fatalf("expected clean reset for network-b after preemption: scope=%q pending=%v failures=%d", n.scope, n.pending, n.selectionFailures)
+	}
+}
+
+func TestByeDPIReactiveRecheckRespectsScheduledConfirmDelay(t *testing.T) {
+	mechanism := newSmartByeDPIHost()
+	u := "https://yt.example/"
+	mechanism.directResults[u] = false
+	mechanism.strategyResults["-s1"] = map[string]bool{u: true}
+	mechanism.strategyResults["-s2"] = map[string]bool{u: true}
+
+	b, _ := openSmartByeDPI(t, mechanism)
+	opt := autoOptions{
+		Strategies: []string{"-s1", "-s2"},
+		Fallback:   "-s1",
+	}
+	opt.Test.URLs = []string{u}
+	opt.Selection.Concurrency = 1
+	opt.Cache.Recheck = 3600
+	opt.Cache.Failures = 2
+	node := makeByeDPINode(opt)
+
+	run(t, b, "connect", "connect", nodeInput(node))
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.advance(time.Second)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scheduled recheck #1 fails -> LastFailureAt recorded, lastReactiveRecheckAt still zero.
+	mechanism.mu.Lock()
+	mechanism.strategyResults["-s1"][u] = false
+	g := mechanism.graph.Groups["Auto"]
+	g.Alive["Bye"] = false
+	mechanism.graph.Groups["Auto"] = g
+	mechanism.mu.Unlock()
+
+	mechanism.advance(time.Hour + time.Second)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.mu.Lock()
+	afterScheduledFail := mechanism.caches[node.ID+"network-a"]
+	probesAfterFail1 := mechanism.probes
+	mechanism.mu.Unlock()
+	if afterScheduledFail.Failures != 1 {
+		t.Fatalf("expected scheduled failure #1, got %+v", afterScheduledFail)
+	}
+
+	// 10s later, mihomo still reports Bye dead: reactive branch must NOT bypass the 90s confirm delay.
+	mechanism.advance(10 * time.Second)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.mu.Lock()
+	probesDuringDelay := mechanism.probes
+	cacheDuringDelay := mechanism.caches[node.ID+"network-a"]
+	mechanism.mu.Unlock()
+	if probesDuringDelay != probesAfterFail1 || cacheDuringDelay.Failures != 1 {
+		t.Fatalf("reactive recheck bypassed 90s confirm delay: probes %d->%d cache=%+v", probesAfterFail1, probesDuringDelay, cacheDuringDelay)
 	}
 }

@@ -104,26 +104,27 @@ type runtimeCoordinator struct {
 	// Guarded by the command lock.
 	residentDigest string
 	// nodesDigest names the plan of the last completed node preparation.
-	nodesDigest    string
-	nodeMutation   *execution
-	instanceID     string
-	commands       sync.Mutex
-	mu             sync.Mutex
-	compiler       Compiler
-	engine         EngineAdapter
-	transports     TransportAdapter
-	platform       PlatformAdapter
-	store          Store
-	document       Document
-	observed       Observation
-	startedAt      int64
-	epoch          uint64
-	closed         bool
-	active         *execution
-	executions     map[string]*execution
-	subscribers    map[uint64]chan Event
-	subscriberID   uint64
-	cleanupTimeout time.Duration
+	nodesDigest          string
+	nodeMutation         *execution
+	networkEventsPending int
+	instanceID           string
+	commands             sync.Mutex
+	mu                   sync.Mutex
+	compiler             Compiler
+	engine               EngineAdapter
+	transports           TransportAdapter
+	platform             PlatformAdapter
+	store                Store
+	document             Document
+	observed             Observation
+	startedAt            int64
+	epoch                uint64
+	closed               bool
+	active               *execution
+	executions           map[string]*execution
+	subscribers          map[uint64]chan Event
+	subscriberID         uint64
+	cleanupTimeout       time.Duration
 }
 
 type Backend struct{ coordinator *runtimeCoordinator }

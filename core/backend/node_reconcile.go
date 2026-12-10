@@ -130,6 +130,7 @@ func (b *Backend) ReconcileNodes(ctx context.Context) error {
 					c.preparePriorityCandidates(ctx, node, node.cache.Fingerprint, node.scope, "")
 				}
 			} else if node.observed == "running" && node.cache.Verified && !node.recheck &&
+				(node.cache.LastFailureAt.IsZero() || now.Sub(node.cache.LastFailureAt) >= recheckConfirmDelay) &&
 				now.Sub(node.cache.CheckedAt) >= reactiveRecheckGrace &&
 				(node.lastReactiveRecheckAt.IsZero() || now.Sub(node.lastReactiveRecheckAt) >= reactiveRecheckCooldown) &&
 				c.nodeOptions.Inspection != nil {
@@ -154,11 +155,19 @@ func (b *Backend) ReconcileNodes(ctx context.Context) error {
 			}
 		}
 		if node.pending {
+			var preempted bool
 			if err := c.nodeOperation(ctx, node.plan.ID, "node.strategy", func(operation context.Context) error {
-				return c.continueSelection(operation, node, generation)
+				err := c.continueSelection(operation, node, generation)
+				preempted = operation.Err() != nil && ctx.Err() == nil
+				return err
 			}); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
+				}
+				if preempted || errors.Is(err, ErrSuperseded) {
+					// Yield c.commands immediately to a waiting network event
+					// without penalizing strategy selection with failure backoff.
+					return nil
 				}
 				// Back off after a transient selection error instead of
 				// permanently disabling background strategy selection.

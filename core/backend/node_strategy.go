@@ -677,6 +677,12 @@ func (c *runtimeCoordinator) continueSelection(ctx context.Context, node *nodeRu
 	selected, bestPartial, bestScore, err := c.probeBatch(probeCtx, node, batch)
 	cancel()
 	if ctx.Err() != nil {
+		for _, s := range batch {
+			delete(node.testedStrategies, s)
+		}
+		if end == node.nextStrategy {
+			node.priorityCandidates = append(append([]string(nil), batch...), node.priorityCandidates...)
+		}
 		return ctx.Err()
 	}
 	if bestPartial != "" && (node.bestPartialStrategy == "" || bestScore.betterPartialThan(node.bestPartialScore)) {

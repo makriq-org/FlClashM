@@ -21,7 +21,7 @@ func (c *runtimeCoordinator) nodeOperation(ctx context.Context, nodeID, method s
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c.mu.Lock()
-	if c.closed || c.active != nil || !c.document.Desired.Running {
+	if c.closed || c.active != nil || !c.document.Desired.Running || (method == "node.strategy" && c.networkEventsPending > 0) {
 		c.mu.Unlock()
 		return ErrSuperseded
 	}
