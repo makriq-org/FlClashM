@@ -207,3 +207,51 @@ func (s *CacheStore) Write(ctx context.Context, id, scope string, value backend.
 	}
 	return nil
 }
+
+// RecentVerified returns the most recently checked non-partial verified
+// strategy from another network scope matching id, fingerprint, and revision.
+func (s *CacheStore) RecentVerified(ctx context.Context, id, fingerprint, excludeScope string, revision int) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	samplePath, err := s.path(id, "default")
+	if err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(filepath.Dir(samplePath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	bestStrategy := ""
+	var bestTime time.Time
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		scope, ok := strings.CutPrefix(entry.Name(), "strategy-cache-")
+		if !ok {
+			continue
+		}
+		scope, ok = strings.CutSuffix(scope, ".json")
+		if !ok || !scopeName.MatchString(scope) || scope == excludeScope {
+			continue
+		}
+		cached, err := s.read(filepath.Join(filepath.Dir(samplePath), entry.Name()))
+		if err != nil {
+			continue
+		}
+		if !cached.Verified || cached.Partial || cached.Fingerprint != fingerprint || cached.SelectionRevision != revision || cached.Strategy == "" {
+			continue
+		}
+		if bestStrategy == "" || cached.CheckedAt.After(bestTime) {
+			bestStrategy = cached.Strategy
+			bestTime = cached.CheckedAt
+		}
+	}
+	return bestStrategy, nil
+}
