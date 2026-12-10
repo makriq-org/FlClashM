@@ -548,8 +548,14 @@ func TestByeDPIFlatAutoOptionsAndFallback(t *testing.T) {
 			t.Fatalf("unexpected defaults: %#v", native)
 		}
 		testCfg := object(native["strategyTest"])
-		if testCfg["sni"] != "google.com" || testCfg["resolver"] != "https://1.1.1.1/dns-query" {
+		if testCfg["sni"] != "google.com" || testCfg["resolver"] != DefaultByeDPIDoHResolvers[0] || testCfg["concurrency"] != float64(16) {
 			t.Fatalf("unexpected strategyTest: %#v", testCfg)
+		}
+		if gotResolvers := list(testCfg["resolvers"]); len(gotResolvers) != len(DefaultByeDPIDoHResolvers) {
+			t.Fatalf("unexpected default resolvers: %#v", gotResolvers)
+		}
+		if gotURLs := list(testCfg["urls"]); len(gotURLs) != 32 {
+			t.Fatalf("default youtube+googlevideo presets expanded to %d URLs, want 32", len(gotURLs))
 		}
 		sel := object(native["selection"])
 		if sel["foreground-timeout"] != float64(0) || sel["background"] != true {
@@ -576,10 +582,175 @@ func TestByeDPIFlatAutoOptionsAndFallback(t *testing.T) {
 		for _, source := range []string{
 			`proxies: [{name: Bye, type: byedpi, dns-server: system}]`,
 			`proxies: [{name: Bye, type: byedpi, strategy: '-d1', test-dns: system}]`,
+			`proxies: [{name: Bye, type: byedpi, test-urls: ['builtin:unknown']}]`,
+			`proxies: [{name: Bye, type: byedpi, test-dns: []}]`,
 		} {
 			if _, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, source), defaults()); err == nil {
 				t.Fatalf("invalid byedpi config accepted: %s", source)
 			}
+		}
+	})
+	t.Run("byedpi presets combine and profile DoH precedes built-in DoH", func(t *testing.T) {
+		for _, preset := range []string{"youtube", "googlevideo", "discord", "social", "telegram", "cloudflare", "general"} {
+			cfg := mustProfile(t, `proxies: [{name: Bye, type: byedpi, test-urls: ['builtin:`+preset+`']}]`)
+			nodes, err := (&ExternalCompiler{}).Compile(context.Background(), cfg, defaults())
+			if err != nil || len(nodes) != 1 {
+				t.Fatalf("preset %s failed: nodes=%d err=%v", preset, len(nodes), err)
+			}
+			var native Object
+			_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/byedpi/"+nodes[0].ID+"/config.json"]), &native)
+			if len(list(object(native["strategyTest"])["urls"])) == 0 {
+				t.Fatalf("preset %s expanded to empty URLs", preset)
+			}
+		}
+		cfg := mustProfile(t, `
+dns:
+  enable: true
+  nameserver:
+    - https://dns.quad9.net/dns-query
+    - https://1.1.1.1/dns-query#PROXY
+    - tls://8.8.8.8
+    - system://
+  fallback:
+    - https://1.1.1.1/dns-query
+proxies:
+  - name: Bye
+    type: byedpi
+    test-urls:
+      - builtin:cloudflare
+      - https://example.com/custom
+`)
+		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), cfg, defaults())
+		if err != nil || len(nodes) != 1 {
+			t.Fatalf("compile profile DoH byedpi: %v", err)
+		}
+		var native Object
+		_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/byedpi/"+nodes[0].ID+"/config.json"]), &native)
+		testCfg := object(native["strategyTest"])
+		urls := list(testCfg["urls"])
+		if len(urls) != 5 || urls[len(urls)-1] != "https://example.com/custom" {
+			t.Fatalf("unexpected combined test-urls: %#v", urls)
+		}
+		wantResolvers := []any{
+			"https://dns.quad9.net/dns-query",
+			"https://1.1.1.1/dns-query",
+			"https://9.9.9.9/dns-query",
+			"https://8.8.8.8/dns-query",
+		}
+		if !reflect.DeepEqual(list(testCfg["resolvers"]), wantResolvers) {
+			t.Fatalf("resolvers = %#v, want %#v", testCfg["resolvers"], wantResolvers)
+		}
+	})
+	t.Run("byedpi explicit test-dns list appends built-in fallbacks without duplicates", func(t *testing.T) {
+		cfg := mustProfile(t, `proxies: [{name: Bye, type: byedpi, test-dns: ['https://dns.adguard-dns.com/dns-query', 'https://1.1.1.1/dns-query']}]`)
+		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), cfg, defaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var native Object
+		_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/byedpi/"+nodes[0].ID+"/config.json"]), &native)
+		want := []any{
+			"https://dns.adguard-dns.com/dns-query",
+			"https://1.1.1.1/dns-query",
+			"https://9.9.9.9/dns-query",
+			"https://8.8.8.8/dns-query",
+		}
+		if got := list(object(native["strategyTest"])["resolvers"]); !reflect.DeepEqual(got, want) {
+			t.Fatalf("resolvers = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("byedpi full Compiler.Compile ignores default_patch Chinese DoH when profile omits dns", func(t *testing.T) {
+		c := Compiler{
+			Capabilities: Capabilities{Platform: "android", HomeDir: t.TempDir(), ProfilesDir: t.TempDir()},
+			Nodes:        &ExternalCompiler{},
+			Validate:     func(context.Context, Object) error { return nil },
+		}
+		raw, _ := json.Marshal(Input{
+			Version:  1,
+			Profile:  &RawProfile{ID: "p", Text: "proxies:\n  - {name: Bye, type: byedpi}\nrules: [MATCH, Bye]\n"},
+			Settings: Object{},
+		})
+		res, err := c.prepare(context.Background(), raw)
+		if err != nil || len(res.Nodes) != 1 {
+			t.Fatalf("prepare failed: %v", err)
+		}
+		var native Object
+		_ = json.Unmarshal([]byte(res.Nodes[0].Files["built-in-proxies/byedpi/"+res.Nodes[0].ID+"/config.json"]), &native)
+		want := []any{"https://9.9.9.9/dns-query", "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"}
+		if got := list(object(native["strategyTest"])["resolvers"]); !reflect.DeepEqual(got, want) {
+			t.Fatalf("default_patch DoH leaked into byedpi resolvers: %#v", got)
+		}
+	})
+	t.Run("byedpi trims test-urls and aligns effectiveUserDoH with DNS overrides", func(t *testing.T) {
+		c := Compiler{
+			Capabilities: Capabilities{Platform: "android", HomeDir: t.TempDir(), ProfilesDir: t.TempDir()},
+			Nodes:        &ExternalCompiler{},
+			Validate:     func(context.Context, Object) error { return nil },
+		}
+		profileText := "dns:\n  enable: true\n  nameserver: [https://dns.quad9.net/dns-query]\n  fallback: [https://dns.adguard-dns.com/dns-query]\nproxies:\n  - name: Bye\n    type: byedpi\n    test-urls: [' https://example.com/ ', ' builtin:cloudflare ']\nrules: [MATCH, Bye]\n"
+
+		// overrideDns=true with only nameserver must NOT inherit profile fallback.
+		rawOverride, _ := json.Marshal(Input{
+			Version: 1,
+			Profile: &RawProfile{ID: "p1", Text: profileText},
+			Settings: Object{
+				"overrideDns": true,
+				"patchClashConfig": Object{
+					"dns": Object{
+						"nameserver": []any{"https://cloudflare-dns.com/dns-query"},
+					},
+				},
+			},
+		})
+		res1, err := c.prepare(context.Background(), rawOverride)
+		if err != nil || len(res1.Nodes) != 1 {
+			t.Fatalf("prepare overrideDns failed: %v", err)
+		}
+		var native1 Object
+		_ = json.Unmarshal([]byte(res1.Nodes[0].Files["built-in-proxies/byedpi/"+res1.Nodes[0].ID+"/config.json"]), &native1)
+		want1 := []any{
+			"https://cloudflare-dns.com/dns-query",
+			"https://9.9.9.9/dns-query",
+			"https://1.1.1.1/dns-query",
+			"https://8.8.8.8/dns-query",
+		}
+		if got := list(object(native1["strategyTest"])["resolvers"]); !reflect.DeepEqual(got, want1) {
+			t.Fatalf("overrideDns leaked profile fallback: got %#v, want %#v", got, want1)
+		}
+		if gotURLs := list(object(native1["strategyTest"])["urls"]); len(gotURLs) != 5 || gotURLs[0] != "https://example.com/" {
+			t.Fatalf("trimmed test-urls failed: %#v", gotURLs)
+		}
+
+		// Key-based override with empty nameserver must preserve profile nameserver (matching selectedOverrides).
+		rawKeyOverride, _ := json.Marshal(Input{
+			Version: 1,
+			Profile: &RawProfile{
+				ID:   "p2",
+				Text: profileText,
+				Metadata: Object{
+					"overrides": Object{
+						"dns-override-keys": []any{"nameserver"},
+						"dns":               Object{"nameserver": []any{}},
+					},
+				},
+			},
+			Settings: Object{},
+		})
+		res2, err := c.prepare(context.Background(), rawKeyOverride)
+		if err != nil || len(res2.Nodes) != 1 {
+			t.Fatalf("prepare empty nameserver override failed: %v", err)
+		}
+		var native2 Object
+		_ = json.Unmarshal([]byte(res2.Nodes[0].Files["built-in-proxies/byedpi/"+res2.Nodes[0].ID+"/config.json"]), &native2)
+		want2 := []any{
+			"https://dns.quad9.net/dns-query",
+			"https://dns.adguard-dns.com/dns-query",
+			"https://9.9.9.9/dns-query",
+			"https://1.1.1.1/dns-query",
+			"https://8.8.8.8/dns-query",
+		}
+		if got := list(object(native2["strategyTest"])["resolvers"]); !reflect.DeepEqual(got, want2) {
+			t.Fatalf("empty nameserver override dropped profile DoH: got %#v, want %#v", got, want2)
 		}
 	})
 	t.Run("olcrtc accepts bare IPv4 and IPv6 dns-server with default port 53", func(t *testing.T) {

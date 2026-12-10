@@ -430,6 +430,7 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 			}
 		}
 		c.publishNodes()
+		c.signalNodeLoop()
 	}
 	if probe {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
