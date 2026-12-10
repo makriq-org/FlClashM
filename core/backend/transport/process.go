@@ -497,6 +497,20 @@ func (a *ProcessAdapter) Probe(ctx context.Context, probe backend.NodeProbe) (bo
 	return true, nil
 }
 
+func (a *ProcessAdapter) PreResolve(ctx context.Context, urls []string, resolvers []string) {
+	if a.Prober == nil {
+		return
+	}
+	a.Prober.PreResolve(ctx, urls, resolvers)
+}
+
+func (a *ProcessAdapter) ProbeDirect(ctx context.Context, probe backend.NodeProbe) (bool, error) {
+	if a.Prober == nil {
+		return false, errors.New("host probe mechanism is unavailable")
+	}
+	return a.Prober.ProbeDirect(ctx, probe)
+}
+
 // watchProcess pins readiness and protocol writes to the same launch, even
 // when a node is restarted on the same endpoint during a probe.
 func (a *ProcessAdapter) watchProcess(id, address string) (func() error, error) {

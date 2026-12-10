@@ -81,9 +81,9 @@ HTTPS-список содержит одну стратегию на строк�
 | `udp` | `true` | Пропускать ли UDP-трафик через ByeDPI |
 | `strategy` | — | Фиксированная строка аргументов `ciadpi` (отключает автоподбор) |
 | `strategies` | `[builtin:byebyeedpi]` | Встроенный набор, inline-стратегии и публичные HTTPS-списки в общем порядке |
-| `test-urls` | `["https://youtube.com/generate_204"]` | Публичные HTTP(S)-адреса для проверки стратегий |
+| `test-urls` | `[builtin:youtube, builtin:googlevideo]` | Встроенные пресеты (`youtube`, `googlevideo`, `discord`, `social`, `telegram`, `cloudflare`, `general`) и публичные HTTP(S)-адреса для проверки стратегий |
 | `sni` | `google.com` | Имя хоста для подстановки `{sni}` |
-| `test-dns` | `https://1.1.1.1/dns-query` | DoH-резолвер для проверки стратегий или `system` |
+| `test-dns` | `auto` | Один или список DoH-резолверов, `auto` (DoH из `dns:` профиля → Quad9/Cloudflare/Google → `system`) или `system` |
 
 </details>
 

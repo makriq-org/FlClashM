@@ -252,7 +252,11 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	nodes := []Node{}
 	if c.Nodes != nil {
 		var err error
-		nodes, err = c.Nodes.Compile(ctx, config, patch)
+		if ext, ok := c.Nodes.(*ExternalCompiler); ok {
+			nodes, err = ext.compile(ctx, config, patch, effectiveUserDoH(config, metadata, settings))
+		} else {
+			nodes, err = c.Nodes.Compile(ctx, config, patch)
+		}
 		if err != nil {
 			return Prepared{}, err
 		}
@@ -468,6 +472,43 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	return Prepared{ProfileID: profileID, Config: config, Selected: selected, TestURL: testURL, Nodes: nodes, CoreState: state, Patch: patch, Diagnostics: diagnostics, ProfileAccessControl: profileAccess, CloseConnectionsOnSelect: closeOnSelect, SecurityVersion: runtimeSecurityVersion}, nil
 }
 func text(value any) string { v, _ := value.(string); return v }
+
+// effectiveUserDoH collects direct public HTTPS DoH resolvers configured by the
+// profile or explicit user DNS overrides, intentionally ignoring legacy
+// default_patch.json Chinese defaults when no user DNS was provided.
+func effectiveUserDoH(config, metadata, settings Object) []string {
+	profileDNS := object(config["dns"])
+	effective := Object{
+		"nameserver": profileDNS["nameserver"],
+		"fallback":   profileDNS["fallback"],
+	}
+
+	settingsPatch := object(settings["patchClashConfig"])
+	settingsDNS := object(settingsPatch["dns"])
+	_, hasSharedKeys, _ := overrideKeys(settingsPatch, "dns")
+	metaOverrides := object(metadata["overrides"])
+	_, hasMetaKeys, _ := overrideKeys(metaOverrides, "dns")
+	custom := metadata["type"] == "custom"
+
+	if settings["overrideDns"] == true && !hasSharedKeys && !hasMetaKeys {
+		effective["nameserver"] = settingsDNS["nameserver"]
+		effective["fallback"] = settingsDNS["fallback"]
+	} else {
+		for _, source := range []Object{settingsPatch, metaOverrides} {
+			fragment, exists, err := selectedOverrides(source, "dns", custom)
+			if err != nil || !exists {
+				continue
+			}
+			if value, ok := fragment["nameserver"]; ok {
+				effective["nameserver"] = value
+			}
+			if value, ok := fragment["fallback"]; ok {
+				effective["fallback"] = value
+			}
+		}
+	}
+	return extractProfileDoH(effective)
+}
 func list(value any) []any {
 	v, _ := value.([]any)
 	if v == nil {

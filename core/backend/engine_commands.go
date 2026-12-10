@@ -95,10 +95,34 @@ func (b *Backend) submitEngineCommand(id string, command EngineCommand, internal
 	go c.executeEngineCommand(e, command)
 	return e, receipt, nil
 }
+func isNetworkPlatformEvent(command EngineCommand) bool {
+	if command.Method != "platform.event" {
+		return false
+	}
+	var event struct {
+		Kind string `json:"kind"`
+	}
+	return json.Unmarshal(command.Params, &event) == nil && event.Kind == "network"
+}
+
 func (c *runtimeCoordinator) executeEngineCommand(e *execution, command EngineCommand) {
 	defer c.workers.Done()
+	networkEvent := isNetworkPlatformEvent(command)
+	if networkEvent {
+		c.mu.Lock()
+		c.networkEventsPending++
+		if m := c.nodeMutation; m != nil && m.receipt.Method == "node.strategy" {
+			m.cancel()
+		}
+		c.mu.Unlock()
+	}
 	c.commands.Lock()
 	defer c.commands.Unlock()
+	if networkEvent {
+		c.mu.Lock()
+		c.networkEventsPending--
+		c.mu.Unlock()
+	}
 	defer e.cancel()
 	err := c.current(e)
 	if err == nil && !e.internal {

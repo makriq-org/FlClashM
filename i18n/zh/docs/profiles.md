@@ -81,9 +81,9 @@ HTTPS 列表每行一个策略；空行和以 `#` 开头的行被忽略。`strat
 | `udp` | `true` | 是否通过 ByeDPI 转发 UDP 流量 |
 | `strategy` | — | 固定的 `ciadpi` 命令行参数（关闭自动选择） |
 | `strategies` | `[builtin:byebyeedpi]` | 按顺序组合内置集、内联策略和公开 HTTPS 列表 |
-| `test-urls` | `["https://youtube.com/generate_204"]` | 用于策略选择的公开 HTTP(S) 地址 |
+| `test-urls` | `[builtin:youtube, builtin:googlevideo]` | 内置站点预设（`youtube`、`googlevideo`、`discord`、`social`、`telegram`、`cloudflare`、`general`）和公开 HTTP(S) 地址 |
 | `sni` | `google.com` | 替换 `{sni}` 的主机名 |
-| `test-dns` | `https://1.1.1.1/dns-query` | 策略检测用 DoH 解析器，或 `system` |
+| `test-dns` | `auto` | 单个或列表 DoH 解析器、`auto`（配置 `dns:` 中的 DoH → Quad9/Cloudflare/Google → `system`）或 `system` |
 
 </details>
 

@@ -99,9 +99,9 @@ proxies:
 | `udp` | `true` | عبور ترافیک UDP از ByeDPI |
 | `strategy` | — | آرگومان‌های ثابت `ciadpi` (انتخاب خودکار را خاموش می‌کند) |
 | `strategies` | `[builtin:byebyeedpi]` | ترکیب مرتب فهرست داخلی، راهبردهای inline و فهرست عمومی HTTPS |
-| `test-urls` | `["https://youtube.com/generate_204"]` | آدرس‌های HTTP(S) عمومی برای انتخاب راهبرد |
+| `test-urls` | `[builtin:youtube, builtin:googlevideo]` | پیش‌تنظیم‌های داخلی سایت‌ها (`youtube`، `googlevideo`، `discord`، `social`، `telegram`، `cloudflare`، `general`) و آدرس‌های HTTP(S) عمومی |
 | `sni` | `google.com` | نام میزبان برای جای‌گذاری `{sni}` |
-| `test-dns` | `https://1.1.1.1/dns-query` | حل‌کنندهٔ DoH برای آزمایش راهبرد یا `system` |
+| `test-dns` | `auto` | یک یا چند حل‌کنندهٔ DoH، `auto` (DoH بخش `dns:` پروفایل ← Quad9/Cloudflare/Google ← `system`) یا `system` |
 
 </details>
 

@@ -27,6 +27,10 @@ type StrategyProbe struct {
 	Concurrency     int
 	MinSuccessRatio float64
 	Resolver        string
+	Resolvers       []string
+	Strategy        string
+	DirectOK        map[string]bool
+	DirectBlocked   map[string]bool
 }
 
 type NodeLaunch struct {
@@ -42,6 +46,7 @@ type NodeProbe struct {
 	Host           string
 	Port           int
 	URL, Resolver  string
+	Resolvers      []string
 	Username       string
 	Password       string
 	RequireSuccess bool
@@ -104,6 +109,13 @@ type RuntimeInspection interface {
 // user-pinned member on a fallback group after its sleeping heavy node wakes.
 type GroupPinner interface {
 	PinGroup(context.Context, string, string) error
+}
+
+// ProbePreResolver may optionally be implemented by NodeAdapter to warm the
+// DNS cache outside strategy probe timeouts and run direct baseline probes.
+type ProbePreResolver interface {
+	PreResolve(context.Context, []string, []string)
+	ProbeDirect(context.Context, NodeProbe) (bool, error)
 }
 
 func (p NodePlan) Clone() NodePlan {

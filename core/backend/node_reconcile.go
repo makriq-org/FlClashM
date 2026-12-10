@@ -105,6 +105,10 @@ func (b *Backend) ReconcileNodes(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	now := c.now()
+	var reactiveGraph RoutingGraph
+	reactiveGraphLoaded := false
+	reactiveHasNetwork := false
 	for _, id := range c.nodeOrder {
 		node := c.nodes[id]
 		if node.awake {
@@ -112,14 +116,64 @@ func (b *Backend) ReconcileNodes(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
+		if node.awake && node.auto != nil && !node.pending {
+			if !node.nextSelectionAt.IsZero() && !now.Before(node.nextSelectionAt) {
+				node.nextSelectionAt = time.Time{}
+				if node.cache.Verified && !node.cache.Partial && now.Sub(node.cache.CheckedAt) <= node.auto.cacheTTL(false) {
+					node.recheck = true
+					node.pending = true
+				} else {
+					node.recheck = false
+					node.pending = true
+					node.nextStrategy = 0
+					node.resetSelectionRun()
+					c.preparePriorityCandidates(ctx, node, node.cache.Fingerprint, node.scope, "")
+				}
+			} else if node.observed == "running" && node.cache.Verified && !node.recheck &&
+				(node.cache.LastFailureAt.IsZero() || now.Sub(node.cache.LastFailureAt) >= recheckConfirmDelay) &&
+				now.Sub(node.cache.CheckedAt) >= reactiveRecheckGrace &&
+				(node.lastReactiveRecheckAt.IsZero() || now.Sub(node.lastReactiveRecheckAt) >= reactiveRecheckCooldown) &&
+				c.nodeOptions.Inspection != nil {
+				if !reactiveGraphLoaded {
+					reactiveGraphLoaded = true
+					if hasNet, netErr := c.nodeOptions.Inspection.HasNetwork(ctx); netErr == nil && hasNet {
+						if g, gErr := c.nodeOptions.Inspection.RoutingGraph(ctx); gErr == nil {
+							reactiveGraph = g
+							reactiveHasNetwork = true
+						}
+					}
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+				}
+				if reactiveHasNetwork && nodeDeadInRoutingGraph(reactiveGraph, node.plan.Name) {
+					node.lastReactiveRecheckAt = now
+					node.nextSelectionAt = time.Time{}
+					node.recheck = true
+					node.pending = true
+				}
+			}
+		}
 		if node.pending {
+			var preempted bool
 			if err := c.nodeOperation(ctx, node.plan.ID, "node.strategy", func(operation context.Context) error {
-				return c.continueSelection(operation, node, generation)
+				err := c.continueSelection(operation, node, generation)
+				preempted = operation.Err() != nil && ctx.Err() == nil
+				return err
 			}); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				if preempted || errors.Is(err, ErrSuperseded) {
+					// Yield c.commands immediately to a waiting network event
+					// without penalizing strategy selection with failure backoff.
+					return nil
+				}
+				// Back off after a transient selection error instead of
+				// permanently disabling background strategy selection.
+				node.selectionFailures++
 				node.pending = false
+				node.nextSelectionAt = c.now().Add(strategyRetryBackoff(node.selectionFailures, 30*time.Second))
 			}
 		}
 	}
@@ -344,6 +398,57 @@ func (c *runtimeCoordinator) probeAlwaysOnNode(ctx context.Context, node *nodeRu
 	return nil
 }
 
+// notifyNodeStrategyChanged asks mihomo to re-probe proxy groups referencing
+// this ByeDPI node immediately after a background strategy switch.
+func (c *runtimeCoordinator) notifyNodeStrategyChanged(ctx context.Context, node *nodeRuntime) {
+	if c.nodeOptions == nil || c.nodeOptions.Inspection == nil || ctx.Err() != nil {
+		return
+	}
+	graph, err := c.nodeOptions.Inspection.RoutingGraph(ctx)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	for _, probe := range collectNodeProbes(graph, node.plan.Name) {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = c.nodeOptions.Inspection.ProbeProxy(probeCtx, probe.Proxy, probe)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+	}
+	if groups := ReachableFallbackGroups(graph, c.nodeSelected); len(groups) > 0 {
+		_ = c.nodeOptions.Inspection.RefreshFallbackGroups(ctx, groups)
+	}
+}
+
+// nodeDeadInRoutingGraph reports true when at least one auto-tested mihomo
+// group tracks nodeName (or a proxy chained through it), every tracked
+// reference is reported dead, and at least one other member in a group is alive
+// (or the group has no alive alternative while the network itself is up).
+func nodeDeadInRoutingGraph(graph RoutingGraph, nodeName string) bool {
+	sawTracked := false
+	for _, g := range graph.Groups {
+		kind := strings.ToLower(g.Type)
+		if kind != "fallback" && kind != "url-test" && kind != "load-balance" {
+			continue
+		}
+		for _, member := range g.Members {
+			if !proxyDependsOn(graph, member, nodeName) {
+				continue
+			}
+			alive, known := g.Alive[member]
+			if !known {
+				continue
+			}
+			sawTracked = true
+			if alive {
+				return false
+			}
+		}
+	}
+	return sawTracked
+}
+
 func collectNodeProbes(graph RoutingGraph, nodeName string) []GroupProbe {
 	var probes []GroupProbe
 	for _, g := range graph.Groups {
@@ -523,6 +628,9 @@ func (c *runtimeCoordinator) nextNodeDelay() time.Duration {
 		}
 		if node.awake {
 			consider(node.nextObservation)
+			if node.auto != nil {
+				consider(node.nextSelectionAt)
+			}
 		}
 	}
 	if c.hasHeavyNodes() {

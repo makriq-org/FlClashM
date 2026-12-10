@@ -81,9 +81,9 @@ HTTPS lists contain one strategy per line; empty lines and lines starting with `
 | `udp` | `true` | Forward UDP traffic through ByeDPI |
 | `strategy` | — | Fixed `ciadpi` CLI arguments (disables auto-selection) |
 | `strategies` | `[builtin:byebyeedpi]` | Built-ins, inline strategies, and public HTTPS lists in one order |
-| `test-urls` | `["https://youtube.com/generate_204"]` | Public HTTP(S) addresses used for strategy selection |
+| `test-urls` | `[builtin:youtube, builtin:googlevideo]` | Built-in site presets (`youtube`, `googlevideo`, `discord`, `social`, `telegram`, `cloudflare`, `general`) and public HTTP(S) addresses for strategy selection |
 | `sni` | `google.com` | Hostname to substitute for `{sni}` |
-| `test-dns` | `https://1.1.1.1/dns-query` | DoH resolver for strategy checks or `system` |
+| `test-dns` | `auto` | One or more DoH resolvers, `auto` (profile `dns:` DoH → Quad9/Cloudflare/Google → `system`), or `system` |
 
 </details>
 

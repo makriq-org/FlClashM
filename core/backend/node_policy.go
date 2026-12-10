@@ -16,15 +16,23 @@ type StrategyCache struct {
 	Fingerprint       string    `json:"fingerprint"`
 	Strategy          string    `json:"strategy"`
 	CheckedAt         time.Time `json:"checkedAt"`
+	LastFailureAt     time.Time `json:"lastFailureAt,omitempty"`
 	Failures          int       `json:"failures"`
 	SelectionRevision int       `json:"selectionRevision"`
 	Verified          bool      `json:"verified"`
+	Partial           bool      `json:"partial,omitempty"`
 	NextIndex         int       `json:"nextIndex"`
 }
 
 type StrategyCacheStore interface {
 	Read(context.Context, string, string) (StrategyCache, error)
 	Write(context.Context, string, string, StrategyCache) error
+}
+
+// RecentStrategyReader may optionally be implemented by StrategyCacheStore to
+// try a recently verified strategy from a neighboring network scope first.
+type RecentStrategyReader interface {
+	RecentVerified(ctx context.Context, id, fingerprint, excludeScope string, revision int) (string, error)
 }
 
 type NodeOptions struct {
@@ -52,26 +60,36 @@ type NodePersisted struct {
 }
 
 type nodeRuntime struct {
-	plan            NodePlan
-	awake           bool
-	observed        string
-	nextObservation time.Time
-	startDeadline   time.Time
-	nextProbeAt     time.Time
-	timeIdle        time.Time
-	retryUntil      time.Time
-	wakeFailures    int
-	restartFailures int
-	pendingExplicit bool
-	pendingProbes   []GroupProbe
-	pendingPins     map[string]string
-	strategy        string
-	auto            *autoOptions
-	cache           StrategyCache
-	scope           string
-	pending         bool
-	nextStrategy    int
-	recheck         bool
+	plan                  NodePlan
+	awake                 bool
+	observed              string
+	nextObservation       time.Time
+	startDeadline         time.Time
+	nextProbeAt           time.Time
+	timeIdle              time.Time
+	retryUntil            time.Time
+	wakeFailures          int
+	restartFailures       int
+	pendingExplicit       bool
+	pendingProbes         []GroupProbe
+	pendingPins           map[string]string
+	strategy              string
+	auto                  *autoOptions
+	cache                 StrategyCache
+	scope                 string
+	pending               bool
+	nextStrategy          int
+	recheck               bool
+	nextSelectionAt       time.Time
+	selectionFailures     int
+	lastReactiveRecheckAt time.Time
+	baselineReady         bool
+	directOK              map[string]bool
+	directBlocked         map[string]bool
+	testedStrategies      map[string]bool
+	priorityCandidates    []string
+	bestPartialStrategy   string
+	bestPartialScore      strategyScore
 }
 
 func (c *runtimeCoordinator) now() time.Time {
