@@ -12,6 +12,7 @@ import (
 const (
 	soarMaxStreams   = 64
 	soarReclaimDelay = 30 * time.Second
+	soarDrainTimeout = 2 * time.Minute
 	soarMaxDraining  = 4
 )
 
@@ -29,7 +30,9 @@ type managedClient struct {
 	active       int
 	dirty        bool
 	retired      bool
+	retiredAt    time.Time
 	reclaimTimer *time.Timer
+	drainTimer   *time.Timer
 	closeOnce    sync.Once
 }
 
@@ -45,6 +48,7 @@ type soarDialer struct {
 	newClient    func() (dialClient, error)
 	maxStreams   int
 	reclaimDelay time.Duration
+	drainTimeout time.Duration
 	maxDraining  int
 
 	mu       sync.Mutex
@@ -62,6 +66,7 @@ func newSoarDialer(factory func() (dialClient, error)) (*soarDialer, error) {
 		newClient:    factory,
 		maxStreams:   soarMaxStreams,
 		reclaimDelay: soarReclaimDelay,
+		drainTimeout: soarDrainTimeout,
 		maxDraining:  soarMaxDraining,
 		current:      &managedClient{client: initial},
 		draining:     make(map[*managedClient]struct{}),
@@ -80,6 +85,13 @@ func (d *soarDialer) reclaimWait() time.Duration {
 		return d.reclaimDelay
 	}
 	return soarReclaimDelay
+}
+
+func (d *soarDialer) drainWait() time.Duration {
+	if d.drainTimeout > 0 {
+		return d.drainTimeout
+	}
+	return soarDrainTimeout
 }
 
 func (d *soarDialer) maxDrainingClients() int {
@@ -147,28 +159,37 @@ func (d *soarDialer) DialContext(ctx context.Context, network, addr string) (net
 		}
 
 		rotate := false
-		var toClose *managedClient
+		var toClose []*managedClient
 		d.mu.Lock()
 		mc.active--
 		if mc.retired {
 			if mc.active == 0 {
-				delete(d.draining, mc)
-				toClose = mc
+				if evicted := d.removeDrainingLocked(mc); evicted != nil {
+					toClose = append(toClose, evicted)
+				}
 			}
-		} else if attempt == 0 && isTooManyStreamsErr(err) && mc == d.current && mc.active < d.maxStreamsLimit() && len(d.draining) < d.maxDrainingClients() {
+		} else if attempt == 0 && isTooManyStreamsErr(err) && mc == d.current && mc.active < d.maxStreamsLimit() {
 			// Fewer active SOCKS5 streams than MaxStreams while soar reports
 			// "too many streams" means closed streams are pinned unacknowledged.
-			// Retire this client (draining any remaining live streams) and dial on a fresh one.
+			// Retire this client (draining any remaining live streams up to
+			// drainTimeout, evicting the oldest draining client if at capacity)
+			// and dial on a fresh client.
 			if mc.reclaimTimer != nil {
 				mc.reclaimTimer.Stop()
 				mc.reclaimTimer = nil
 			}
 			mc.retired = true
+			mc.retiredAt = time.Now()
 			d.current = nil
 			if mc.active == 0 {
-				toClose = mc
+				toClose = append(toClose, mc)
 			} else {
-				d.draining[mc] = struct{}{}
+				if len(d.draining) >= d.maxDrainingClients() {
+					if oldest := d.evictOldestDrainingLocked(); oldest != nil {
+						toClose = append(toClose, oldest)
+					}
+				}
+				d.addDrainingLocked(mc)
 			}
 			rotate = true
 		} else if mc.dirty && mc.active == 0 && !d.closed {
@@ -176,8 +197,8 @@ func (d *soarDialer) DialContext(ctx context.Context, network, addr string) (net
 		}
 		d.mu.Unlock()
 
-		if toClose != nil {
-			toClose.closeClient()
+		for _, c := range toClose {
+			c.closeClient()
 		}
 		if !rotate {
 			return nil, err
@@ -198,14 +219,54 @@ func (d *soarDialer) release(mc *managedClient) {
 	mc.active--
 	if mc.retired {
 		if mc.active == 0 {
-			delete(d.draining, mc)
-			toClose = mc
+			toClose = d.removeDrainingLocked(mc)
 		}
 	} else if mc.dirty && mc.active == 0 && !d.closed && mc == d.current {
 		d.scheduleReclaimLocked(mc)
 	}
 	d.mu.Unlock()
 
+	if toClose != nil {
+		toClose.closeClient()
+	}
+}
+
+func (d *soarDialer) addDrainingLocked(mc *managedClient) {
+	d.draining[mc] = struct{}{}
+	mc.drainTimer = time.AfterFunc(d.drainWait(), func() {
+		d.forceCloseDraining(mc)
+	})
+}
+
+func (d *soarDialer) removeDrainingLocked(mc *managedClient) *managedClient {
+	if _, ok := d.draining[mc]; !ok {
+		return nil
+	}
+	delete(d.draining, mc)
+	if mc.drainTimer != nil {
+		mc.drainTimer.Stop()
+		mc.drainTimer = nil
+	}
+	return mc
+}
+
+func (d *soarDialer) evictOldestDrainingLocked() *managedClient {
+	var oldest *managedClient
+	for mc := range d.draining {
+		if oldest == nil || mc.retiredAt.Before(oldest.retiredAt) {
+			oldest = mc
+		}
+	}
+	if oldest == nil {
+		return nil
+	}
+	return d.removeDrainingLocked(oldest)
+}
+
+func (d *soarDialer) forceCloseDraining(mc *managedClient) {
+	d.mu.Lock()
+	toClose := d.removeDrainingLocked(mc)
+	d.mu.Unlock()
 	if toClose != nil {
 		toClose.closeClient()
 	}
@@ -255,6 +316,10 @@ func (d *soarDialer) Close() error {
 		if mc.reclaimTimer != nil {
 			mc.reclaimTimer.Stop()
 			mc.reclaimTimer = nil
+		}
+		if mc.drainTimer != nil {
+			mc.drainTimer.Stop()
+			mc.drainTimer = nil
 		}
 		toClose = append(toClose, mc)
 		delete(d.draining, mc)
