@@ -102,13 +102,13 @@ func (s *ListStore) Resolve(ctx context.Context, requests []RemoteListRequest) (
 func (s *ListStore) cachePath(req RemoteListRequest) string {
 	sum := sha256.Sum256([]byte(req.URL))
 	directory := "strategy-lists"
-	if req.Kind == "stormdns" {
+	if req.Kind == "stormdns" || req.Kind == "soar" {
 		directory = "resolver-lists"
 	}
 	return filepath.Join(s.Home, "runtimes", req.Kind, directory, hex.EncodeToString(sum[:])+".json")
 }
 func (s *ListStore) read(ctx context.Context, req RemoteListRequest) (string, bool) {
-	if req.Kind != "byedpi" && req.Kind != "stormdns" {
+	if req.Kind != "byedpi" && req.Kind != "stormdns" && req.Kind != "soar" {
 		return "", false
 	}
 	if publicListURL(req.URL) != nil {
@@ -234,7 +234,7 @@ func collectRemoteRequests(config Object) ([]RemoteListRequest, error) {
 		entry := slot.values[slot.index]
 		raw := object(entry)
 		kind := strings.ToLower(strings.TrimSpace(text(raw["type"])))
-		if kind != "byedpi" && kind != "stormdns" {
+		if kind != "byedpi" && kind != "stormdns" && kind != "soar" {
 			continue
 		}
 		raw, err := normalizeNode(raw)
@@ -243,7 +243,7 @@ func collectRemoteRequests(config Object) ([]RemoteListRequest, error) {
 		}
 		refresh := 24 * time.Hour
 		key := "strategies"
-		if kind == "stormdns" {
+		if kind == "stormdns" || kind == "soar" {
 			key = "resolvers"
 		}
 		if v, ok := raw[key]; ok {
