@@ -683,6 +683,23 @@ func TestByeDPIProbeBatchPropagatesStopErrorOnTimeoutAndPreservesCooldownWithinS
 		t.Fatalf("expected Stop error to take precedence over batch timeout, got %v", err)
 	}
 
+	// Stop returning context.DeadlineExceeded itself must NOT be treated as a probe batch timeout
+	// by ensureDirectBaseline (must return error and leave fallback untested).
+	mechanism.mu.Lock()
+	delete(mechanism.probeBlock, "-fallback")
+	mechanism.stopErrors["-fallback"] = context.DeadlineExceeded
+	mechanism.mu.Unlock()
+	n.resetSelectionRun()
+	if _, err := c.ensureDirectBaseline(context.Background(), n); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected cleanup DeadlineExceeded to propagate from ensureDirectBaseline, got %v", err)
+	}
+	if n.testedStrategies["-fallback"] {
+		t.Fatal("fallback was marked tested despite Stop returning DeadlineExceeded")
+	}
+	mechanism.mu.Lock()
+	delete(mechanism.stopErrors, "-fallback")
+	mechanism.mu.Unlock()
+
 	// Same-scope selectForeground preserves lastReactiveRecheckAt; different scope resets it.
 	stamp := mechanism.now()
 	n.scope = "network-a"

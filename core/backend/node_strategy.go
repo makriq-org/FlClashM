@@ -22,6 +22,16 @@ const (
 	reactiveRecheckGrace      = 2 * time.Minute
 )
 
+type probeCleanupError struct{ err error }
+
+func (e probeCleanupError) Error() string { return "probe cleanup: " + e.err.Error() }
+func (e probeCleanupError) Unwrap() error { return e.err }
+
+func isProbeBatchTimeout(err error) bool {
+	var cleanupErr probeCleanupError
+	return errors.Is(err, context.DeadlineExceeded) && !errors.As(err, &cleanupErr)
+}
+
 type autoOptions struct {
 	Mode       string   `json:"mode"`
 	Args       string   `json:"args"`
@@ -361,7 +371,7 @@ func (c *runtimeCoordinator) ensureDirectBaseline(ctx context.Context, n *nodeRu
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		if err != nil && !isProbeBatchTimeout(err) {
 			return "", err
 		}
 		if n.testedStrategies == nil {
@@ -464,7 +474,7 @@ func (c *runtimeCoordinator) probeStrategies(ctx context.Context, n *nodeRuntime
 		if selected != "" {
 			return selected, false, next, nil
 		}
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		if err != nil && !isProbeBatchTimeout(err) {
 			return "", false, next, err
 		}
 	}
@@ -535,7 +545,7 @@ func (c *runtimeCoordinator) probeBatch(ctx context.Context, n *nodeRuntime, str
 				defer done()
 				stopErr := c.nodeOptions.Adapter.Stop(cleanup, launch.Node.ID)
 				if stopErr != nil {
-					return result{err: stopErr}
+					return result{err: probeCleanupError{err: stopErr}}
 				}
 				if err == nil && score.isPerfect(n.auto.Test.Ratio) {
 					return result{strategy: launch.Strategy, perfect: true, score: score}
@@ -610,7 +620,7 @@ func (c *runtimeCoordinator) continueSelection(ctx context.Context, node *nodeRu
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		if err != nil && !isProbeBatchTimeout(err) {
 			return err
 		}
 		if selected != "" {
@@ -673,7 +683,7 @@ func (c *runtimeCoordinator) continueSelection(ctx context.Context, node *nodeRu
 		node.bestPartialStrategy = bestPartial
 		node.bestPartialScore = bestScore
 	}
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	if err != nil && !isProbeBatchTimeout(err) {
 		return err
 	}
 	node.nextStrategy = end
