@@ -14,11 +14,10 @@ const (
 )
 
 // isHeavyNode reports whether a transport is a heavy external transport
-// (olcrtc, stormdns, qwdtt) with long cold-start times and demand-managed
-// sleep/wake by default.
+// (olcrtc, stormdns, qwdtt, soar) with demand-managed sleep/wake by default.
 func isHeavyNode(kind string) bool {
 	switch kind {
-	case "olcrtc", "stormdns", "qwdtt":
+	case "olcrtc", "stormdns", "qwdtt", "soar":
 		return true
 	default:
 		return false

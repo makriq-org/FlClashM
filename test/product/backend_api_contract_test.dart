@@ -35,7 +35,10 @@ void main() {
     );
     expect(capabilities.apiVersion, 1);
     expect(capabilities.platform, 'android');
-    expect(capabilities.transports, containsAll(['byedpi', 'olcrtc', 'qwdtt']));
+    expect(
+      capabilities.transports,
+      containsAll(['byedpi', 'olcrtc', 'qwdtt', 'soar']),
+    );
     expect(capabilities.toJson(), golden['capabilities']);
 
     final snapshot = BackendSnapshot.fromJson(

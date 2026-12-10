@@ -108,6 +108,8 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object) ([
 			start, size = 36200, 256
 		case "qwdtt":
 			start, size = 36500, 256
+		case "soar":
+			start, size = 36800, 256
 		}
 		start += e.PortOffset
 		seed := 0
@@ -149,6 +151,8 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object) ([
 			err = e.buildStormDNS(ctx, raw, &node, username, password)
 		case "qwdtt":
 			err = buildQwdtt(raw, &node, username, password)
+		case "soar":
+			err = e.buildSoar(ctx, raw, &node, username, password)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s node %q: %w", kind, name, err)

@@ -761,6 +761,21 @@ func TestNetworkAvailabilityRecoveryResetsBackoffAndRefreshesFallback(t *testing
 	}
 }
 
+func TestSoarDemandManagedAndStartupTimeout(t *testing.T) {
+	if !isHeavyNode("soar") {
+		t.Fatal("soar must be treated as a heavy demand-managed transport")
+	}
+	if !isDemandManaged(NodePlan{Type: "soar"}) {
+		t.Fatal("soar must be demand-managed by default")
+	}
+	if isDemandManaged(NodePlan{Type: "soar", AlwaysOn: true}) {
+		t.Fatal("always-on soar must bypass demand lifecycle")
+	}
+	if got := heavyStartupTimeout("soar"); got != 30*time.Second {
+		t.Fatalf("expected 30s startup timeout for soar, got %v", got)
+	}
+}
+
 type testDemandPlatformEngine struct{ hostEngine }
 
 func (testDemandPlatformEngine) SystemDNS(context.Context, []string) error { return nil }
