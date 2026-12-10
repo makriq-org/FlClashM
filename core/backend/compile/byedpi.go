@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+
+	"core/backend/netpolicy"
 )
 
 const ByeDPIFallback = "-n google.com -Qr -f-204 -s1:5+sm -a1 -As -d1 -s3+s -s5+s -q7 -a1 -As -o2 -f-43 -a1 -As -r5 -Mh -s1:5+s -s3:7+sm -a1"
 
-func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *Node) error {
+func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *Node, profileDoH []string) error {
 	if _, manual := raw["strategy"]; manual {
 		for _, key := range []string{"strategies", "test-urls", "sni", "test-dns"} {
 			if _, ok := raw[key]; ok {
@@ -115,15 +117,16 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 	var urls []string
 	if _, present := raw["test-urls"]; present {
 		var err error
-		urls, err = safeURLs(raw["test-urls"])
+		urls, err = parseByeDPITestURLs(raw["test-urls"])
 		if err != nil {
 			return err
 		}
-		if len(urls) == 0 {
-			return errors.New("test-urls must not be empty")
-		}
 	} else {
-		urls = []string{"https://youtube.com/generate_204"}
+		var err error
+		urls, err = parseByeDPITestURLs(defaultByeDPITestURLs)
+		if err != nil {
+			return err
+		}
 	}
 	sni := "google.com"
 	if _, present := raw["sni"]; present {
@@ -136,17 +139,8 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 	if controls(sni) || strings.ContainsAny(sni, "/@: \\") {
 		return errors.New("byedpi SNI must be a hostname")
 	}
-	resolver := "https://1.1.1.1/dns-query"
-	if _, present := raw["test-dns"]; present {
-		var err error
-		resolver, err = required(raw, "test-dns")
-		if err != nil {
-			return err
-		}
-	}
-	if strings.EqualFold(resolver, "system") {
-		resolver = "system"
-	} else if err := publicListURL(resolver); err != nil {
+	resolvers, err := parseByeDPITestDNS(raw, profileDoH)
+	if err != nil {
 		return err
 	}
 	fallback := ByeDPIFallback
@@ -165,10 +159,11 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 		"strategyTest": Object{
 			"urls":              urls,
 			"sni":               sni,
-			"resolver":          resolver,
+			"resolver":          resolvers[0],
+			"resolvers":         resolvers,
 			"timeout":           5,
 			"requests":          1,
-			"concurrency":       4,
+			"concurrency":       16,
 			"min-success-ratio": 1.0,
 		},
 		"selection": Object{
@@ -185,6 +180,112 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 		"fallbackArgs": fallback,
 	}
 	return artifact(node, "config.json", native)
+}
+
+func parseByeDPITestURLs(value any) ([]string, error) {
+	values, ok := value.([]any)
+	if !ok {
+		return nil, errors.New("test-urls must be a list")
+	}
+	if len(values) == 0 {
+		return nil, errors.New("test-urls must not be empty")
+	}
+	if len(values) > 32 {
+		return nil, errors.New("test-urls must have at most 32 entries")
+	}
+	result := []string{}
+	seen := map[string]bool{}
+	appendURL := func(address string) error {
+		if !seen[address] {
+			if len(result) >= 256 {
+				return errors.New("test-urls expands to at most 256 URLs")
+			}
+			seen[address] = true
+			result = append(result, address)
+		}
+		return nil
+	}
+	for _, entry := range values {
+		raw := text(entry)
+		if raw == "" || raw != strings.TrimSpace(raw) {
+			return nil, errors.New("test-urls entry must be a nonempty trimmed string")
+		}
+		if presetName, ok := strings.CutPrefix(raw, "builtin:"); ok {
+			presetURLs, found := bundledTestPreset(presetName)
+			if !found {
+				return nil, errors.New("unknown bundled test-urls preset")
+			}
+			for _, u := range presetURLs {
+				if err := appendURL(u); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if err := netpolicy.ValidateURL(raw); err != nil {
+			return nil, err
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := appendURL(u.String()); err != nil {
+			return nil, err
+		}
+	}
+	if len(result) == 0 {
+		return nil, errors.New("test-urls must not be empty")
+	}
+	return result, nil
+}
+
+func parseByeDPITestDNS(raw Object, profileDoH []string) ([]string, error) {
+	val, present := raw["test-dns"]
+	if !present {
+		return dedupeResolvers(profileDoH, DefaultByeDPIDoHResolvers), nil
+	}
+	switch v := val.(type) {
+	case string:
+		if v == "" || v != strings.TrimSpace(v) {
+			return nil, errors.New("test-dns must be a nonempty trimmed string")
+		}
+		if strings.EqualFold(v, "system") {
+			return []string{"system"}, nil
+		}
+		if strings.EqualFold(v, "auto") {
+			return dedupeResolvers(profileDoH, DefaultByeDPIDoHResolvers), nil
+		}
+		if err := publicListURL(v); err != nil {
+			return nil, err
+		}
+		u, err := url.Parse(v)
+		if err != nil {
+			return nil, err
+		}
+		return dedupeResolvers([]string{u.String()}, DefaultByeDPIDoHResolvers), nil
+	case []any:
+		if len(v) == 0 || len(v) > 16 {
+			return nil, errors.New("test-dns list must have between 1 and 16 DoH URLs")
+		}
+		custom := make([]string, 0, len(v))
+		for _, item := range v {
+			s := text(item)
+			if s == "" || s != strings.TrimSpace(s) {
+				return nil, errors.New("test-dns entry must be a nonempty trimmed DoH URL")
+			}
+			if err := publicListURL(s); err != nil {
+				return nil, err
+			}
+			u, err := url.Parse(s)
+			if err != nil {
+				return nil, err
+			}
+			custom = append(custom, u.String())
+		}
+		return dedupeResolvers(custom, DefaultByeDPIDoHResolvers), nil
+	default:
+		return nil, errors.New("test-dns must be a string or list of DoH URLs")
+	}
 }
 
 func publicListURL(value string) error {

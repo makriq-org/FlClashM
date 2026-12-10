@@ -252,7 +252,11 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	nodes := []Node{}
 	if c.Nodes != nil {
 		var err error
-		nodes, err = c.Nodes.Compile(ctx, config, patch)
+		if ext, ok := c.Nodes.(*ExternalCompiler); ok {
+			nodes, err = ext.compile(ctx, config, patch, effectiveUserDoH(config, metadata, settings))
+		} else {
+			nodes, err = c.Nodes.Compile(ctx, config, patch)
+		}
 		if err != nil {
 			return Prepared{}, err
 		}
@@ -468,6 +472,49 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	return Prepared{ProfileID: profileID, Config: config, Selected: selected, TestURL: testURL, Nodes: nodes, CoreState: state, Patch: patch, Diagnostics: diagnostics, ProfileAccessControl: profileAccess, CloseConnectionsOnSelect: closeOnSelect, SecurityVersion: runtimeSecurityVersion}, nil
 }
 func text(value any) string { v, _ := value.(string); return v }
+
+// effectiveUserDoH collects direct public HTTPS DoH resolvers configured by the
+// profile or explicit user DNS overrides, intentionally ignoring legacy
+// default_patch.json Chinese defaults when no user DNS was provided.
+func effectiveUserDoH(config, metadata, settings Object) []string {
+	profileDNS := object(config["dns"])
+	nameserver := profileDNS["nameserver"]
+	fallback := profileDNS["fallback"]
+
+	settingsPatch := object(settings["patchClashConfig"])
+	settingsDNS := object(settingsPatch["dns"])
+	sharedKeys, hasSharedKeys, _ := overrideKeys(settingsPatch, "dns")
+	metaOverrides := object(metadata["overrides"])
+	metaDNS := object(metaOverrides["dns"])
+	metaKeys, hasMetaKeys, _ := overrideKeys(metaOverrides, "dns")
+
+	if settings["overrideDns"] == true && !hasSharedKeys && !hasMetaKeys {
+		if value, ok := settingsDNS["nameserver"]; ok {
+			nameserver = value
+		}
+		if value, ok := settingsDNS["fallback"]; ok {
+			fallback = value
+		}
+	} else {
+		if hasSharedKeys {
+			if contains(sharedKeys, "nameserver") {
+				nameserver = settingsDNS["nameserver"]
+			}
+			if contains(sharedKeys, "fallback") {
+				fallback = settingsDNS["fallback"]
+			}
+		}
+		if hasMetaKeys {
+			if contains(metaKeys, "nameserver") {
+				nameserver = metaDNS["nameserver"]
+			}
+			if contains(metaKeys, "fallback") {
+				fallback = metaDNS["fallback"]
+			}
+		}
+	}
+	return extractProfileDoH(Object{"nameserver": nameserver, "fallback": fallback})
+}
 func list(value any) []any {
 	v, _ := value.([]any)
 	if v == nil {

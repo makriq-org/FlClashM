@@ -36,6 +36,10 @@ type ExternalCompiler struct {
 }
 
 func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object) ([]Node, error) {
+	return e.compile(ctx, config, patch, extractProfileDoH(object(config["dns"])))
+}
+
+func (e *ExternalCompiler) compile(ctx context.Context, config, patch Object, profileDoH []string) ([]Node, error) {
 	if e.PortOffset < 0 || e.PortOffset > 16384 {
 		return nil, errors.New("invalid external listener namespace")
 	}
@@ -144,7 +148,7 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object) ([
 		case "olcrtc":
 			err = buildOlcRTC(raw, &node, username, password)
 		case "byedpi":
-			err = e.buildByeDPI(ctx, raw, &node)
+			err = e.buildByeDPI(ctx, raw, &node, profileDoH)
 		case "stormdns":
 			err = e.buildStormDNS(ctx, raw, &node, username, password)
 		case "qwdtt":
