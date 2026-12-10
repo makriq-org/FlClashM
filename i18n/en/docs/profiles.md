@@ -34,7 +34,7 @@ Built-in nodes belong in `proxies` and work with ordinary mihomo groups and rule
 
 ## 🔌 Built-in nodes
 
-ByeDPI and qWDTT support UDP; it is enabled by default and can be disabled with `udp: false`. NaiveProxy, OlcRTC and StormDNS do not support UDP.
+ByeDPI and qWDTT support UDP; it is enabled by default and can be disabled with `udp: false`. NaiveProxy, OlcRTC, StormDNS and Soar do not support UDP.
 
 ### NaiveProxy
 
@@ -192,7 +192,7 @@ proxy-groups:
 | `domains` | required | Domains delegated to the StormDNS server |
 | `encryption` | required | `none`, `xor`, `chacha20`, `aes-128-gcm`, `aes-192-gcm`, `aes-256-gcm` |
 | `encryption-key` | required | Shared key; must match the server (required by StormDNS even with `encryption: none`) |
-| `resolvers` | `["system"]` | Resolvers: `system`, IP, `IP:port`, CIDR (up to 65536 addresses), or public `https://` list |
+| `resolvers` | `["system"]` | Resolvers: `system`, `builtin:global`, `builtin:ru`, `builtin:ir`, `builtin:cn`, IP, `IP:port`, CIDR (up to 65536 addresses), or public `https://` list |
 | `preset` | `messenger` | Duplication and compression preset: `messenger` (`lz4`), `balanced` (`lz4`), `bulk` (`zstd`) |
 | `startup-mode` | `cached` | `cached` (from cache), `verified` (from cache with MTU re-check), `scan` (full scan) |
 | `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
@@ -241,6 +241,34 @@ TURN port priority: the port in `turn-servers`, then `turn-port`, then the port 
 
 Call links and VK sign-in are not required: qWDTT registers a VK Teams guest itself and creates the call, and TURN credentials come from the VK response. Captcha is solved natively only, with no WebView and no user interaction; if automatic connection fails, the node becomes unavailable. FlClashM keeps the VK Teams credentials cache (`teams-cache`) next to the node configuration so a process restart does not register new guests. Local ports and SOCKS5 service credentials are owned by FlClashM, not by the profile.
 
+### Soar
+
+```yaml
+proxies:
+  - name: "soar"
+    type: soar
+    zone: "t.example.com"
+    pubkey: "<base64-ed25519-pubkey>"
+    resolvers: ["system", "builtin:global"]
+proxy-groups:
+  - name: "main"
+    type: fallback
+    url: "https://example.org/generate_204"
+    proxies: ["DIRECT", "soar"]
+```
+
+`zone` and `pubkey` are required and must match `soar-server` (`soar-server pubkey` prints the base64 public key). Soar is currently pre-release: `soar-server` must be wire-compatible with the Soar version bundled in FlClashM. By default, `soar-server` only dials outbound ports `80` and `443` (`-allow-ports`).
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `zone` | required | Domain delegated to `soar-server` (up to 45 characters) |
+| `pubkey` | required | 32-byte Ed25519 server public key in base64 |
+| `resolvers` | `["system"]` | `system`, `builtin:global`, `builtin:ru`, `builtin:ir`, `builtin:cn`, IP, `IP:port`, CIDR, or public `https://` list |
+| `tcp` | `auto` | DNS over TCP/53: `auto`, `on`, `only` (TCP/53 only), `off` |
+| `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
+
+When `resolvers` contains at most 16 explicit addresses and no `builtin:*` lists, Soar uses only those resolvers directly. Any `builtin:*` entry or pool larger than 16 addresses automatically enables batched candidate discovery (16 at a time) with a per-network cache; if fewer than 16 healthy resolvers are found, Soar falls back to its built-in public list. System DNS changes restart dependent nodes. `udp`, manual `discover*`, local ports, SOCKS5 credentials, cache paths, and log paths are forbidden.
+
 <a id="lifecycle"></a>
 
 ## 😴 Automatic node startup and sleep
@@ -248,14 +276,14 @@ Call links and VK sign-in are not required: qWDTT registers a VK Teams guest its
 By default, no lifecycle settings are needed in YAML — FlClashM manages built-in nodes automatically from mihomo’s live routing graph (any heavy node can opt out with `always-on: true`):
 
 - **Light nodes (`naiveproxy`, `byedpi`)** and **heavy nodes with `always-on: true`** start immediately when a profile is prepared, never sleep, and remain ready for UI latency checks.
-- **Heavy nodes (`olcrtc`, `stormdns`, `qwdtt`)** run only while the VPN is active and only when demanded by active rules or groups:
+- **Heavy nodes (`olcrtc`, `stormdns`, `qwdtt`, `soar`)** run only while the VPN is active and only when demanded by active rules or groups:
   - in `select`, only the currently selected member runs;
   - in `fallback`, nodes wake sequentially in order when earlier members are unhealthy (or immediately when pinned); on Android network changes, active `fallback` groups refresh immediately without waiting for their interval;
   - in `url-test` and `load-balance`, members wake whenever the group itself is reachable from active rules or the chosen `select` branch;
   - `dialer-proxy` chains, standalone rules (`MATCH, <node>`), and `Rule` / `Global` / `Direct` modes are respected (all heavy nodes sleep in `Direct` mode).
 - Once a heavy node’s listener opens, FlClashM probes it with the requiring group’s `url` so mihomo switches traffic immediately. When a heavy node is no longer demanded and has no active connections for 10 minutes, it stops (`Sleeping`). Failed wakes back off exponentially (`15s` → `5m`) and reset on manual selection or network change.
 
-Public HTTPS lists (`byedpi.strategies`, `stormdns.resolvers`) and `byedpi.test-urls` allow only public HTTP(S) URLs without credentials or fragments; local and private download-server addresses are rejected.
+Public HTTPS lists (`byedpi.strategies`, `stormdns.resolvers`, `soar.resolvers`) and `byedpi.test-urls` allow only public HTTP(S) URLs without credentials or fragments; local and private download-server addresses are rejected.
 
 <a id="apps"></a>
 
