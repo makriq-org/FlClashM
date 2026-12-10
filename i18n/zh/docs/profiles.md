@@ -257,7 +257,7 @@ proxy-groups:
     proxies: ["DIRECT", "soar"]
 ```
 
-`zone` 和 `pubkey` 必填，且必须与 `soar-server` 一致（可通过 `soar-server pubkey` 获取 base64 公钥）。Soar 目前处于 pre-release 阶段：`soar-server` 版本需与 FlClashM 内置版本兼容。默认情况下 `soar-server` 仅允许出站端口 `80` 和 `443`（`-allow-ports`）。
+`zone` 和 `pubkey` 必填，且必须与 `soar-server` 一致（可通过 `soar-server pubkey <key-file>` 获取 base64 公钥）。Soar 目前处于 pre-release 阶段：`soar-server` 版本需与 FlClashM 内置版本兼容。默认情况下 `soar-server` 仅允许出站端口 `80` 和 `443`（`-allow-ports`）。
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -267,7 +267,7 @@ proxy-groups:
 | `tcp` | `auto` | DNS over TCP/53：`auto`、`on`、`only`（仅 TCP/53）、`off` |
 | `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
 
-当 `resolvers` 仅包含不超过 16 个显式地址且未使用 `builtin:*` 时，Soar 仅直接使用这些解析器；使用 `builtin:*` 或地址数超过 16 时会自动启用分批探测（每批 16 个）和按网络区分的缓存，若可用解析器不足 16 个则会回退尝试 Soar 内置公共列表。系统 DNS 变化会重启依赖它的活动节点。禁止 `udp`、手动 `discover*`、本地端口、SOCKS5 凭据、缓存路径和日志路径。
+当 `resolvers` 仅包含不超过 16 个显式地址且未使用 `builtin:*` 时，Soar 仅直接使用这些解析器；使用 `builtin:*` 或地址数超过 16 时会自动启用分批探测（每批 16 个）和按解析器集合区分的本地缓存，若可用解析器不足 16 个则会回退尝试 Soar 内置公共列表。网络变化会重启依赖系统 DNS 或启用自动探测的活动节点。禁止 `udp`、手动 `discover*`、本地端口、SOCKS5 凭据、缓存路径和日志路径。
 
 <a id="lifecycle"></a>
 
