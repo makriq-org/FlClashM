@@ -34,7 +34,7 @@ rules:
 
 ## 🔌 内置节点
 
-ByeDPI 和 qWDTT 支持 UDP，默认开启，可用 `udp: false` 关闭。NaiveProxy、OlcRTC 和 StormDNS 不支持 UDP。
+ByeDPI 和 qWDTT 支持 UDP，默认开启，可用 `udp: false` 关闭。NaiveProxy、OlcRTC、StormDNS 和 Soar 不支持 UDP。
 
 ### NaiveProxy
 
@@ -192,7 +192,7 @@ proxy-groups:
 | `domains` | 必填 | 委派给 StormDNS 服务端的域名 |
 | `encryption` | 必填 | `none`、`xor`、`chacha20`、`aes-128-gcm`、`aes-192-gcm`、`aes-256-gcm` |
 | `encryption-key` | 必填 | 共享密钥；必须与服务端一致（即使 `encryption: none`，StormDNS 也要求填写） |
-| `resolvers` | `["system"]` | 解析器：`system`、IP、`IP:port`、CIDR（最多 65536 个地址）或公开 `https://` 列表 |
+| `resolvers` | `["system"]` | 解析器：`system`、`builtin:global`、`builtin:ru`、`builtin:ir`、`builtin:cn`、IP、`IP:port`、CIDR（最多 65536 个地址）或公开 `https://` 列表 |
 | `preset` | `messenger` | 复制与压缩预设：`messenger`（`lz4`）、`balanced`（`lz4`）、`bulk`（`zstd`） |
 | `startup-mode` | `cached` | `cached`（从缓存启动）、`verified`（从缓存启动并重测 MTU）、`scan`（完整扫描） |
 | `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
@@ -241,6 +241,34 @@ TURN 端口优先级：`turn-servers` 中的端口 → `turn-port` → VK 返回
 
 无需通话链接，也无需登录 VK 账号：qWDTT 自行注册 VK Teams 访客并创建通话，TURN 凭据来自 VK 响应。验证码仅通过原生方式处理，不使用 WebView，也不需要用户操作；无法自动连接时，节点进入不可用状态。FlClashM 将 VK Teams 凭据缓存（`teams-cache`）保存在节点配置旁，避免进程重启时注册新的访客。本地端口和 SOCKS5 服务凭据由 FlClashM 管理，而不是由配置提供。
 
+### Soar
+
+```yaml
+proxies:
+  - name: "soar"
+    type: soar
+    zone: "t.example.com"
+    pubkey: "<base64-ed25519-pubkey>"
+    resolvers: ["system", "builtin:cn"]
+proxy-groups:
+  - name: "main"
+    type: fallback
+    url: "https://example.org/generate_204"
+    proxies: ["DIRECT", "soar"]
+```
+
+`zone` 和 `pubkey` 必填，且必须与 `soar-server` 一致（可通过 `soar-server pubkey <key-file>` 获取 base64 公钥）。Soar 目前处于 pre-release 阶段：`soar-server` 版本需与 FlClashM 内置版本兼容。默认情况下 `soar-server` 仅允许出站端口 `80` 和 `443`（`-allow-ports`）。
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `zone` | 必填 | 委派给 `soar-server` 的域名（最长 45 个字符） |
+| `pubkey` | 必填 | base64 编码的 32 字节 Ed25519 服务器公钥 |
+| `resolvers` | `["system"]` | `system`、`builtin:global`、`builtin:ru`、`builtin:ir`、`builtin:cn`、IP、`IP:port`、CIDR 或公开 `https://` 列表 |
+| `tcp` | `auto` | DNS over TCP/53：`auto`、`on`、`only`（仅 TCP/53）、`off` |
+| `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
+
+当 `resolvers` 仅包含不超过 16 个显式地址且未使用 `builtin:*` 时，Soar 仅直接使用这些解析器；使用 `builtin:*` 或地址数超过 16 时会自动启用分批探测（每批 16 个）和按解析器集合区分的本地缓存，在已确认可用的解析器不足 16 个期间，客户端也可能向 Soar 内置公共 DNS 列表发送探测请求，且这些探测可能与等待已配置地址响应的过程并行重叠。网络变化会重启依赖系统 DNS 或启用自动探测的活动节点。禁止 `udp`、手动 `discover*`、本地端口、SOCKS5 凭据、缓存路径和日志路径。
+
 <a id="lifecycle"></a>
 
 ## 😴 自动启动与休眠
@@ -248,14 +276,14 @@ TURN 端口优先级：`turn-servers` 中的端口 → `turn-port` → VK 返回
 默认无需在 YAML 中编写生命周期配置——FlClashM 根据 mihomo 实时路由图自动管理内置节点（如需让某个重量节点保持常驻，可设置 `always-on: true`）：
 
 - **轻量节点（`naiveproxy`、`byedpi`）** 以及设置了 **`always-on: true` 的重量节点** 在准备配置时立即启动、不会休眠，并随时可用于界面延迟测试。
-- **重量节点（`olcrtc`、`stormdns`、`qwdtt`）** 仅在 VPN 运行期间且被活动规则或分组需要时启动：
+- **重量节点（`olcrtc`、`stormdns`、`qwdtt`、`soar`）** 仅在 VPN 运行期间且被活动规则或分组需要时启动：
   - 在 `select` 中仅运行当前选中的成员；
   - 在 `fallback` 中当前序成员不可用时按顺序依次唤醒（手动固定时立即唤醒）；Android 网络切换时会立即刷新活动的 `fallback` 分组，无需等待探测间隔；
   - 在 `url-test` 和 `load-balance` 中，当分组本身从活动规则或所选 `select` 分支可达时唤醒成员；
   - 支持 `dialer-proxy` 链、单节点规则（`MATCH, <节点>`）及 `Rule` / `Global` / `Direct` 模式（`Direct` 模式下所有重量节点休眠）。
 - 重量节点监听端口就绪后，FlClashM 使用对应分组的 `url` 进行探测，使 mihomo 立即切换流量。当节点不再被需要且 10 分钟内无活动连接时，进程自动停止（`休眠`）。唤醒失败采用指数退避（`15s` → `5m`），手动选择或网络切换时重置。
 
-公开 HTTPS 列表（`byedpi.strategies`、`stormdns.resolvers`）和 `byedpi.test-urls` 仅允许不含凭据和片段的公网 HTTP(S) 地址；本地及私有下载服务器地址会被拒绝。
+公开 HTTPS 列表（`byedpi.strategies`、`stormdns.resolvers`、`soar.resolvers`）和 `byedpi.test-urls` 仅允许不含凭据和片段的公网 HTTP(S) 地址；本地及私有下载服务器地址会被拒绝。
 
 <a id="apps"></a>
 

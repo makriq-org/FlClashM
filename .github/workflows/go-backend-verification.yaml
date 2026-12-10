@@ -6,6 +6,7 @@ on:
       - 'core/**'
       - 'tool/prepare_core.sh'
       - 'tool/check_byedpi.sh'
+      - 'tool/soar_client/**'
       - 'test/tool/byedpi_android_compat_test.c'
       - 'lib/product/runtime/byedpi_release.dart'
       - 'tool/patches/**'
@@ -18,6 +19,7 @@ on:
       - 'core/**'
       - 'tool/prepare_core.sh'
       - 'tool/check_byedpi.sh'
+      - 'tool/soar_client/**'
       - 'test/tool/byedpi_android_compat_test.c'
       - 'lib/product/runtime/byedpi_release.dart'
       - 'tool/patches/**'
@@ -71,3 +73,9 @@ jobs:
           CGO_ENABLED: '1'
           GOFLAGS: -mod=vendor
         run: go test -race ./...
+      - name: Test Soar client wrapper
+        working-directory: tool/soar_client
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...

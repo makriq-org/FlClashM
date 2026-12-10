@@ -1,0 +1,16 @@
+# Major domestic public recursive DNS resolvers in China.
+# One IP per line; comments starting with # are ignored.
+
+# AliDNS
+223.5.5.5
+223.6.6.6
+
+# DNSPod (Tencent)
+119.29.29.29
+
+# Baidu DNS
+180.76.76.76
+
+# 114DNS
+114.114.114.114
+114.114.115.115

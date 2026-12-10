@@ -79,6 +79,15 @@ func (e *ExternalCompiler) compile(ctx context.Context, config, patch Object, pr
 			}
 		}
 	}
+	var controllerAddr string
+	if rawController, hasPatchController := patch["external-controller"]; hasPatchController {
+		controllerAddr = text(rawController)
+	} else {
+		controllerAddr = text(config["external-controller"])
+	}
+	if port, ok := controllerPort(controllerAddr); ok {
+		reserved[port] = true
+	}
 	nodes := []Node{}
 	for _, slot := range proxySlots(config) {
 		entry := slot.values[slot.index]
@@ -112,6 +121,8 @@ func (e *ExternalCompiler) compile(ctx context.Context, config, patch Object, pr
 			start, size = 36200, 256
 		case "qwdtt":
 			start, size = 36500, 256
+		case "soar":
+			start, size = 36800, 256
 		}
 		start += e.PortOffset
 		seed := 0
@@ -153,6 +164,8 @@ func (e *ExternalCompiler) compile(ctx context.Context, config, patch Object, pr
 			err = e.buildStormDNS(ctx, raw, &node, username, password)
 		case "qwdtt":
 			err = buildQwdtt(raw, &node, username, password)
+		case "soar":
+			err = e.buildSoar(ctx, raw, &node, username, password)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s node %q: %w", kind, name, err)
@@ -175,6 +188,22 @@ var processServiceKey = sync.OnceValue(func() [32]byte {
 	rand.Read(key[:])
 	return key
 })
+
+func controllerPort(raw string) (int, bool) {
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return 0, false
+	}
+	idx := strings.LastIndex(addr, ":")
+	if idx < 0 || idx+1 >= len(addr) {
+		return 0, false
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(addr[idx+1:]))
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
 
 func (e *ExternalCompiler) serviceCredentials(nodeID string) (string, string) {
 	key := e.ServiceKey

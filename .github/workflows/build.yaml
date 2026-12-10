@@ -146,6 +146,7 @@ jobs:
             assets/runtimes/olcrtc
             assets/runtimes/stormdns
             assets/runtimes/qwdtt
+            assets/runtimes/soar
           overwrite: true
 
       - name: Upload Android core artifacts

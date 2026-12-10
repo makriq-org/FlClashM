@@ -283,7 +283,7 @@ func (c *runtimeCoordinator) launchNode(ctx context.Context, n *nodeRuntime, asy
 	if err := c.nodeOptions.Adapter.Start(ctx, launch); err != nil {
 		return err
 	}
-	startup := heavyStartupTimeout(n.plan.Type)
+	startup := heavyStartupTimeout(n.plan)
 	if !isHeavyNode(n.plan.Type) {
 		startup = 30 * time.Second
 	}

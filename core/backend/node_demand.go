@@ -14,11 +14,10 @@ const (
 )
 
 // isHeavyNode reports whether a transport is a heavy external transport
-// (olcrtc, stormdns, qwdtt) with long cold-start times and demand-managed
-// sleep/wake by default.
+// (olcrtc, stormdns, qwdtt, soar) with demand-managed sleep/wake by default.
 func isHeavyNode(kind string) bool {
 	switch kind {
-	case "olcrtc", "stormdns", "qwdtt":
+	case "olcrtc", "stormdns", "qwdtt", "soar":
 		return true
 	default:
 		return false
@@ -31,8 +30,11 @@ func isDemandManaged(plan NodePlan) bool {
 	return isHeavyNode(plan.Type) && !plan.AlwaysOn
 }
 
-func heavyStartupTimeout(kind string) time.Duration {
-	if kind == "stormdns" || kind == "qwdtt" {
+func heavyStartupTimeout(plan NodePlan) time.Duration {
+	if plan.Type == "stormdns" || plan.Type == "qwdtt" {
+		return 2 * time.Minute
+	}
+	if plan.Type == "soar" && plan.Metadata["soar-discover"] == "true" {
 		return 2 * time.Minute
 	}
 	return 30 * time.Second

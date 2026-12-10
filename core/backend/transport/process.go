@@ -49,7 +49,7 @@ type ProcessAdapter struct {
 	processes map[string]*process
 }
 
-var nodeID = regexp.MustCompile(`^(naiveproxy|olcrtc|byedpi|stormdns|qwdtt)-[0-9a-f]{32}(?:-probe-[0-9a-f]{32})?$`)
+var nodeID = regexp.MustCompile(`^(naiveproxy|olcrtc|byedpi|stormdns|qwdtt|soar)-[0-9a-f]{32}(?:-probe-[0-9a-f]{32})?$`)
 
 func (a *ProcessAdapter) directory(node backend.NodePlan) (string, error) {
 	if !nodeID.MatchString(node.ID) || !strings.HasPrefix(node.ID, node.Type+"-") {
@@ -74,7 +74,7 @@ func (a *ProcessAdapter) Prepare(ctx context.Context, node backend.NodePlan) err
 		return err
 	}
 	prefix := "built-in-proxies/" + node.Type + "/" + node.ID + "/"
-	allowed := map[string]bool{"config.json": true, "config.yaml": true, "client_config.toml": true, "client_resolvers.template": true}
+	allowed := map[string]bool{"config.json": true, "config.template.json": true, "config.yaml": true, "client_config.toml": true, "client_resolvers.template": true}
 	for key, body := range node.Files {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -111,6 +111,9 @@ func (a *ProcessAdapter) renderDNS(ctx context.Context, node backend.NodePlan, d
 		if len(dns) >= 16 {
 			break
 		}
+	}
+	if node.Type == "soar" {
+		return a.renderSoarDNS(directory, dns)
 	}
 	if node.Type == "qwdtt" {
 		name := filepath.Join(directory, "config.json")
@@ -252,7 +255,7 @@ func (a *ProcessAdapter) Start(ctx context.Context, launch backend.NodeLaunch) e
 	if launch.Port != 0 {
 		port = launch.Port
 	}
-	if node.Type == "stormdns" || node.Type == "olcrtc" || node.Type == "qwdtt" {
+	if node.Type == "stormdns" || node.Type == "olcrtc" || node.Type == "qwdtt" || node.Type == "soar" {
 		if err = a.renderDNS(ctx, node, directory); err != nil {
 			return err
 		}
@@ -267,6 +270,9 @@ func (a *ProcessAdapter) Start(ctx context.Context, launch backend.NodeLaunch) e
 	case "stormdns":
 		arguments = []string{"-config", filepath.Join(directory, "client_config.toml"), "-resolvers", filepath.Join(directory, "client_resolvers.txt")}
 	case "qwdtt":
+		// Секреты остаются в файле 0600; в argv только путь.
+		arguments = []string{"-config", filepath.Join(directory, "config.json")}
+	case "soar":
 		// Секреты остаются в файле 0600; в argv только путь.
 		arguments = []string{"-config", filepath.Join(directory, "config.json")}
 	case "byedpi":
@@ -336,7 +342,7 @@ func (a *ProcessAdapter) Start(ctx context.Context, launch backend.NodeLaunch) e
 	output := newProcessOutput(node.Type, a.Log, user, password)
 	command.Stdout = output
 	command.Stderr = output
-	p := &process{command: command, address: address, graceful: node.Type == "olcrtc" || node.Type == "qwdtt", done: make(chan struct{})}
+	p := &process{command: command, address: address, graceful: node.Type == "olcrtc" || node.Type == "qwdtt" || node.Type == "soar", done: make(chan struct{})}
 	started := make(chan error, 1)
 	pin := bindChildLifetime(command)
 	go func() {

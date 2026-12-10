@@ -10,6 +10,7 @@ import 'package:flclashx/product/runtime/byedpi_release.dart';
 import 'package:flclashx/product/runtime/naiveproxy_release.dart';
 import 'package:flclashx/product/runtime/olcrtc_release.dart';
 import 'package:flclashx/product/runtime/qwdtt_release.dart';
+import 'package:flclashx/product/runtime/soar_release.dart';
 import 'package:flclashx/product/runtime/stormdns_release.dart';
 
 const _appName = 'FlClashM';
@@ -23,6 +24,7 @@ const _olcRtcStampFile = 'assets/runtimes/olcrtc/android/release.txt';
 const _byedpiStampFile = 'assets/runtimes/byedpi/android/release.txt';
 const _stormDnsStampFile = 'assets/runtimes/stormdns/android/release.txt';
 const _qwdttStampFile = 'assets/runtimes/qwdtt/android/release.txt';
+const _soarStampFile = 'assets/runtimes/soar/android/release.txt';
 const _androidRuntimeJniRoot = 'android/app/src/main/jniLibs';
 final _projectRoot = File.fromUri(Platform.script).parent.absolute.path;
 
@@ -82,6 +84,7 @@ Future<void> main(List<String> args) async {
   await _syncOlcRtcAssets();
   await _syncStormDnsAssets();
   await _syncQwdttAssets();
+  await _syncSoarAssets();
   await _syncAndroidRuntimeNativeLibraries();
   if (command.out == 'runtime-assets') {
     return;
@@ -682,6 +685,13 @@ Future<void> _syncAndroidRuntimeNativeLibraries() async {
       fileName: qwdttAndroidNativeLibraryFileName,
     );
   }
+  for (final asset in soarReleaseAssets.values) {
+    await _copyRuntimeNativeLibrary(
+      sourcePath: asset.bundledAssetPath,
+      abi: asset.abi,
+      fileName: soarAndroidNativeLibraryFileName,
+    );
+  }
 }
 
 Future<void> _copyRuntimeNativeLibrary({
@@ -1207,6 +1217,159 @@ String _buildQwdttStamp() {
     ),
   ];
   return lines.join('\n');
+}
+
+Future<void> _syncSoarAssets() async {
+  _verifySoarWrapperModulePin();
+  final stamp = File(_projectPath(_soarStampFile));
+  final expectedStamp = _buildSoarStamp();
+  final assetFilesMatch = await _soarAssetsMatchDigests();
+
+  if (assetFilesMatch &&
+      stamp.existsSync() &&
+      (await stamp.readAsString()).trim() == expectedStamp) {
+    return;
+  }
+
+  final goExecutable =
+      Platform.environment['FLCLASHM_SOAR_GO'] ??
+      Platform.environment['FLCLASHM_OLCRTC_GO'] ??
+      'go';
+  await _requireGoVersion(
+    soarPinnedGoVersion,
+    executable: goExecutable,
+    requireUnpatched: true,
+  );
+  final targetRoot = Directory(_projectPath(soarBundledAssetRoot));
+  if (!targetRoot.existsSync()) {
+    targetRoot.createSync(recursive: true);
+  }
+
+  final ndkBin = _resolveNdkBinDir();
+  final wrapperDir = _projectPath('tool', 'soar_client');
+  for (final asset in soarReleaseAssets.values) {
+    final arch = _androidArches[asset.cliArch];
+    if (arch == null) {
+      throw StateError('Unknown soar Android arch ${asset.cliArch}');
+    }
+
+    final target = File(_projectPath(asset.bundledAssetPath));
+    target.parent.createSync(recursive: true);
+    if (target.existsSync()) {
+      await target.delete();
+    }
+
+    final env = <String, String>{
+      ...Platform.environment,
+      'GOOS': 'android',
+      'GOARCH': asset.goArch,
+      'CGO_ENABLED': '1',
+      'CC': _join(ndkBin.path, arch.toolchain),
+    };
+    if (asset.goArm != null) {
+      env['GOARM'] = asset.goArm!;
+    }
+
+    await _exec(
+      [
+        goExecutable,
+        'build',
+        '-buildvcs=false',
+        '-trimpath',
+        '-ldflags=-s -w -buildid=',
+        '-o',
+        target.path,
+        '.',
+      ],
+      environment: env,
+      workingDirectory: wrapperDir,
+      name: 'build soar Android ${asset.abi}',
+    );
+
+    final digest = sha256.convert(await target.readAsBytes()).toString();
+    if (digest != asset.sha256) {
+      throw StateError(
+        'soar ${asset.abi} digest mismatch: '
+        'expected ${asset.sha256}, got $digest',
+      );
+    }
+  }
+
+  stamp.parent.createSync(recursive: true);
+  await stamp.writeAsString('$expectedStamp\n', flush: true);
+}
+
+void _verifySoarWrapperModulePin() {
+  final goMod = File(_projectPath('tool', 'soar_client', 'go.mod'));
+  final contents = goMod.readAsStringSync();
+  final shortCommit = soarPinnedCommit.substring(0, 12);
+  final match = RegExp(
+    r'^\s*(?:require\s+)?github\.com/getlantern/soar\s+\S+-([0-9a-f]{12})\b',
+    multiLine: true,
+  ).firstMatch(contents);
+  if (match == null || match.group(1) != shortCommit) {
+    throw StateError(
+      'tool/soar_client/go.mod soar pin (${match?.group(1) ?? 'missing'}) '
+      'does not match soarPinnedCommit ($shortCommit) in '
+      'lib/product/runtime/soar_release.dart',
+    );
+  }
+}
+
+Future<bool> _soarAssetsMatchDigests() async {
+  for (final asset in soarReleaseAssets.values) {
+    final file = File(_projectPath(asset.bundledAssetPath));
+    if (!file.existsSync()) {
+      return false;
+    }
+    final digest = sha256.convert(await file.readAsBytes()).toString();
+    if (digest != asset.sha256) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String _buildSoarStamp() {
+  final lines = <String>[
+    soarPinnedReleaseTag,
+    soarSourceRepository,
+    soarPinnedGoVersion,
+    'toolchain:official',
+    'buildid=none',
+    'buildvcs=false',
+    'ndk-$soarPinnedNdkVersion',
+    'wrapper:${_soarWrapperDigest()}',
+    ...soarReleaseAssets.values.map(
+      (asset) =>
+          '${asset.abi}:${asset.goArch}:${asset.goArm ?? ''}:${asset.sha256}',
+    ),
+  ];
+  return lines.join('\n');
+}
+
+String _soarWrapperDigest() {
+  final dir = Directory(_projectPath('tool', 'soar_client'));
+  final files = dir
+      .listSync()
+      .whereType<File>()
+      .where((file) {
+        final name = _basename(file.path);
+        return name == 'go.mod' ||
+            name == 'go.sum' ||
+            (name.endsWith('.go') && !name.endsWith('_test.go'));
+      })
+      .toList()
+    ..sort((a, b) => _basename(a.path).compareTo(_basename(b.path)));
+  final bytes = BytesBuilder();
+  for (final file in files) {
+    bytes
+      ..add(utf8.encode(_basename(file.path)))
+      ..addByte(0)
+      ..add(file.readAsBytesSync())
+      ..addByte(0);
+  }
+  return sha256.convert(bytes.takeBytes()).toString();
 }
 
 String _buildStormDnsStamp() {

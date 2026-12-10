@@ -392,7 +392,7 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 				if !n.awake {
 					continue
 				}
-				if n.plan.Metadata["depends-on-system-dns"] != "true" && n.auto == nil {
+				if n.plan.Metadata["depends-on-system-dns"] != "true" && n.plan.Metadata["soar-discover"] != "true" && n.auto == nil {
 					continue
 				}
 				if err := c.nodeOptions.Adapter.Stop(ctx, id); err != nil {

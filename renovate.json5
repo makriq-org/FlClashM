@@ -179,6 +179,19 @@
   customManagers: [
     {
       customType: 'regex',
+      description: 'Отслеживать HEAD основной ветки Soar',
+      managerFilePatterns: ['/^lib/product/runtime/soar_release\\.dart$/'],
+      matchStrings: [
+        "const soarPinnedCommit = '(?<currentDigest>[0-9a-f]{40})';",
+      ],
+      currentValueTemplate: 'main',
+      depNameTemplate: 'Soar runtime',
+      packageNameTemplate: 'https://github.com/getlantern/soar',
+      datasourceTemplate: 'git-refs',
+      versioningTemplate: 'exact',
+    },
+    {
+      customType: 'regex',
       description: 'Отслеживать HEAD основной ветки StormDNS',
       managerFilePatterns: ['/^lib/product/runtime/stormdns_release\\.dart$/'],
       matchStrings: [

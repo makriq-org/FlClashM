@@ -380,6 +380,185 @@ func TestQwdttSystemResolverRequiresPhysicalDNS(t *testing.T) {
 	}
 }
 
+func soarPlan(t *testing.T, proxy string) (backend.NodePlan, *ProcessAdapter, string) {
+	t.Helper()
+	config, err := compile.ParseProfile("proxies: [" + proxy + "]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := (&compile.ExternalCompiler{}).Compile(context.Background(), config, compile.Object{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(plans[0])
+	var node backend.NodePlan
+	_ = json.Unmarshal(raw, &node)
+	adapter := &ProcessAdapter{Home: t.TempDir(), ABI: "host"}
+	if err = adapter.Prepare(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	directory, err := adapter.directory(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return node, adapter, directory
+}
+
+func TestSoarArtifactsDNSAndNetworkChanges(t *testing.T) {
+	t.Setenv("FLCLASHM_TRANSPORT_HELPER", "1")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pubkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	node, adapter, directory := soarPlan(t, `{name: soar, type: soar, zone: t.example.com, pubkey: '`+pubkey+`', resolvers: ['system', 'builtin:ru']}`)
+	adapter.Executables = map[string]string{"soar": executable}
+	currentDNS := []netip.Addr{netip.MustParseAddr("9.9.9.9")}
+	adapter.PhysicalDNS = func(context.Context) ([]netip.Addr, error) {
+		return currentDNS, nil
+	}
+	defer adapter.StopAll(context.Background())
+
+	if err = adapter.Start(context.Background(), backend.NodeLaunch{Node: node}); err != nil {
+		t.Fatal(err)
+	}
+	waitListener(t, node.Port)
+
+	argvRaw, err := os.ReadFile(filepath.Join(directory, ".argv.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var args []string
+	if err = json.Unmarshal(argvRaw, &args); err != nil {
+		t.Fatal(err)
+	}
+	if len(args) != 2 || args[0] != "-config" || args[1] != filepath.Join(directory, "config.json") {
+		t.Fatalf("argv %v", args)
+	}
+	if strings.Contains(string(argvRaw), pubkey) {
+		t.Fatal("pubkey leaked into argv")
+	}
+
+	readRendered := func() map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(directory, "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	first := readRendered()
+	firstCache, _ := first["cache_path"].(string)
+	if first["discover"] != true || firstCache == "" {
+		t.Fatalf("expected discovery and cache_path, got %v", first)
+	}
+	resolvers, _ := first["resolvers"].([]any)
+	if len(resolvers) != 1 || resolvers[0] != "9.9.9.9:53" {
+		t.Fatalf("expected rendered physical DNS, got %v", first["resolvers"])
+	}
+
+	if err = adapter.Stop(context.Background(), node.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Network change updates rendered DNS idempotently from config.template.json and rotates cache key.
+	currentDNS = []netip.Addr{netip.MustParseAddr("4.2.2.1")}
+	if err = adapter.renderDNS(context.Background(), node, directory); err != nil {
+		t.Fatal(err)
+	}
+	second := readRendered()
+	secondCache, _ := second["cache_path"].(string)
+	resolvers, _ = second["resolvers"].([]any)
+	if len(resolvers) != 1 || resolvers[0] != "4.2.2.1:53" {
+		t.Fatalf("network DNS update failed: %v", second["resolvers"])
+	}
+	if secondCache == "" || secondCache == firstCache {
+		t.Fatalf("cache_path did not rotate across physical DNS change: %q vs %q", firstCache, secondCache)
+	}
+
+	// Missing physical DNS with builtin fallback must still succeed using candidates.
+	currentDNS = nil
+	if err = adapter.renderDNS(context.Background(), node, directory); err != nil {
+		t.Fatalf("soar with builtin fallback should tolerate missing physical DNS: %v", err)
+	}
+}
+
+func TestSoarSystemOnlyRequiresPhysicalDNS(t *testing.T) {
+	const pubkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	node, adapter, directory := soarPlan(t, `{name: soar, type: soar, zone: t.example.com, pubkey: '`+pubkey+`', resolvers: ['system']}`)
+	if err := adapter.renderDNS(context.Background(), node, directory); err == nil {
+		t.Fatal("system-only soar accepted a missing physical DNS")
+	}
+}
+
+func TestSoarSmallExplicitListWithSystemKeepsDiscoveryDisabled(t *testing.T) {
+	const pubkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	for _, explicitCount := range []int{15, 16} {
+		t.Run(fmt.Sprintf("%d-explicit-with-system", explicitCount), func(t *testing.T) {
+			resolvers := make([]string, 0, explicitCount+1)
+			resolvers = append(resolvers, "'system'")
+			for i := 1; i <= explicitCount; i++ {
+				resolvers = append(resolvers, fmt.Sprintf("'198.51.100.%d'", i))
+			}
+			node, adapter, directory := soarPlan(t, `{name: soar, type: soar, zone: t.example.com, pubkey: '`+pubkey+`', resolvers: [`+strings.Join(resolvers, ", ")+`]}`)
+			adapter.PhysicalDNS = func(context.Context) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("9.9.9.9"), netip.MustParseAddr("4.2.2.1")}, nil
+			}
+			if err := adapter.renderDNS(context.Background(), node, directory); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(filepath.Join(directory, "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out map[string]any
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out["discover"] != false {
+				t.Fatalf("expanding system must not enable discovery for %d explicit IPs: %v", explicitCount, out)
+			}
+			if cands, _ := out["candidates"].([]any); len(cands) != 0 {
+				t.Fatalf("expected no candidates when discovery is off, got %v", cands)
+			}
+			if _, hasCache := out["cache_path"]; hasCache {
+				t.Fatalf("unexpected cache_path when discovery is off: %v", out["cache_path"])
+			}
+			if direct, _ := out["resolvers"].([]any); len(direct) != explicitCount+2 {
+				t.Fatalf("expected %d direct resolvers, got %d", explicitCount+2, len(direct))
+			}
+		})
+	}
+}
+
+func TestSoarExplicitBeforeSystemPreservesExplicitPort(t *testing.T) {
+	const pubkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	node, adapter, directory := soarPlan(t, `{name: soar, type: soar, zone: t.example.com, pubkey: '`+pubkey+`', resolvers: ['1.1.1.1:5353', 'system']}`)
+	adapter.PhysicalDNS = func(context.Context) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("9.9.9.9")}, nil
+	}
+	if err := adapter.renderDNS(context.Background(), node, directory); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(directory, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	direct, _ := out["resolvers"].([]any)
+	if len(direct) != 2 || direct[0] != "1.1.1.1:5353" || direct[1] != "9.9.9.9:53" {
+		t.Fatalf("explicit port before system was overwritten: %v", direct)
+	}
+}
+
 func TestOlcRTCSystemDNSUpdatesAcrossSleepAndNetworkChange(t *testing.T) {
 	compiler := compile.ExternalCompiler{}
 	config, err := compile.ParseProfile(`proxies: [{name: rtc, type: olcrtc, provider: jitsi, room: room, encryption-key: '` + strings.Repeat("a", 64) + `'}]`)
