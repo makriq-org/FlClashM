@@ -56,9 +56,10 @@ const (
 type resolverSource struct {
 	kind    resolverSourceKind
 	entries []resolver
+	bulk    bool
 }
 
-func parseBuiltinResolverList(spec string) ([]resolver, bool, error) {
+func parseBuiltinResolverList(spec string, seen map[netip.Addr]bool, seenPrefixes map[netip.Prefix]bool, limit int) ([]resolver, bool, error) {
 	lower := strings.ToLower(strings.TrimSpace(spec))
 	name, ok := strings.CutPrefix(lower, "builtin:")
 	if !ok {
@@ -72,40 +73,42 @@ func parseBuiltinResolverList(spec string) ([]resolver, bool, error) {
 	if err != nil {
 		return nil, true, err
 	}
-	entries := parseResolverTextList(string(body), maxResolverHosts)
-	if len(entries) == 0 {
+	entries, rawCount := parseResolverTextList(string(body), seen, seenPrefixes, limit)
+	if rawCount == 0 {
 		return nil, true, fmt.Errorf("builtin resolver list %q is empty", spec)
 	}
 	return entries, true, nil
 }
 
-func parseResolverTextList(body string, capLimit int) []resolver {
+func parseResolverTextList(body string, seen map[netip.Addr]bool, seenPrefixes map[netip.Prefix]bool, limit int) ([]resolver, int) {
 	entries := []resolver{}
+	rawCount := 0
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		parsed, err := expandResolverLiteral(line)
+		parsed, count, err := expandResolverLiteralBounded(line, seen, seenPrefixes, limit)
 		if err != nil {
 			continue
 		}
-		remaining := capLimit - len(entries)
-		if remaining <= 0 {
-			break
+		rawCount += count
+		if len(parsed) > 0 {
+			entries = append(entries, parsed...)
 		}
-		if len(parsed) > remaining {
-			parsed = parsed[:remaining]
-		}
-		entries = append(entries, parsed...)
-		if len(entries) >= capLimit {
+		if len(seen) >= limit {
 			break
 		}
 	}
-	return entries
+	return entries, rawCount
 }
 
 func expandResolverLiteral(value string) ([]resolver, error) {
+	entries, _, err := expandResolverLiteralBounded(value, map[netip.Addr]bool{}, nil, maxResolverHosts)
+	return entries, err
+}
+
+func expandResolverLiteralBounded(value string, seen map[netip.Addr]bool, seenPrefixes map[netip.Prefix]bool, limit int) ([]resolver, int, error) {
 	value = strings.TrimSpace(value)
 	port := uint16(53)
 	target := value
@@ -125,28 +128,29 @@ func expandResolverLiteral(value string) ([]resolver, error) {
 			if strings.Count(value, ":") == 1 {
 				host, p, _ = strings.Cut(value, ":")
 			} else {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		n, e := strconv.Atoi(p)
 		if e != nil || n < 1 || n > 65535 {
-			return nil, errors.New("invalid resolver port")
+			return nil, 0, errors.New("invalid resolver port")
 		}
 		port = uint16(n)
 		prefix, err = parse(host)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if prefix.Addr().Zone() != "" {
-		return nil, errors.New("resolver zone is unsupported")
+		return nil, 0, errors.New("resolver zone is unsupported")
 	}
 	hostBits := prefix.Addr().BitLen() - prefix.Bits()
 	if hostBits > 16 {
-		return nil, errors.New("resolver prefix exceeds host limit")
+		return nil, 0, errors.New("resolver prefix exceeds host limit")
 	}
 	count := 1 << hostBits
-	current := prefix.Masked().Addr()
+	masked := prefix.Masked()
+	current := masked.Addr()
 	if prefix.Addr().Is4() && hostBits > 1 {
 		count -= 2
 		current = current.Next()
@@ -154,12 +158,28 @@ func expandResolverLiteral(value string) ([]resolver, error) {
 		count--
 		current = current.Next()
 	}
-	entries := make([]resolver, 0, count)
+	if len(seen) >= limit || (seenPrefixes != nil && seenPrefixes[masked]) {
+		return nil, count, nil
+	}
+	alloc := min(count, limit-len(seen))
+	entries := make([]resolver, 0, alloc)
+	completed := true
 	for range count {
-		entries = append(entries, resolver{current.Unmap(), port})
+		if len(seen) >= limit {
+			completed = false
+			break
+		}
+		ip := current.Unmap()
+		if !seen[ip] {
+			seen[ip] = true
+			entries = append(entries, resolver{ip, port})
+		}
 		current = current.Next()
 	}
-	return entries, nil
+	if completed && seenPrefixes != nil {
+		seenPrefixes[masked] = true
+	}
+	return entries, count, nil
 }
 
 func (e *ExternalCompiler) parseResolverSources(ctx context.Context, kind string, value any) ([]resolverSource, bool, bool, error) {
@@ -172,8 +192,20 @@ func (e *ExternalCompiler) parseResolverSources(ctx context.Context, kind string
 			return nil, false, false, errors.New("resolvers must not be empty")
 		}
 	}
-	sources := make([]resolverSource, 0, len(values))
 	hasSystem := false
+	for _, v := range values {
+		if s, ok := v.(string); ok && strings.EqualFold(strings.TrimSpace(s), "system") {
+			hasSystem = true
+			break
+		}
+	}
+	limit := maxResolverHosts
+	if hasSystem {
+		limit -= 16
+	}
+	seen := map[netip.Addr]bool{}
+	seenPrefixes := map[netip.Prefix]bool{}
+	sources := make([]resolverSource, 0, len(values))
 	hasBuiltin := false
 	for _, v := range values {
 		if err := ctx.Err(); err != nil {
@@ -185,16 +217,15 @@ func (e *ExternalCompiler) parseResolverSources(ctx context.Context, kind string
 		}
 		s = strings.TrimSpace(s)
 		if strings.EqualFold(s, "system") {
-			hasSystem = true
 			sources = append(sources, resolverSource{kind: resolverSourceSystem})
 			continue
 		}
-		if entries, isBuiltin, err := parseBuiltinResolverList(s); isBuiltin {
+		if entries, isBuiltin, err := parseBuiltinResolverList(s, seen, seenPrefixes, limit); isBuiltin {
 			if err != nil {
 				return nil, false, false, err
 			}
 			hasBuiltin = true
-			sources = append(sources, resolverSource{kind: resolverSourceBuiltin, entries: entries})
+			sources = append(sources, resolverSource{kind: resolverSourceBuiltin, entries: entries, bulk: true})
 			continue
 		}
 		if strings.Contains(s, "://") || strings.HasPrefix(strings.ToLower(s), "http") {
@@ -202,38 +233,42 @@ func (e *ExternalCompiler) parseResolverSources(ctx context.Context, kind string
 				return nil, false, false, err
 			}
 			entries := []resolver{}
+			rawCount := 0
 			if e.Lists != nil {
 				body, err := e.Lists.Read(ctx, kind, s)
 				if err != nil && ctx.Err() != nil {
 					return nil, false, false, ctx.Err()
 				}
 				if err == nil {
-					entries = parseResolverTextList(body, maxResolverHosts)
+					entries, rawCount = parseResolverTextList(body, seen, seenPrefixes, limit)
 				}
 			}
-			sources = append(sources, resolverSource{kind: resolverSourceRemote, entries: entries})
+			sources = append(sources, resolverSource{
+				kind:    resolverSourceRemote,
+				entries: entries,
+				bulk:    rawCount > soarDirectResolverLimit,
+			})
 			continue
 		}
-		entries, err := expandResolverLiteral(s)
+		entries, rawCount, err := expandResolverLiteralBounded(s, seen, seenPrefixes, limit)
 		if err != nil {
 			return nil, false, false, fmt.Errorf("resolver %q: %w", s, err)
 		}
-		sources = append(sources, resolverSource{kind: resolverSourceLiteral, entries: entries})
+		sources = append(sources, resolverSource{
+			kind:    resolverSourceLiteral,
+			entries: entries,
+			bulk:    rawCount > soarDirectResolverLimit,
+		})
 	}
 	return sources, hasSystem, hasBuiltin, nil
 }
 
 func (e *ExternalCompiler) stormResolverLines(ctx context.Context, value any) ([]string, error) {
-	sources, hasSystem, _, err := e.parseResolverSources(ctx, "stormdns", value)
+	sources, _, _, err := e.parseResolverSources(ctx, "stormdns", value)
 	if err != nil {
 		return nil, err
 	}
-	limit := maxResolverHosts
-	if hasSystem {
-		limit -= 16
-	}
 	lines := []string{}
-	seen := map[netip.Addr]bool{}
 	marked := false
 	for _, src := range sources {
 		if src.kind == resolverSourceSystem {
@@ -244,13 +279,7 @@ func (e *ExternalCompiler) stormResolverLines(ctx context.Context, value any) ([
 			continue
 		}
 		for _, entry := range src.entries {
-			if len(seen) >= limit {
-				break
-			}
-			if !seen[entry.ip] {
-				seen[entry.ip] = true
-				lines = append(lines, entry.line())
-			}
+			lines = append(lines, entry.line())
 		}
 	}
 	if len(lines) == 0 {
@@ -271,38 +300,11 @@ func (e *ExternalCompiler) soarResolvers(ctx context.Context, value any) (soarRe
 	if err != nil {
 		return soarResolverPlan{}, err
 	}
-	limit := maxResolverHosts
-	if hasSystem {
-		limit -= 16
-	}
 
-	// Deduplicate all static entries in source order while keeping source metadata.
-	type taggedEntry struct {
-		kind resolverSourceKind
-		addr string
-		bulk bool
-	}
-	seen := map[netip.Addr]bool{}
-	ordered := []taggedEntry{}
 	totalStatic := 0
 	for _, src := range sources {
-		if src.kind == resolverSourceSystem {
-			continue
-		}
-		bulk := src.kind == resolverSourceBuiltin || len(src.entries) > soarDirectResolverLimit
-		for _, entry := range src.entries {
-			if len(seen) >= limit {
-				break
-			}
-			if !seen[entry.ip] {
-				seen[entry.ip] = true
-				totalStatic++
-				ordered = append(ordered, taggedEntry{
-					kind: src.kind,
-					addr: entry.addrPort(),
-					bulk: bulk,
-				})
-			}
+		if src.kind != resolverSourceSystem {
+			totalStatic += len(src.entries)
 		}
 	}
 	if !hasSystem && totalStatic == 0 {
@@ -325,33 +327,28 @@ func (e *ExternalCompiler) soarResolvers(ctx context.Context, value any) (soarRe
 				direct = append(direct, soarSystemDNS)
 				markedSystem = true
 			}
+			continue
 		}
-	}
-
-	if !discover {
-		for _, item := range ordered {
-			direct = append(direct, item.addr)
+		if !discover {
+			for _, entry := range src.entries {
+				direct = append(direct, entry.addrPort())
+			}
+			continue
 		}
-		return soarResolverPlan{
-			Direct:    direct,
-			Discover:  false,
-			HasSystem: hasSystem,
-		}, nil
-	}
-
-	for _, item := range ordered {
-		if !item.bulk && item.kind == resolverSourceLiteral && directStaticCount < soarDirectResolverLimit {
-			direct = append(direct, item.addr)
-			directStaticCount++
-		} else {
-			candidates = append(candidates, item.addr)
+		for _, entry := range src.entries {
+			if !src.bulk && src.kind == resolverSourceLiteral && directStaticCount < soarDirectResolverLimit {
+				direct = append(direct, entry.addrPort())
+				directStaticCount++
+			} else {
+				candidates = append(candidates, entry.addrPort())
+			}
 		}
 	}
 
 	return soarResolverPlan{
 		Direct:     direct,
 		Candidates: candidates,
-		Discover:   true,
+		Discover:   discover,
 		HasSystem:  hasSystem,
 	}, nil
 }

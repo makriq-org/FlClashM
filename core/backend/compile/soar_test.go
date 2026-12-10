@@ -66,6 +66,9 @@ func TestSoarDefaults(t *testing.T) {
 	if node.Metadata["depends-on-system-dns"] != "true" {
 		t.Fatalf("expected depends-on-system-dns=true, got %+v", node.Metadata)
 	}
+	if node.Metadata["soar-discover"] != "false" {
+		t.Fatalf("expected soar-discover=false, got %+v", node.Metadata)
+	}
 	if proxy["type"] != "socks5" || proxy["udp"] != false || proxy["port"] != node.Port {
 		t.Fatalf("unexpected rewritten proxy: %v", proxy)
 	}
@@ -96,8 +99,8 @@ func TestSoarBuiltinAndMultipleResolverLists(t *testing.T) {
 	if native["discover"] != true {
 		t.Fatalf("builtin lists must enable discovery: %v", native)
 	}
-	if node.Metadata["depends-on-system-dns"] != "true" {
-		t.Fatalf("expected depends-on-system-dns=true")
+	if node.Metadata["depends-on-system-dns"] != "true" || node.Metadata["soar-discover"] != "true" {
+		t.Fatalf("expected depends-on-system-dns=true and soar-discover=true, got %+v", node.Metadata)
 	}
 	direct := list(native["resolvers"])
 	if len(direct) != 2 || text(direct[0]) != soarSystemDNS || text(direct[1]) != "1.1.1.1:5353" {
@@ -225,5 +228,55 @@ func TestSoarValidation(t *testing.T) {
 				t.Fatalf("expected validation error for %s", name)
 			}
 		})
+	}
+}
+
+func TestSoarSystemSourceOrderPreserved(t *testing.T) {
+	// Direct mode: explicit before system keeps its position.
+	native, _, _, err := compileSoar(t, nil, `{name: Soar, type: soar, zone: t.example.com, pubkey: '`+testSoarPubkey+`', resolvers: ['1.1.1.1:5353', 'system', '8.8.8.8']}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := list(native["resolvers"])
+	if len(direct) != 3 || text(direct[0]) != "1.1.1.1:5353" || text(direct[1]) != soarSystemDNS || text(direct[2]) != "8.8.8.8:53" {
+		t.Fatalf("system marker lost source position in direct mode: %v", direct)
+	}
+
+	// Discovery mode: system still stays in direct at its source position and never enters candidates.
+	native, _, _, err = compileSoar(t, nil, `{name: Soar, type: soar, zone: t.example.com, pubkey: '`+testSoarPubkey+`', resolvers: ['1.1.1.1:5353', 'system', 'builtin:ru']}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct = list(native["resolvers"])
+	if len(direct) != 2 || text(direct[0]) != "1.1.1.1:5353" || text(direct[1]) != soarSystemDNS {
+		t.Fatalf("system marker lost source position in discovery mode: %v", direct)
+	}
+	for _, cand := range list(native["candidates"]) {
+		if text(cand) == soarSystemDNS {
+			t.Fatal("system marker leaked into discovery candidates")
+		}
+	}
+}
+
+func TestResolverExpansionBoundedBudget(t *testing.T) {
+	// 256 repeated /16 prefixes plus system must stay within maxResolverHosts - 16 without OOM.
+	entries := make([]string, 0, 260)
+	entries = append(entries, "'system'")
+	for range 256 {
+		entries = append(entries, "'198.18.0.0/16'")
+	}
+	entries = append(entries, "'198.19.0.0/16'")
+	native, _, _, err := compileSoar(t, nil, `{name: Soar, type: soar, zone: t.example.com, pubkey: '`+testSoarPubkey+`', resolvers: [`+strings.Join(entries, ", ")+`]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(list(native["candidates"])); got != maxResolverHosts-16 {
+		t.Fatalf("expected %d bounded candidates with system reserve, got %d", maxResolverHosts-16, got)
+	}
+
+	// Invalid trailing entry after budget exhaustion must still fail validation.
+	entries = append(entries, "'not-a-resolver'")
+	if _, _, _, err := compileSoar(t, nil, `{name: Soar, type: soar, zone: t.example.com, pubkey: '`+testSoarPubkey+`', resolvers: [`+strings.Join(entries, ", ")+`]}`); err == nil {
+		t.Fatal("expected invalid entry after budget exhaustion to fail validation")
 	}
 }

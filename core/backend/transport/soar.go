@@ -71,11 +71,10 @@ func (a *ProcessAdapter) renderSoarDNS(directory string, dns []string) error {
 		return errors.New("Soar resolved no resolvers")
 	}
 
-	if len(direct) > soarDirectResolverLimit {
+	if discover && len(direct) > soarDirectResolverLimit {
 		overflow := append([]string(nil), direct[soarDirectResolverLimit:]...)
 		direct = direct[:soarDirectResolverLimit]
 		candidates = append(overflow, candidates...)
-		discover = true
 	}
 
 	native["resolvers"] = direct

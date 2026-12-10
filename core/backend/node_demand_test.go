@@ -771,8 +771,77 @@ func TestSoarDemandManagedAndStartupTimeout(t *testing.T) {
 	if isDemandManaged(NodePlan{Type: "soar", AlwaysOn: true}) {
 		t.Fatal("always-on soar must bypass demand lifecycle")
 	}
-	if got := heavyStartupTimeout("soar"); got != 30*time.Second {
-		t.Fatalf("expected 30s startup timeout for soar, got %v", got)
+	if got := heavyStartupTimeout(NodePlan{Type: "soar"}); got != 30*time.Second {
+		t.Fatalf("expected 30s startup timeout for direct soar, got %v", got)
+	}
+	if got := heavyStartupTimeout(NodePlan{Type: "soar", Metadata: map[string]string{"soar-discover": "true"}}); got != 2*time.Minute {
+		t.Fatalf("expected 2m startup timeout for discovery soar, got %v", got)
+	}
+}
+
+func TestSoarDiscoveryRestartsOnNetworkChangeWithoutSystemDNS(t *testing.T) {
+	soarDiscover := NodePlan{
+		ID:       "soar-" + strings.Repeat("a", 32),
+		Name:     "SoarDiscover",
+		Type:     "soar",
+		Host:     "127.0.0.1",
+		Port:     36800,
+		AlwaysOn: true,
+		Metadata: map[string]string{
+			"depends-on-system-dns": "false",
+			"soar-discover":         "true",
+		},
+	}
+	soarDirect := NodePlan{
+		ID:       "soar-" + strings.Repeat("b", 32),
+		Name:     "SoarDirect",
+		Type:     "soar",
+		Host:     "127.0.0.1",
+		Port:     36801,
+		AlwaysOn: true,
+		Metadata: map[string]string{
+			"depends-on-system-dns": "false",
+			"soar-discover":         "false",
+		},
+	}
+	mechanism := newNodeHost()
+	engine := newHost()
+	platformEffects := &testDemandPlatformEngine{hostEngine: hostEngine{engine}}
+	b, err := Open(newStore(t), engine, platformEffects, nil, hostPlatform{engine}, NodeOptions{
+		Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
+		Now: mechanism.now, ManualTicks: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	run(t, b, "connect", "connect", nodeInput(soarDiscover, soarDirect))
+	mechanism.advance(time.Second)
+	_ = b.ReconcileNodes(context.Background())
+
+	mechanism.mu.Lock()
+	initialStarts := mechanism.starts
+	mechanism.mu.Unlock()
+
+	if err := b.coordinator.platformCommand(context.Background(), EngineCommand{
+		Method: "platform.event",
+		Params: mustMarshalEvent(PlatformEvent{Sequence: 1, Kind: "network", Scope: "wifi", Available: true, Validated: true}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.coordinator.platformCommand(context.Background(), EngineCommand{
+		Method: "platform.event",
+		Params: mustMarshalEvent(PlatformEvent{Sequence: 2, Kind: "network", Scope: "lte", Available: true, Validated: true}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mechanism.mu.Lock()
+	afterStarts := mechanism.starts
+	mechanism.mu.Unlock()
+	if afterStarts != initialStarts+1 {
+		t.Fatalf("expected only discovery soar node to restart on network change: initial=%d after=%d", initialStarts, afterStarts)
 	}
 }
 

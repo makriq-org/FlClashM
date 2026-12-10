@@ -48,6 +48,7 @@ func (e *ExternalCompiler) buildSoar(ctx context.Context, raw Object, node *Node
 	}
 
 	node.Metadata["depends-on-system-dns"] = strconv.FormatBool(plan.HasSystem)
+	node.Metadata["soar-discover"] = strconv.FormatBool(plan.Discover)
 	native := Object{
 		"zone":       zone,
 		"pubkey":     pubkey,

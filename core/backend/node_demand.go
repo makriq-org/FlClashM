@@ -30,8 +30,11 @@ func isDemandManaged(plan NodePlan) bool {
 	return isHeavyNode(plan.Type) && !plan.AlwaysOn
 }
 
-func heavyStartupTimeout(kind string) time.Duration {
-	if kind == "stormdns" || kind == "qwdtt" {
+func heavyStartupTimeout(plan NodePlan) time.Duration {
+	if plan.Type == "stormdns" || plan.Type == "qwdtt" {
+		return 2 * time.Minute
+	}
+	if plan.Type == "soar" && plan.Metadata["soar-discover"] == "true" {
 		return 2 * time.Minute
 	}
 	return 30 * time.Second
