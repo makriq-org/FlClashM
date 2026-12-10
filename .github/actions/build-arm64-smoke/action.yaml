@@ -38,14 +38,14 @@ runs:
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       with:
-        gradle-version: "9.8.2"
+        gradle-version: "9.9.3"
         # Fork PRs read the base cache; trusted branches and internal PRs warm it.
         cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
 
     - name: Setup Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: "1.27.3"
+        go-version: "1.27.4"
         cache: false
 
     - name: Cache Android Go modules and build outputs
