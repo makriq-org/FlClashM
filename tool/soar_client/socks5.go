@@ -120,6 +120,9 @@ func (s *socks5Server) handle(ctx context.Context, client net.Conn) {
 
 	_ = client.SetWriteDeadline(time.Now().Add(s.replyWait()))
 	if err := writeReply(client, socksRepSuccess); err != nil {
+		if dm, ok := remote.(dirtyMarker); ok {
+			dm.MarkDirty()
+		}
 		return
 	}
 	_ = client.SetWriteDeadline(time.Time{})
@@ -282,6 +285,12 @@ func relay(ctx context.Context, a, b net.Conn) {
 	copySide := func(dst, src net.Conn) {
 		_, err := io.Copy(dst, src)
 		if err != nil {
+			if dm, ok := a.(dirtyMarker); ok {
+				dm.MarkDirty()
+			}
+			if dm, ok := b.(dirtyMarker); ok {
+				dm.MarkDirty()
+			}
 			_ = a.Close()
 			_ = b.Close()
 		} else if cw, ok := dst.(closeWriter); ok {

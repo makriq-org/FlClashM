@@ -84,10 +84,11 @@ func buildSoarConfig(cfg fileConfig, key ed25519.PublicKey, logger *slog.Logger)
 		cache = &fileResolverCache{path: cfg.CachePath}
 	}
 	return soar.Config{
-		Zone:      cfg.Zone,
-		ServerKey: key,
-		Resolvers: cfg.Resolvers,
-		TCP:       cfg.TCP,
+		Zone:       cfg.Zone,
+		ServerKey:  key,
+		Resolvers:  cfg.Resolvers,
+		TCP:        cfg.TCP,
+		MaxStreams: soarMaxStreams,
 		Discovery: soar.Discovery{
 			Enabled:    discoverEnabled,
 			Candidates: cfg.Candidates,
@@ -104,11 +105,14 @@ func run(ctx context.Context, cfg fileConfig, key ed25519.PublicKey, logger *slo
 	}
 	defer ln.Close()
 
-	client, err := soar.NewClient(buildSoarConfig(cfg, key, logger))
+	soarCfg := buildSoarConfig(cfg, key, logger)
+	dialer, err := newSoarDialer(func() (dialClient, error) {
+		return soar.NewClient(soarCfg)
+	})
 	if err != nil {
 		return fmt.Errorf("create soar client: %w", err)
 	}
-	defer client.Close()
+	defer dialer.Close()
 
 	// Log hygiene: never log zone, pubkey, or SOCKS5 credentials.
 	logger.Info("soar socks5 listening", "listen", ln.Addr().String(), "resolvers", len(cfg.Resolvers), "candidates", len(cfg.Candidates), "discover", cfg.Discover || len(cfg.Candidates) > 0, "tcp", cfg.TCP)
@@ -116,7 +120,7 @@ func run(ctx context.Context, cfg fileConfig, key ed25519.PublicKey, logger *slo
 	server := &socks5Server{
 		username: cfg.Socks.Username,
 		password: cfg.Socks.Password,
-		dial:     client.DialContext,
+		dial:     dialer.DialContext,
 	}
 	return server.serve(ctx, ln)
 }

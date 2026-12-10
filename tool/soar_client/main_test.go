@@ -393,3 +393,193 @@ func TestRelayClosesBothSidesOnCopyError(t *testing.T) {
 		t.Fatalf("expected full Close instead of CloseWrite on copy error, got %d CloseWrite calls", remote.closeWrites)
 	}
 }
+
+type fakeDialClient struct {
+	mu      sync.Mutex
+	dialFn  func() (net.Conn, error)
+	closed  bool
+	closedC chan struct{}
+}
+
+func newFakeDialClient(dialFn func() (net.Conn, error)) *fakeDialClient {
+	return &fakeDialClient{
+		dialFn:  dialFn,
+		closedC: make(chan struct{}),
+	}
+}
+
+func (f *fakeDialClient) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f.dialFn()
+}
+
+func (f *fakeDialClient) Close() error {
+	f.mu.Lock()
+	if !f.closed {
+		f.closed = true
+		close(f.closedC)
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDialClient) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
+}
+
+func TestSoarDialerReclaimsDirtyClientWhenIdle(t *testing.T) {
+	var created []*fakeDialClient
+	var mu sync.Mutex
+	dialer, err := newSoarDialer(func() (dialClient, error) {
+		fc := newFakeDialClient(func() (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		})
+		mu.Lock()
+		created = append(created, fc)
+		mu.Unlock()
+		return fc, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+	dialer.reclaimDelay = 40 * time.Millisecond
+
+	conn, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.(dirtyMarker).MarkDirty()
+	_ = conn.Close()
+
+	select {
+	case <-created[0].closedC:
+	case <-time.After(time.Second):
+		t.Fatal("dirty idle soar client was not reclaimed within reclaimDelay")
+	}
+
+	conn2, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn2.Close()
+
+	mu.Lock()
+	count := len(created)
+	mu.Unlock()
+	if count != 2 {
+		t.Fatalf("expected fresh client after idle reclamation, got %d created", count)
+	}
+}
+
+func TestSoarDialerRotatesOnTooManyStreamsAndDrainsLiveConns(t *testing.T) {
+	var mu sync.Mutex
+	var created []*fakeDialClient
+	firstCalls := 0
+	dialer, err := newSoarDialer(func() (dialClient, error) {
+		mu.Lock()
+		idx := len(created)
+		mu.Unlock()
+		var fc *fakeDialClient
+		if idx == 0 {
+			fc = newFakeDialClient(func() (net.Conn, error) {
+				mu.Lock()
+				firstCalls++
+				call := firstCalls
+				mu.Unlock()
+				if call == 1 {
+					c1, c2 := net.Pipe()
+					go func() {
+						_, _ = io.Copy(io.Discard, c2)
+						_ = c2.Close()
+					}()
+					return c1, nil
+				}
+				return nil, errors.New("soar: too many streams")
+			})
+		} else {
+			fc = newFakeDialClient(func() (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			})
+		}
+		mu.Lock()
+		created = append(created, fc)
+		mu.Unlock()
+		return fc, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+	dialer.maxStreams = 4
+
+	// 1 live stream on client 0; remaining 3 slots simulated as leaked zombies.
+	liveConn, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Next dial hits "too many streams" with active (1) < maxStreams (4) -> rotates to client 1.
+	conn2, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("expected transparent rotation on zombie stream exhaustion, got: %v", err)
+	}
+	_ = conn2.Close()
+
+	if created[0].isClosed() {
+		t.Fatal("retired client was closed while a live stream was still active")
+	}
+
+	// Closing the last live stream on client 0 drains and closes it immediately.
+	_ = liveConn.Close()
+	select {
+	case <-created[0].closedC:
+	case <-time.After(time.Second):
+		t.Fatal("drained client was not closed after its last live stream ended")
+	}
+}
+
+func TestSoarDialerDoesNotRotateWhenAllSlotsActive(t *testing.T) {
+	createdCount := 0
+	dialer, err := newSoarDialer(func() (dialClient, error) {
+		createdCount++
+		calls := 0
+		return newFakeDialClient(func() (net.Conn, error) {
+			calls++
+			if calls <= 2 {
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			}
+			return nil, errors.New("soar: too many streams")
+		}), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+	dialer.maxStreams = 2
+
+	c1, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	if _, err := dialer.DialContext(context.Background(), "tcp", "example.com:443"); err == nil {
+		t.Fatal("expected too many streams when all slots are genuinely active")
+	}
+	if createdCount != 1 {
+		t.Fatalf("must not rotate when all slots are genuinely active, created=%d", createdCount)
+	}
+}
