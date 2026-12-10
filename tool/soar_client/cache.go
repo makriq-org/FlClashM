@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 type fileResolverCache struct {
+	mu   sync.Mutex
 	path string
 }
 
@@ -26,7 +28,16 @@ func (c *fileResolverCache) Load() []string {
 }
 
 func (c *fileResolverCache) Store(resolvers []string) {
+	c.storeIf(resolvers, nil)
+}
+
+func (c *fileResolverCache) storeIf(resolvers []string, allow func() bool) {
 	if c == nil || c.path == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if allow != nil && !allow() {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(c.path), 0700); err != nil {
@@ -63,4 +74,17 @@ func (c *fileResolverCache) Store(resolvers []string) {
 			cleanup = false
 		}
 	}
+}
+
+type guardedResolverCache struct {
+	base  *fileResolverCache
+	allow func() bool
+}
+
+func (g *guardedResolverCache) Load() []string {
+	return g.base.Load()
+}
+
+func (g *guardedResolverCache) Store(resolvers []string) {
+	g.base.storeIf(resolvers, g.allow)
 }

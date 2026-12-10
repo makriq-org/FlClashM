@@ -67,18 +67,23 @@ func (s *socks5Server) dialWait() time.Duration {
 }
 
 func (s *socks5Server) serve(ctx context.Context, ln net.Listener) error {
+	serveCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	go func() {
-		<-ctx.Done()
+	defer func() {
+		cancel()
 		_ = ln.Close()
+		wg.Wait()
 	}()
+
+	stop := context.AfterFunc(serveCtx, func() {
+		_ = ln.Close()
+	})
+	defer stop()
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if serveCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			var ne net.Error
@@ -90,13 +95,17 @@ func (s *socks5Server) serve(ctx context.Context, ln net.Listener) error {
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
-			s.handle(ctx, c)
+			s.handle(serveCtx, c)
 		}(conn)
 	}
 }
 
 func (s *socks5Server) handle(ctx context.Context, client net.Conn) {
 	defer client.Close()
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	defer stopClose()
 	_ = client.SetDeadline(time.Now().Add(s.handshakeWait()))
 
 	if err := s.negotiateAuth(client); err != nil {

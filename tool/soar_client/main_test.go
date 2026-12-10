@@ -52,13 +52,12 @@ func TestSOCKS5AuthAndConnectThroughSoar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dnsPC.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
+	serveErrCh := make(chan error, 1)
 	go func() {
-		_ = soar.Serve(ctx, dnsPC, soar.ServerConfig{
+		serveErrCh <- soar.Serve(ctx, dnsPC, soar.ServerConfig{
 			Zone:       "t.example.test",
 			PrivateKey: priv,
 			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -67,14 +66,25 @@ func TestSOCKS5AuthAndConnectThroughSoar(t *testing.T) {
 			Logger: slog.New(slog.DiscardHandler),
 		})
 	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-serveErrCh:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("soar.Serve returned unexpected error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			_ = dnsPC.Close()
+			t.Error("soar.Serve did not shut down in time")
+		}
+	})
 
-	// Pick a free loopback port for the SOCKS5 listener.
-	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// Bind a free loopback port and hand the open listener directly to runWithListener.
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	socksAddr := probeLn.Addr().String()
-	_ = probeLn.Close()
+	socksAddr := socksLn.Addr().String()
 
 	cfg := fileConfig{
 		Zone:      "t.example.test",
@@ -90,27 +100,40 @@ func TestSOCKS5AuthAndConnectThroughSoar(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- run(ctx, cfg, pub, slog.New(slog.DiscardHandler))
+		errCh <- runWithListener(ctx, socksLn, cfg, pub, slog.New(slog.DiscardHandler))
 	}()
 
-	// Wait for the SOCKS5 port to accept connections.
-	var conn net.Conn
+	// Wait for the SOCKS5 listener to accept connections, failing fast if run or Serve exits early.
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err = net.DialTimeout("tcp", socksAddr, 200*time.Millisecond)
-		if err == nil {
+	for {
+		select {
+		case err := <-errCh:
+			t.Fatalf("soar client exited before becoming ready: %v", err)
+		case err := <-serveErrCh:
+			t.Fatalf("soar server exited before client became ready: %v", err)
+		default:
+		}
+		conn, dialErr := net.DialTimeout("tcp", socksAddr, 200*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
 			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("socks5 listener did not start: %v", dialErr)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if err != nil {
-		t.Fatalf("socks5 listener did not start: %v", err)
-	}
-	_ = conn.Close()
 
-	// 1. Wrong password must be rejected.
-	if err := socks5Connect(socksAddr, "test-user", "wrong", echoLn.Addr().String(), nil); err == nil {
-		t.Fatal("expected authentication failure with wrong password")
+	// 1. Wrong password must be rejected with an explicit RFC 1929 auth failure.
+	badConn, err := net.DialTimeout("tcp", socksAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badConn.SetDeadline(time.Now().Add(5 * time.Second))
+	authErr := socks5Auth(badConn, "test-user", "wrong")
+	_ = badConn.Close()
+	if !errors.Is(authErr, os.ErrPermission) {
+		t.Fatalf("expected explicit authentication rejection (os.ErrPermission), got: %v", authErr)
 	}
 
 	// 2. UDP ASSOCIATE must be rejected.
@@ -709,5 +732,296 @@ func TestSoarDialerEvictsOldestDrainingClientAtCapacity(t *testing.T) {
 	}
 	if c1.isClosed() || c2.isClosed() || c3.isClosed() {
 		t.Fatalf("newer clients should still be open: c1=%v c2=%v c3=%v", c1.isClosed(), c2.isClosed(), c3.isClosed())
+	}
+}
+
+func TestSoarDialerConcurrentTooManyStreamsRetriesOnRotatedClient(t *testing.T) {
+	var mu sync.Mutex
+	var created []*fakeDialClient
+	bothInDial := make(chan struct{}, 2)
+	releaseDial := make(chan struct{})
+	dialer, err := newSoarDialer(func() (dialClient, error) {
+		mu.Lock()
+		idx := len(created)
+		mu.Unlock()
+		var fc *fakeDialClient
+		if idx == 0 {
+			fc = newFakeDialClient(func() (net.Conn, error) {
+				bothInDial <- struct{}{}
+				<-releaseDial
+				return nil, errors.New("soar: too many streams")
+			})
+		} else {
+			fc = newFakeDialClient(func() (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			})
+		}
+		mu.Lock()
+		created = append(created, fc)
+		mu.Unlock()
+		return fc, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+	dialer.maxStreams = 4
+
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			c, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+			if err == nil {
+				_ = c.Close()
+			}
+			errs <- err
+		}()
+	}
+
+	<-bothInDial
+	<-bothInDial
+	close(releaseDial)
+
+	for i := range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent dial %d failed instead of retrying on rotated client: %v", i, err)
+		}
+	}
+}
+
+func TestSoarDialerIgnoresStaleReclaimGeneration(t *testing.T) {
+	var created []*fakeDialClient
+	dialer, err := newSoarDialer(func() (dialClient, error) {
+		fc := newFakeDialClient(func() (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		})
+		created = append(created, fc)
+		return fc, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+	dialer.reclaimDelay = time.Hour
+
+	conn, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.(dirtyMarker).MarkDirty()
+	_ = conn.Close()
+
+	dialer.mu.Lock()
+	mc := dialer.current
+	staleGen := mc.reclaimGen
+	dialer.mu.Unlock()
+
+	// Another connection opens and closes, advancing reclaimGen.
+	conn2, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn2.Close()
+
+	// Firing a stale timer callback must not close the active client.
+	dialer.reclaimIfIdle(mc, staleGen)
+	if created[0].isClosed() {
+		t.Fatal("stale reclaim callback closed client after generation changed")
+	}
+
+	// Firing the current generation callback must reclaim the idle dirty client.
+	dialer.mu.Lock()
+	currentGen := mc.reclaimGen
+	dialer.mu.Unlock()
+	dialer.reclaimIfIdle(mc, currentGen)
+	if !created[0].isClosed() {
+		t.Fatal("current reclaim callback failed to close idle dirty client")
+	}
+}
+
+func TestSoarDialerRetiredClientCannotOverwriteResolverCache(t *testing.T) {
+	cachePath := filepath.Join(t.TempDir(), "resolvers.json")
+	baseCache := &fileResolverCache{path: cachePath}
+
+	var mu sync.Mutex
+	var caches []*guardedResolverCache
+	firstCalls := 0
+	dialer, err := newSoarDialerWithCacheGuard(func(canStore func() bool) (dialClient, error) {
+		mu.Lock()
+		idx := len(caches)
+		caches = append(caches, &guardedResolverCache{base: baseCache, allow: canStore})
+		mu.Unlock()
+		if idx == 0 {
+			return newFakeDialClient(func() (net.Conn, error) {
+				mu.Lock()
+				firstCalls++
+				call := firstCalls
+				mu.Unlock()
+				if call == 1 {
+					c1, c2 := net.Pipe()
+					go func() {
+						_, _ = io.Copy(io.Discard, c2)
+						_ = c2.Close()
+					}()
+					return c1, nil
+				}
+				return nil, errors.New("soar: too many streams")
+			}), nil
+		}
+		return newFakeDialClient(func() (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialer.Close()
+	dialer.maxStreams = 4
+
+	liveConn, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveConn.Close()
+
+	// Trigger rotation so client 0 moves to draining while liveConn stays open.
+	c2, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.Close()
+
+	mu.Lock()
+	oldCache, newCache := caches[0], caches[1]
+	mu.Unlock()
+
+	newCache.Store([]string{"9.9.9.9:53"})
+	oldCache.Store([]string{"1.1.1.1:53"})
+
+	if got := baseCache.Load(); !slices.Equal(got, []string{"9.9.9.9:53"}) {
+		t.Fatalf("draining client overwrote current client cache: got %v", got)
+	}
+}
+
+type scriptedAcceptListener struct {
+	mu      sync.Mutex
+	conns   []net.Conn
+	err     error
+	closed  bool
+	closedC chan struct{}
+	addr    net.Addr
+}
+
+func (l *scriptedAcceptListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.conns) > 0 {
+		c := l.conns[0]
+		l.conns = l.conns[1:]
+		return c, nil
+	}
+	if l.closed {
+		return nil, net.ErrClosed
+	}
+	return nil, l.err
+}
+
+func (l *scriptedAcceptListener) Close() error {
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.closedC)
+	}
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *scriptedAcceptListener) Addr() net.Addr { return l.addr }
+
+func TestSOCKS5ServeCancelsActiveHandlersOnFatalAcceptError(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	fatalErr := errors.New("accept: too many open files")
+	ln := &scriptedAcceptListener{
+		conns:   []net.Conn{c1},
+		err:     fatalErr,
+		closedC: make(chan struct{}),
+		addr:    &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1},
+	}
+
+	srv := &socks5Server{
+		username:         "u",
+		password:         "p",
+		handshakeTimeout: 10 * time.Second,
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, errors.New("unused")
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.serve(context.Background(), ln)
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, fatalErr) {
+			t.Fatalf("expected fatal accept error %v, got %v", fatalErr, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve hung waiting for active handler after fatal Accept error")
+	}
+	select {
+	case <-ln.closedC:
+	default:
+		t.Fatal("listener was not closed on fatal Accept error")
+	}
+}
+
+func TestSOCKS5HandleAbortsIdleHandshakeOnCancel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &socks5Server{
+		username:         "u",
+		password:         "p",
+		handshakeTimeout: 15 * time.Second,
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, errors.New("unused")
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.serve(ctx, ln)
+	}()
+
+	idleConn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idleConn.Close()
+
+	// Give serve a moment to accept the idle connection without sending any SOCKS bytes.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve waited for handshakeTimeout instead of aborting idle client on cancel")
 	}
 }

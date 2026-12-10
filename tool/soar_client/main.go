@@ -77,11 +77,10 @@ func loadConfig(path string) (fileConfig, ed25519.PublicKey, error) {
 	return cfg, ed25519.PublicKey(keyBytes), nil
 }
 
-func buildSoarConfig(cfg fileConfig, key ed25519.PublicKey, logger *slog.Logger) soar.Config {
+func buildSoarConfig(cfg fileConfig, key ed25519.PublicKey, logger *slog.Logger, cache soar.ResolverCache) soar.Config {
 	discoverEnabled := cfg.Discover || len(cfg.Candidates) > 0
-	var cache soar.ResolverCache
-	if discoverEnabled && strings.TrimSpace(cfg.CachePath) != "" {
-		cache = &fileResolverCache{path: cfg.CachePath}
+	if !discoverEnabled {
+		cache = nil
 	}
 	return soar.Config{
 		Zone:       cfg.Zone,
@@ -103,11 +102,22 @@ func run(ctx context.Context, cfg fileConfig, key ed25519.PublicKey, logger *slo
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Socks.Listen, err)
 	}
+	return runWithListener(ctx, ln, cfg, key, logger)
+}
+
+func runWithListener(ctx context.Context, ln net.Listener, cfg fileConfig, key ed25519.PublicKey, logger *slog.Logger) error {
 	defer ln.Close()
 
-	soarCfg := buildSoarConfig(cfg, key, logger)
-	dialer, err := newSoarDialer(func() (dialClient, error) {
-		return soar.NewClient(soarCfg)
+	var baseCache *fileResolverCache
+	if strings.TrimSpace(cfg.CachePath) != "" {
+		baseCache = &fileResolverCache{path: cfg.CachePath}
+	}
+	dialer, err := newSoarDialerWithCacheGuard(func(canStore func() bool) (dialClient, error) {
+		var cache soar.ResolverCache
+		if baseCache != nil {
+			cache = &guardedResolverCache{base: baseCache, allow: canStore}
+		}
+		return soar.NewClient(buildSoarConfig(cfg, key, logger, cache))
 	})
 	if err != nil {
 		return fmt.Errorf("create soar client: %w", err)

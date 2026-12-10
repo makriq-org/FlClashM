@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,10 +31,19 @@ type managedClient struct {
 	active       int
 	dirty        bool
 	retired      bool
+	rotated      bool
+	retiredFlag  *atomic.Bool
 	retiredAt    time.Time
 	reclaimTimer *time.Timer
+	reclaimGen   uint64
 	drainTimer   *time.Timer
 	closeOnce    sync.Once
+}
+
+func (mc *managedClient) markRetiredFlag() {
+	if mc.retiredFlag != nil {
+		mc.retiredFlag.Store(true)
+	}
 }
 
 func (mc *managedClient) closeClient() {
@@ -45,7 +55,7 @@ func (mc *managedClient) closeClient() {
 // soarDialer manages a soar.Client and recovers stream slots that soar.Conn.Close()
 // leaves occupied when upload data or FIN remains unacknowledged by the peer.
 type soarDialer struct {
-	newClient    func() (dialClient, error)
+	newClient    func(canStore func() bool) (dialClient, error)
 	maxStreams   int
 	reclaimDelay time.Duration
 	drainTimeout time.Duration
@@ -58,8 +68,16 @@ type soarDialer struct {
 }
 
 func newSoarDialer(factory func() (dialClient, error)) (*soarDialer, error) {
-	initial, err := factory()
+	return newSoarDialerWithCacheGuard(func(_ func() bool) (dialClient, error) {
+		return factory()
+	})
+}
+
+func newSoarDialerWithCacheGuard(factory func(canStore func() bool) (dialClient, error)) (*soarDialer, error) {
+	retiredFlag := &atomic.Bool{}
+	initial, err := factory(func() bool { return !retiredFlag.Load() })
 	if err != nil {
+		retiredFlag.Store(true)
 		return nil, err
 	}
 	return &soarDialer{
@@ -68,7 +86,7 @@ func newSoarDialer(factory func() (dialClient, error)) (*soarDialer, error) {
 		reclaimDelay: soarReclaimDelay,
 		drainTimeout: soarDrainTimeout,
 		maxDraining:  soarMaxDraining,
-		current:      &managedClient{client: initial},
+		current:      &managedClient{client: initial, retiredFlag: retiredFlag},
 		draining:     make(map[*managedClient]struct{}),
 	}, nil
 }
@@ -109,39 +127,37 @@ func (d *soarDialer) acquire() (*managedClient, error) {
 	}
 	if d.current != nil {
 		mc := d.current
-		if mc.reclaimTimer != nil {
-			mc.reclaimTimer.Stop()
-			mc.reclaimTimer = nil
-		}
+		d.stopReclaimLocked(mc)
 		mc.active++
 		d.mu.Unlock()
 		return mc, nil
 	}
 	d.mu.Unlock()
 
-	created, err := d.newClient()
+	retiredFlag := &atomic.Bool{}
+	created, err := d.newClient(func() bool { return !retiredFlag.Load() })
 	if err != nil {
+		retiredFlag.Store(true)
 		return nil, err
 	}
 
 	d.mu.Lock()
 	if d.closed {
+		retiredFlag.Store(true)
 		d.mu.Unlock()
 		_ = created.Close()
 		return nil, net.ErrClosed
 	}
 	if d.current != nil {
+		retiredFlag.Store(true)
 		mc := d.current
-		if mc.reclaimTimer != nil {
-			mc.reclaimTimer.Stop()
-			mc.reclaimTimer = nil
-		}
+		d.stopReclaimLocked(mc)
 		mc.active++
 		d.mu.Unlock()
 		_ = created.Close()
 		return mc, nil
 	}
-	mc := &managedClient{client: created, active: 1}
+	mc := &managedClient{client: created, active: 1, retiredFlag: retiredFlag}
 	d.current = mc
 	d.mu.Unlock()
 	return mc, nil
@@ -168,17 +184,19 @@ func (d *soarDialer) DialContext(ctx context.Context, network, addr string) (net
 					toClose = append(toClose, evicted)
 				}
 			}
+			if attempt == 0 && isTooManyStreamsErr(err) && mc.rotated && !d.closed {
+				rotate = true
+			}
 		} else if attempt == 0 && isTooManyStreamsErr(err) && mc == d.current && mc.active < d.maxStreamsLimit() {
 			// Fewer active SOCKS5 streams than MaxStreams while soar reports
 			// "too many streams" means closed streams are pinned unacknowledged.
 			// Retire this client (draining any remaining live streams up to
 			// drainTimeout, evicting the oldest draining client if at capacity)
 			// and dial on a fresh client.
-			if mc.reclaimTimer != nil {
-				mc.reclaimTimer.Stop()
-				mc.reclaimTimer = nil
-			}
+			d.stopReclaimLocked(mc)
 			mc.retired = true
+			mc.rotated = true
+			mc.markRetiredFlag()
 			mc.retiredAt = time.Now()
 			d.current = nil
 			if mc.active == 0 {
@@ -272,23 +290,34 @@ func (d *soarDialer) forceCloseDraining(mc *managedClient) {
 	}
 }
 
+func (d *soarDialer) stopReclaimLocked(mc *managedClient) {
+	mc.reclaimGen++
+	if mc.reclaimTimer != nil {
+		mc.reclaimTimer.Stop()
+		mc.reclaimTimer = nil
+	}
+}
+
 func (d *soarDialer) scheduleReclaimLocked(mc *managedClient) {
+	mc.reclaimGen++
+	gen := mc.reclaimGen
 	if mc.reclaimTimer != nil {
 		mc.reclaimTimer.Stop()
 	}
 	mc.reclaimTimer = time.AfterFunc(d.reclaimWait(), func() {
-		d.reclaimIfIdle(mc)
+		d.reclaimIfIdle(mc, gen)
 	})
 }
 
-func (d *soarDialer) reclaimIfIdle(mc *managedClient) {
+func (d *soarDialer) reclaimIfIdle(mc *managedClient, gen uint64) {
 	d.mu.Lock()
-	if d.closed || mc.retired || mc != d.current || mc.active != 0 || !mc.dirty {
+	if d.closed || mc.retired || mc != d.current || mc.active != 0 || !mc.dirty || mc.reclaimGen != gen {
 		d.mu.Unlock()
 		return
 	}
 	mc.reclaimTimer = nil
 	mc.retired = true
+	mc.markRetiredFlag()
 	d.current = nil
 	d.mu.Unlock()
 
@@ -304,19 +333,15 @@ func (d *soarDialer) Close() error {
 	d.closed = true
 	var toClose []*managedClient
 	if d.current != nil {
-		if d.current.reclaimTimer != nil {
-			d.current.reclaimTimer.Stop()
-			d.current.reclaimTimer = nil
-		}
+		d.stopReclaimLocked(d.current)
 		d.current.retired = true
+		d.current.markRetiredFlag()
 		toClose = append(toClose, d.current)
 		d.current = nil
 	}
 	for mc := range d.draining {
-		if mc.reclaimTimer != nil {
-			mc.reclaimTimer.Stop()
-			mc.reclaimTimer = nil
-		}
+		d.stopReclaimLocked(mc)
+		mc.markRetiredFlag()
 		if mc.drainTimer != nil {
 			mc.drainTimer.Stop()
 			mc.drainTimer = nil
