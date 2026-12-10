@@ -108,6 +108,7 @@ func (c *runtimeCoordinator) openPlatformPolicy() {
 	if c.nodeOptions != nil && c.nodeOptions.ManualTicks {
 		return
 	}
+	c.workers.Add(1)
 	go c.platformLoop(ctx)
 }
 
@@ -131,6 +132,7 @@ func (c *runtimeCoordinator) platformStarted(ctx context.Context) error {
 	return effects.Awake(ctx, awake)
 }
 func (c *runtimeCoordinator) platformLoop(ctx context.Context) {
+	defer c.workers.Done()
 	b := &Backend{c}
 	for {
 		c.mu.Lock()
@@ -381,39 +383,42 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 			return err
 		}
 	}
-	if running && event.Kind == "network" && network.Sequence != 0 && networkChanged && c.nodeOptions != nil {
+	networkRecovered := event.Kind == "network" && event.Available && (networkChanged || !network.Available || (!network.Validated && event.Validated))
+	if running && event.Kind == "network" && network.Sequence != 0 && (networkChanged || networkRecovered) && c.nodeOptions != nil {
 		c.resetHeavyBackoff()
-		for _, id := range c.nodeOrder {
-			n := c.nodes[id]
-			if !n.awake {
-				continue
-			}
-			if n.plan.Metadata["depends-on-system-dns"] != "true" && n.auto == nil {
-				continue
-			}
-			if err := c.nodeOptions.Adapter.Stop(ctx, id); err != nil {
-				return err
-			}
-			err := c.nodeOptions.Adapter.Prepare(ctx, n.plan.Clone())
-			if err == nil && n.auto != nil {
-				err = c.selectForeground(ctx, n)
-			}
-			if err == nil {
-				err = c.launchNode(ctx, n, isHeavyNode(n.plan.Type))
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				if isDemandManaged(n.plan) {
-					n.awake = false
-					n.observed = "sleeping"
-					n.wakeFailures++
-					n.retryUntil = now.Add(wakeBackoff(n.wakeFailures))
-				} else {
-					n.awake = true
-					n.observed = "degraded"
-					n.retryUntil = now.Add(5 * time.Minute)
+		if networkChanged {
+			for _, id := range c.nodeOrder {
+				n := c.nodes[id]
+				if !n.awake {
+					continue
+				}
+				if n.plan.Metadata["depends-on-system-dns"] != "true" && n.auto == nil {
+					continue
+				}
+				if err := c.nodeOptions.Adapter.Stop(ctx, id); err != nil {
+					return err
+				}
+				err := c.nodeOptions.Adapter.Prepare(ctx, n.plan.Clone())
+				if err == nil && n.auto != nil {
+					err = c.selectForeground(ctx, n)
+				}
+				if err == nil {
+					err = c.launchNode(ctx, n, isHeavyNode(n.plan.Type))
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err != nil {
+					if isDemandManaged(n.plan) {
+						n.awake = false
+						n.observed = "sleeping"
+						n.wakeFailures++
+						n.retryUntil = now.Add(wakeBackoff(n.wakeFailures))
+					} else {
+						n.awake = true
+						n.observed = "degraded"
+						n.retryUntil = now.Add(5 * time.Minute)
+					}
 				}
 			}
 		}

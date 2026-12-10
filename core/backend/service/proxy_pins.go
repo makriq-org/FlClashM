@@ -41,19 +41,45 @@ func (a *App) reconcileProxyPins(ctx context.Context, read func(context.Context)
 	if err != nil {
 		return
 	}
+	unready := map[string]bool{}
+	for _, node := range snapshot.Nodes {
+		if !node.Awake || node.State == "sleeping" || node.State == "starting" {
+			unready[node.Name] = true
+		}
+	}
+	dialers := map[string]string{}
+	if proxies, ok := prepared.Config["proxies"].([]any); ok {
+		for _, entry := range proxies {
+			item, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := item["name"].(string)
+			dialer, _ := item["dialer-proxy"].(string)
+			if name != "" && dialer != "" {
+				dialers[name] = dialer
+			}
+		}
+	}
+	dependsOnUnready := func(target string) bool {
+		seen := map[string]bool{}
+		for name := target; name != "" && !seen[name]; name = dialers[name] {
+			seen[name] = true
+			if unready[name] {
+				return true
+			}
+		}
+		return false
+	}
 	changed := false
 	for group, pin := range selected {
 		if pin == "" || prepared.Selected[group] != pin {
 			continue
 		}
-		manual := false
-		for _, node := range prepared.Nodes {
-			if node.Name == pin {
-				manual = true
-				break
-			}
-		}
-		if manual {
+		// Keep pins targeting sleeping/starting external nodes (directly or
+		// through dialer-proxy) until the node finishes waking up; once the
+		// node is running, let mihomo's fallback failover clear the pin.
+		if dependsOnUnready(pin) {
 			continue
 		}
 		if value, ok := fixed[group]; ok && value == "" {

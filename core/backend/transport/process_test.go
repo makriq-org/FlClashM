@@ -380,6 +380,52 @@ func TestQwdttSystemResolverRequiresPhysicalDNS(t *testing.T) {
 	}
 }
 
+func TestOlcRTCSystemDNSUpdatesAcrossSleepAndNetworkChange(t *testing.T) {
+	compiler := compile.ExternalCompiler{}
+	config, err := compile.ParseProfile(`proxies: [{name: rtc, type: olcrtc, provider: jitsi, room: room, encryption-key: '` + strings.Repeat("a", 64) + `'}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := compiler.Compile(context.Background(), config, compile.Object{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(plans[0])
+	var node backend.NodePlan
+	_ = json.Unmarshal(raw, &node)
+
+	currentDNS := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	adapter := &ProcessAdapter{
+		Home:        t.TempDir(),
+		ABI:         "host",
+		PhysicalDNS: func(context.Context) ([]netip.Addr, error) { return currentDNS, nil },
+	}
+	if err = adapter.Prepare(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	directory, err := adapter.directory(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First wake on Wi-Fi writes 192.0.2.10:53 into config.yaml.
+	if err = adapter.renderDNS(context.Background(), node, directory); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(directory, "config.yaml"))
+	if err != nil || !strings.Contains(string(body), `"dns":"192.0.2.10:53"`) {
+		t.Fatalf("first wake DNS not rendered: %q (%v)", body, err)
+	}
+	// Node sleeps, network switches to cellular DNS without Prepare, then wakes again.
+	currentDNS = []netip.Addr{netip.MustParseAddr("198.51.100.20")}
+	if err = adapter.renderDNS(context.Background(), node, directory); err != nil {
+		t.Fatal(err)
+	}
+	body, err = os.ReadFile(filepath.Join(directory, "config.yaml"))
+	if err != nil || !strings.Contains(string(body), `"dns":"198.51.100.20:53"`) {
+		t.Fatalf("second wake kept stale DNS after network change: %q (%v)", body, err)
+	}
+}
+
 func TestArtifactsDNSAndCacheInvalidation(t *testing.T) {
 	compiler := compile.ExternalCompiler{}
 	config, err := compile.ParseProfile(`proxies: [{name: storm, type: stormdns, domains: [example.com], encryption: none, encryption-key: key, resolvers: [system, '1.1.1.1']}]`)

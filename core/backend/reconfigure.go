@@ -194,10 +194,26 @@ func (c *runtimeCoordinator) tryLiveSettings(e *execution, previous Document, ne
 	}
 	// Live settings never touch node definitions.
 	c.adoptResidentPlan(old, next)
+	if running && c.nodeOptions != nil && planMode(old) != planMode(next) {
+		c.resetHeavyBackoff()
+	}
 	if err = c.current(e); err != nil {
 		return true, err
 	}
 	return true, c.observe(e.ctx, running)
+}
+
+func planMode(plan *RuntimePlan) string {
+	if plan == nil {
+		return ""
+	}
+	var payload struct {
+		Config struct {
+			Mode string `json:"mode"`
+		} `json:"config"`
+	}
+	_ = json.Unmarshal(plan.Payload(), &payload)
+	return payload.Config.Mode
 }
 
 // adoptResidentPlan records an in-place engine update whose plan keeps the

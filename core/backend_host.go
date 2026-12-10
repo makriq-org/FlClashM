@@ -504,7 +504,7 @@ func (backendEngine) ApplySelection(ctx context.Context, old, next *backend.Runt
 			runLock.Unlock()
 			return errors.New("proxy group cannot be selected")
 		}
-		if fb, isFB := proxy.Adapter().(*outboundgroup.Fallback); isFB && nodeAsleep(selected) {
+		if fb, isFB := proxy.Adapter().(*outboundgroup.Fallback); isFB && proxyNotReady(proxies, selected) {
 			found := false
 			for _, member := range fb.Proxies() {
 				if member.Name() == selected {
@@ -539,6 +539,22 @@ func (backendEngine) ApplySelection(ctx context.Context, old, next *backend.Runt
 	refreshRoute()
 	return ctx.Err()
 }
+func proxyNotReady(proxies map[string]constant.Proxy, name string) bool {
+	seen := map[string]bool{}
+	for current := name; current != "" && !seen[current]; {
+		seen[current] = true
+		if nodeNotReady(current) {
+			return true
+		}
+		p := proxies[current]
+		if p == nil {
+			return false
+		}
+		current = p.ProxyInfo().DialerProxy
+	}
+	return false
+}
+
 func (backendEngine) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -145,7 +145,8 @@ func (a *ProcessAdapter) renderDNS(ctx context.Context, node backend.NodePlan, d
 		if err != nil {
 			return err
 		}
-		if !strings.Contains(string(raw), "@flclashm-system-dns@") {
+		usesSystemDNS := node.Metadata["depends-on-system-dns"] == "true" || strings.Contains(string(raw), "@flclashm-system-dns@")
+		if !usesSystemDNS {
 			return nil
 		}
 		if len(dns) == 0 {

@@ -279,7 +279,6 @@ func (c *runtimeCoordinator) launchNode(ctx context.Context, n *nodeRuntime, asy
 	}
 	now := c.now()
 	n.awake = true
-	n.restartFailures = 0
 	n.startDeadline = now.Add(startup)
 	if async {
 		n.observed = "starting"
@@ -290,6 +289,8 @@ func (c *runtimeCoordinator) launchNode(ctx context.Context, n *nodeRuntime, asy
 		}
 	} else {
 		n.observed = "running"
+		n.restartFailures = 0
+		n.retryUntil = time.Time{}
 		n.nextObservation = now.Add(30 * time.Second)
 	}
 	return ctx.Err()

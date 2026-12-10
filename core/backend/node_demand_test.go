@@ -479,6 +479,288 @@ func TestAlwaysOnHeavyNodeStaysActiveAndBypassesDemandLifecycle(t *testing.T) {
 	}
 }
 
+func TestPinnedFallbackHeavyNodeDoesNotLoopAfterFailover(t *testing.T) {
+	t.Run("running pinned node fails over and stays asleep after idle", func(t *testing.T) {
+		mechanism := newNodeHost()
+		olcrtc := NodePlan{ID: "olcrtc-" + strings.Repeat("4", 32), Name: "Olc", Type: "olcrtc", Host: "127.0.0.1", Port: 35900}
+		mechanism.graph = RoutingGraph{
+			Mode:  "rule",
+			Roots: []string{"Auto"},
+			Groups: map[string]RoutingGroup{
+				"Auto": {
+					Type:    "fallback",
+					Members: []string{"VLESS", "Olc"},
+					Fixed:   "",
+					TestURL: "https://example.com/204",
+					Alive:   map[string]bool{"VLESS": true, "Olc": false},
+				},
+			},
+		}
+		engine := newHost()
+		b, err := Open(newStore(t), engine, selectionHostEngine{hostEngine{engine}}, nil, hostPlatform{engine}, NodeOptions{
+			Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
+			Now: mechanism.now, ManualTicks: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		payload := map[string]any{"nodes": []NodePlan{olcrtc}, "selected-map": map[string]string{"Auto": "Olc"}}
+		raw, _ := json.Marshal(payload)
+		run(t, b, "connect", "connect", string(raw))
+		_ = b.ReconcileNodes(context.Background())
+		mechanism.advance(heavyStartPollInterval)
+		_ = b.ReconcileNodes(context.Background())
+		if s := b.Snapshot(); s.Nodes[0].State != "running" {
+			t.Fatalf("expected Olc running, got %+v", s.Nodes[0])
+		}
+
+		// Simulate mihomo marking running Olc dead and clearing Fixed to fail over to VLESS.
+		mechanism.mu.Lock()
+		g := mechanism.graph.Groups["Auto"]
+		g.Fixed = ""
+		g.Alive["Olc"] = false
+		mechanism.graph.Groups["Auto"] = g
+		delete(mechanism.pinnedGroups, "Auto")
+		mechanism.mu.Unlock()
+
+		// First demand check prunes stale pin and starts idle timer; after idle timeout Olc sleeps.
+		mechanism.advance(heavyDemandCheckInterval)
+		_ = b.ReconcileNodes(context.Background())
+		mechanism.advance(heavyIdleTimeout + heavyDemandCheckInterval)
+		_ = b.ReconcileNodes(context.Background())
+		if s := b.Snapshot(); s.Nodes[0].Awake || s.Nodes[0].State != "sleeping" {
+			t.Fatalf("expected failed-over Olc to sleep, got %+v", s.Nodes[0])
+		}
+		// Next tick must NOT re-wake Olc or re-pin it.
+		mechanism.advance(heavyDemandCheckInterval)
+		_ = b.ReconcileNodes(context.Background())
+		if s := b.Snapshot(); s.Nodes[0].Awake || s.Nodes[0].State != "sleeping" {
+			t.Fatalf("failed-over pinned Olc entered wake loop: %+v", s.Nodes[0])
+		}
+		mechanism.mu.Lock()
+		repinned := mechanism.pinnedGroups["Auto"]
+		mechanism.mu.Unlock()
+		if repinned != "" {
+			t.Fatalf("failed-over Olc was re-pinned: %q", repinned)
+		}
+	})
+
+	t.Run("pinned node whose wake probe fails does not force pin dead node", func(t *testing.T) {
+		mechanism := newNodeHost()
+		olcrtc := NodePlan{ID: "olcrtc-" + strings.Repeat("5", 32), Name: "Olc", Type: "olcrtc", Host: "127.0.0.1", Port: 35900}
+		mechanism.proxyProbeOK["Olc"] = false
+		mechanism.graph = RoutingGraph{
+			Mode:  "rule",
+			Roots: []string{"Auto"},
+			Groups: map[string]RoutingGroup{
+				"Auto": {
+					Type:    "fallback",
+					Members: []string{"VLESS", "Olc"},
+					TestURL: "https://example.com/204",
+					Alive:   map[string]bool{"VLESS": true, "Olc": false},
+				},
+			},
+		}
+		engine := newHost()
+		b, err := Open(newStore(t), engine, selectionHostEngine{hostEngine{engine}}, nil, hostPlatform{engine}, NodeOptions{
+			Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
+			Now: mechanism.now, ManualTicks: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		payload := map[string]any{"nodes": []NodePlan{olcrtc}, "selected-map": map[string]string{"Auto": "Olc"}}
+		raw, _ := json.Marshal(payload)
+		run(t, b, "connect", "connect", string(raw))
+		_ = b.ReconcileNodes(context.Background())
+		mechanism.advance(31 * time.Second)
+		_ = b.ReconcileNodes(context.Background())
+		if s := b.Snapshot(); s.Nodes[0].Awake || s.Nodes[0].State != "sleeping" {
+			t.Fatalf("failed pinned wake stayed awake: %+v", s.Nodes[0])
+		}
+		mechanism.mu.Lock()
+		pinned := mechanism.pinnedGroups["Auto"]
+		mechanism.mu.Unlock()
+		if pinned != "" {
+			t.Fatalf("dead pinned node was pinned into mihomo: %q", pinned)
+		}
+	})
+}
+
+func TestAlwaysOnHeavyNodeBackoffAndProbeOnReady(t *testing.T) {
+	olcAlways := NodePlan{ID: "olcrtc-" + strings.Repeat("6", 32), Name: "OlcAlways", Type: "olcrtc", Host: "127.0.0.1", Port: 35900, AlwaysOn: true}
+	mechanism := newNodeHost()
+	mechanism.graph = RoutingGraph{
+		Mode:  "rule",
+		Roots: []string{"FB"},
+		Groups: map[string]RoutingGroup{
+			"FB": {
+				Type:    "fallback",
+				Members: []string{"OlcAlways", "VLESS"},
+				TestURL: "https://example.com/204",
+				Alive:   map[string]bool{"OlcAlways": false, "VLESS": true},
+			},
+		},
+	}
+	delayed := &delayedListenerHost{nodeHost: mechanism, ready: false}
+	engine := newHost()
+	b, err := Open(newStore(t), engine, hostEngine{engine}, nil, hostPlatform{engine}, NodeOptions{
+		Adapter: delayed, Inspection: delayed, Cache: delayed, ABI: "host",
+		Now: mechanism.now, ManualTicks: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	run(t, b, "connect", "connect", nodeInput(olcAlways))
+	// Ready listener transitions to running and probes FB's TestURL so mihomo marks it alive.
+	delayed.mu.Lock()
+	delayed.ready = true
+	delayed.mu.Unlock()
+	mechanism.advance(time.Second)
+	_ = b.ReconcileNodes(context.Background())
+	if s := b.Snapshot(); s.Nodes[0].State != "running" {
+		t.Fatalf("expected running, got %+v", s.Nodes[0])
+	}
+	mechanism.mu.Lock()
+	alive := mechanism.graph.Groups["FB"].Alive["OlcAlways"]
+	mechanism.mu.Unlock()
+	if !alive {
+		t.Fatal("always-on heavy node readiness did not probe fallback group")
+	}
+
+	// Repeated crashes while starting must back off instead of restarting every second.
+	delayed.mu.Lock()
+	delayed.ready = false
+	delete(mechanism.processes, olcAlways.ID)
+	mechanism.mu.Unlock()
+	mechanism.advance(30 * time.Second)
+	_ = b.ReconcileNodes(context.Background()) // First crash from running -> immediate async restart (starts=2)
+	if mechanism.starts != 2 || b.Snapshot().Nodes[0].State != "starting" {
+		t.Fatalf("expected immediate first restart, starts=%d state=%+v", mechanism.starts, b.Snapshot().Nodes[0])
+	}
+	// Crash again before opening listener -> must enter degraded + 15s backoff (NOT restart immediately).
+	mechanism.mu.Lock()
+	delete(mechanism.processes, olcAlways.ID)
+	mechanism.mu.Unlock()
+	mechanism.advance(time.Second)
+	_ = b.ReconcileNodes(context.Background())
+	if mechanism.starts != 2 || b.Snapshot().Nodes[0].State != "degraded" {
+		t.Fatalf("crashing always-on heavy node spun without backoff: starts=%d state=%+v", mechanism.starts, b.Snapshot().Nodes[0])
+	}
+	// 5s later still in 15s backoff -> no restart yet.
+	mechanism.advance(5 * time.Second)
+	_ = b.ReconcileNodes(context.Background())
+	if mechanism.starts != 2 {
+		t.Fatalf("restarted during backoff: starts=%d", mechanism.starts)
+	}
+	// After 15s backoff expires -> retries once.
+	mechanism.advance(10 * time.Second)
+	_ = b.ReconcileNodes(context.Background())
+	if mechanism.starts != 3 || b.Snapshot().Nodes[0].State != "starting" {
+		t.Fatalf("did not retry after backoff: starts=%d state=%+v", mechanism.starts, b.Snapshot().Nodes[0])
+	}
+}
+
+func TestNestedFallbackProbesRunBottomUp(t *testing.T) {
+	olc := NodePlan{ID: "olcrtc-" + strings.Repeat("7", 32), Name: "Olc", Type: "olcrtc", Host: "127.0.0.1", Port: 35900}
+	mechanism := newNodeHost()
+	mechanism.proxyProbeOK["Olc"] = true
+	mechanism.proxyProbeOK["Inner"] = true
+	mechanism.graph = RoutingGraph{
+		Mode:  "rule",
+		Roots: []string{"Outer"},
+		Groups: map[string]RoutingGroup{
+			"Outer": {
+				Type:    "fallback",
+				Members: []string{"Inner", "Backup"},
+				TestURL: "https://outer.example/204",
+				Alive:   map[string]bool{"Inner": false, "Backup": true},
+			},
+			"Inner": {
+				Type:    "fallback",
+				Members: []string{"Olc"},
+				TestURL: "https://inner.example/204",
+				Alive:   map[string]bool{"Olc": false},
+			},
+		},
+	}
+	engine := newHost()
+	b, err := Open(newStore(t), engine, hostEngine{engine}, nil, hostPlatform{engine}, NodeOptions{
+		Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
+		Now: mechanism.now, ManualTicks: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	run(t, b, "connect", "connect", nodeInput(olc))
+	_ = b.ReconcileNodes(context.Background())
+	mechanism.advance(heavyStartPollInterval)
+	_ = b.ReconcileNodes(context.Background())
+
+	mechanism.mu.Lock()
+	calls := append([]GroupProbe(nil), mechanism.proxyProbeCalls...)
+	mechanism.mu.Unlock()
+	if len(calls) != 2 || calls[0].Proxy != "Olc" || calls[1].Proxy != "Inner" {
+		t.Fatalf("nested probes did not run leaf-first: %+v", calls)
+	}
+}
+
+func TestNetworkAvailabilityRecoveryResetsBackoffAndRefreshesFallback(t *testing.T) {
+	qwdtt := NodePlan{ID: "qwdtt-" + strings.Repeat("8", 32), Name: "Qwdtt", Type: "qwdtt", Host: "127.0.0.1", Port: 36500}
+	mechanism := newNodeHost()
+	mechanism.graph = RoutingGraph{
+		Mode:  "rule",
+		Roots: []string{"Auto"},
+		Groups: map[string]RoutingGroup{
+			"Auto": {
+				Type:    "fallback",
+				Members: []string{"VLESS", "Qwdtt"},
+				TestURL: "https://example.com/204",
+				Alive:   map[string]bool{"VLESS": true, "Qwdtt": false},
+			},
+		},
+	}
+	engine := newHost()
+	platformEffects := &testDemandPlatformEngine{hostEngine: hostEngine{engine}}
+	b, err := Open(newStore(t), engine, platformEffects, nil, hostPlatform{engine}, NodeOptions{
+		Adapter: mechanism, Inspection: mechanism, Cache: mechanism, ABI: "host",
+		Now: mechanism.now, ManualTicks: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	run(t, b, "connect", "connect", nodeInput(qwdtt))
+	// Initial offline event, then same scope/handle becomes available.
+	_ = b.coordinator.platformCommand(context.Background(), EngineCommand{
+		Method: "platform.event",
+		Params: mustMarshalEvent(PlatformEvent{Sequence: 1, Kind: "network", Scope: "wifi", NetworkHandle: 42, Available: false, Validated: false}),
+	})
+	b.coordinator.nodes[qwdtt.ID].retryUntil = mechanism.now().Add(5 * time.Minute)
+	_ = b.coordinator.platformCommand(context.Background(), EngineCommand{
+		Method: "platform.event",
+		Params: mustMarshalEvent(PlatformEvent{Sequence: 2, Kind: "network", Scope: "wifi", NetworkHandle: 42, Available: true, Validated: true}),
+	})
+	if !b.coordinator.nodes[qwdtt.ID].retryUntil.IsZero() {
+		t.Fatal("network availability recovery did not reset heavy backoff")
+	}
+	mechanism.mu.Lock()
+	refreshed := mechanism.refreshedGroups
+	mechanism.mu.Unlock()
+	if len(refreshed) != 1 || !reflect.DeepEqual(refreshed[0], []string{"Auto"}) {
+		t.Fatalf("network availability recovery did not refresh fallback groups: %+v", refreshed)
+	}
+}
+
 type testDemandPlatformEngine struct{ hostEngine }
 
 func (testDemandPlatformEngine) SystemDNS(context.Context, []string) error { return nil }

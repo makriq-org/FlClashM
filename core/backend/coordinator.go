@@ -77,6 +77,7 @@ type execution struct {
 // adapter methods. The command lock fences side effects, the state lock protects
 // snapshots/acceptance, and epochs fence results from non-cooperative adapters.
 type runtimeCoordinator struct {
+	workers         sync.WaitGroup
 	policy          *platformPolicy
 	compileSlots    chan struct{}
 	eventSequence   uint64
@@ -453,6 +454,7 @@ func (b *Backend) submit(r Request, expected *uint64) (Receipt, error) {
 	c.publishLocked()
 	c.executions[r.OperationID] = e
 	c.active = e
+	c.workers.Add(1)
 	go c.execute(e)
 	return e.receipt, nil
 }
@@ -525,6 +527,7 @@ func (c *runtimeCoordinator) saveLocked(next Document) error {
 }
 
 func (c *runtimeCoordinator) execute(e *execution) {
+	defer c.workers.Done()
 	c.commands.Lock()
 	defer c.commands.Unlock()
 	defer e.cancel()
@@ -1086,6 +1089,7 @@ func (b *Backend) Close() error {
 		c.active.cancel()
 	}
 	c.mu.Unlock()
+	c.workers.Wait()
 	c.commands.Lock()
 	defer c.commands.Unlock()
 	err := c.cleanup()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -36,12 +37,17 @@ func (c *runtimeCoordinator) activateNodeLoop(epoch uint64) {
 	c.nodeCancel = cancel
 	c.nodeContext = ctx
 	c.nodeWake = wake
+	manual := c.nodeOptions.ManualTicks
+	if !manual {
+		c.workers.Add(1)
+	}
 	c.mu.Unlock()
 	c.nextDemandCheck = c.now()
-	if c.nodeOptions.ManualTicks {
+	if manual {
 		return
 	}
 	go func() {
+		defer c.workers.Done()
 		for {
 			delay := c.nextNodeDelay()
 			if err := c.waitNodeTick(ctx, wake, delay); err != nil {
@@ -160,6 +166,7 @@ func (c *runtimeCoordinator) reconcileDemand(ctx context.Context, generation uin
 			InBackoff: now.Before(n.retryUntil),
 		}
 	}
+	c.pruneFailedFallbackPins(graph, heavy)
 	demands := ComputeNodeDemand(graph, c.nodeSelected, heavy, hasNetwork)
 
 	var chains [][]string
@@ -265,8 +272,111 @@ func chainContains(chains [][]string, name string) bool {
 	return false
 }
 
+func (c *runtimeCoordinator) pruneFailedFallbackPins(graph RoutingGraph, heavy map[string]HeavyNodeState) {
+	for group, pin := range c.nodeSelected {
+		if pin == "" {
+			continue
+		}
+		g, ok := graph.Groups[group]
+		if !ok || strings.ToLower(g.Type) != "fallback" || g.Fixed != "" {
+			continue
+		}
+		// Keep the pin while the target (or its dialer-proxy chain) still has
+		// a sleeping or starting heavy node; mihomo may have cleared Fixed only
+		// because the listener was not ready yet.
+		if hasUnreadyHeavyTarget(graph, heavy, pin) {
+			continue
+		}
+		if alive, known := g.Alive[pin]; known && !alive {
+			delete(c.nodeSelected, group)
+		}
+	}
+}
+
+func hasUnreadyHeavyTarget(graph RoutingGraph, heavy map[string]HeavyNodeState, target string) bool {
+	seen := map[string]bool{}
+	for name := target; name != "" && !seen[name]; name = graph.DialerProxies[name] {
+		seen[name] = true
+		if st, isHeavy := heavy[name]; isHeavy && !st.Running {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *runtimeCoordinator) clearFailedPins(pins map[string]string) {
+	for group, target := range pins {
+		if c.nodeSelected[group] == target {
+			delete(c.nodeSelected, group)
+		}
+	}
+}
+
+func (c *runtimeCoordinator) probeGroupsUnavailable(ctx context.Context, probes []GroupProbe) {
+	if c.nodeOptions == nil || c.nodeOptions.Inspection == nil || ctx.Err() != nil {
+		return
+	}
+	for i := len(probes) - 1; i >= 0; i-- {
+		probe := probes[i]
+		probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+		_, _ = c.nodeOptions.Inspection.ProbeProxy(probeCtx, probe.Proxy, probe)
+		cancel()
+	}
+}
+
+func (c *runtimeCoordinator) probeAlwaysOnNode(ctx context.Context, node *nodeRuntime) error {
+	if c.nodeOptions == nil || c.nodeOptions.Inspection == nil {
+		return nil
+	}
+	graph, err := c.nodeOptions.Inspection.RoutingGraph(ctx)
+	if err != nil {
+		return err
+	}
+	probes := collectNodeProbes(graph, node.plan.Name)
+	for _, probe := range probes {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = c.nodeOptions.Inspection.ProbeProxy(probeCtx, probe.Proxy, probe)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func collectNodeProbes(graph RoutingGraph, nodeName string) []GroupProbe {
+	var probes []GroupProbe
+	for _, g := range graph.Groups {
+		kind := strings.ToLower(g.Type)
+		if kind != "fallback" && kind != "url-test" && kind != "load-balance" {
+			continue
+		}
+		for _, member := range g.Members {
+			if proxyDependsOn(graph, member, nodeName) {
+				probes = appendGroupProbe(probes, GroupProbe{
+					Proxy:          member,
+					TestURL:        g.TestURL,
+					ExpectedStatus: g.ExpectedStatus,
+				})
+			}
+		}
+	}
+	return probes
+}
+
+func proxyDependsOn(graph RoutingGraph, proxyName, target string) bool {
+	seen := map[string]bool{}
+	for name := proxyName; name != "" && !seen[name]; name = graph.DialerProxies[name] {
+		seen[name] = true
+		if name == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *runtimeCoordinator) wakeHeavyNode(ctx context.Context, node *nodeRuntime, d NodeDemand, generation uint64) error {
-	return c.nodeOperation(ctx, node.plan.ID, "node.wake", func(operation context.Context) error {
+	err := c.nodeOperation(ctx, node.plan.ID, "node.wake", func(operation context.Context) error {
 		wakeErr := c.launchNode(operation, node, true)
 		if wakeErr == nil {
 			node.timeIdle = time.Time{}
@@ -297,11 +407,16 @@ func (c *runtimeCoordinator) wakeHeavyNode(ctx context.Context, node *nodeRuntim
 		if stopErr != nil {
 			node.observed = "unknown"
 		}
+		c.clearFailedPins(d.Pins)
 		node.wakeFailures++
 		node.retryUntil = c.now().Add(wakeBackoff(node.wakeFailures))
 		c.nextDemandCheck = c.now()
 		return errors.Join(wakeErr, stopErr)
 	})
+	if err != nil {
+		c.probeGroupsUnavailable(ctx, d.Probes)
+	}
+	return err
 }
 
 func (c *runtimeCoordinator) sleepHeavyNode(ctx context.Context, node *nodeRuntime, generation uint64) error {
@@ -331,6 +446,7 @@ func (c *runtimeCoordinator) sleepHeavyNode(ctx context.Context, node *nodeRunti
 
 func (c *runtimeCoordinator) failHeavyWake(ctx context.Context, node *nodeRuntime, generation uint64) error {
 	probes := append([]GroupProbe(nil), node.pendingProbes...)
+	pins := node.pendingPins
 	err := c.nodeOperation(ctx, node.plan.ID, "node.sleep", func(operation context.Context) error {
 		cleanup, done := context.WithTimeout(context.Background(), c.cleanupTimeout)
 		defer done()
@@ -344,6 +460,7 @@ func (c *runtimeCoordinator) failHeavyWake(ctx context.Context, node *nodeRuntim
 		if stopErr != nil {
 			node.observed = "unknown"
 		}
+		c.clearFailedPins(pins)
 		node.wakeFailures++
 		node.retryUntil = c.now().Add(wakeBackoff(node.wakeFailures))
 		c.nextDemandCheck = c.now()
@@ -352,13 +469,7 @@ func (c *runtimeCoordinator) failHeavyWake(ctx context.Context, node *nodeRuntim
 	})
 	// Notify mihomo that this stopped heavy node is unavailable for its groups
 	// so fallback routes away immediately even before its first scheduled check.
-	if c.nodeOptions.Inspection != nil && ctx.Err() == nil {
-		for _, probe := range probes {
-			probeCtx, cancel := context.WithTimeout(ctx, time.Second)
-			_, _ = c.nodeOptions.Inspection.ProbeProxy(probeCtx, probe.Proxy, probe)
-			cancel()
-		}
-	}
+	c.probeGroupsUnavailable(ctx, probes)
 	return err
 }
 
@@ -448,6 +559,13 @@ func (c *runtimeCoordinator) observeNode(ctx context.Context, node *nodeRuntime,
 		}
 		if listening {
 			node.observed = "running"
+			node.restartFailures = 0
+			node.retryUntil = time.Time{}
+			if isHeavyNode(node.plan.Type) {
+				if err := c.probeAlwaysOnNode(ctx, node); err != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+			}
 		} else if now.Before(node.startDeadline) {
 			node.nextObservation = now.Add(time.Second)
 			return nil
@@ -456,18 +574,36 @@ func (c *runtimeCoordinator) observeNode(ctx context.Context, node *nodeRuntime,
 		}
 	}
 	if observation.State != "running" {
+		wasStarting := node.observed == "starting"
 		node.observed = observation.State
 		if now.Before(node.retryUntil) {
 			return nil
 		}
-		_ = c.nodeOptions.Adapter.Stop(ctx, node.plan.ID)
-		if err = c.launchNode(ctx, node, isHeavyNode(node.plan.Type)); err != nil {
+		backoff := func(failures int) time.Duration {
+			if isHeavyNode(node.plan.Type) {
+				return wakeBackoff(failures)
+			}
+			return time.Second * time.Duration(min(30, 1<<min(failures-1, 5)))
+		}
+		if wasStarting && node.restartFailures > 0 {
+			_ = c.nodeOptions.Adapter.Stop(ctx, node.plan.ID)
 			node.observed = "degraded"
 			node.restartFailures++
-			delay := time.Second * time.Duration(min(30, 1<<min(node.restartFailures-1, 5)))
-			node.retryUntil = c.now().Add(delay)
+			node.retryUntil = c.now().Add(backoff(node.restartFailures - 1))
+			node.nextObservation = node.retryUntil
+			return nil
+		}
+		_ = c.nodeOptions.Adapter.Stop(ctx, node.plan.ID)
+		async := isHeavyNode(node.plan.Type)
+		if err = c.launchNode(ctx, node, async); err != nil {
+			node.observed = "degraded"
+			node.restartFailures++
+			node.retryUntil = c.now().Add(backoff(node.restartFailures))
 			node.nextObservation = node.retryUntil
 			return err
+		}
+		if async {
+			node.restartFailures++
 		}
 	}
 	return nil
@@ -502,14 +638,16 @@ func (c *runtimeCoordinator) observeHeavyNode(ctx context.Context, node *nodeRun
 	}
 
 	// Listener is open. Probe the exact TestURL of every non-select group that
-	// demanded this node so mihomo immediately updates AliveForTestUrl.
+	// demanded this node, from leaf to outer group, so mihomo updates
+	// AliveForTestUrl bottom-up.
 	if len(node.pendingProbes) > 0 && c.nodeOptions.Inspection != nil {
 		if now.Before(node.nextProbeAt) {
 			node.nextObservation = node.nextProbeAt
 			return nil
 		}
 		anyPassed := false
-		for _, probe := range node.pendingProbes {
+		for i := len(node.pendingProbes) - 1; i >= 0; i-- {
+			probe := node.pendingProbes[i]
 			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			ok, probeErr := c.nodeOptions.Inspection.ProbeProxy(probeCtx, probe.Proxy, probe)
 			cancel()
@@ -520,7 +658,7 @@ func (c *runtimeCoordinator) observeHeavyNode(ctx context.Context, node *nodeRun
 				anyPassed = true
 			}
 		}
-		if !anyPassed && !node.pendingExplicit {
+		if !anyPassed && (!node.pendingExplicit || len(node.pendingPins) > 0) {
 			if c.now().Before(node.startDeadline) {
 				node.nextProbeAt = c.now().Add(heavyProbeRetryInterval)
 				node.nextObservation = node.nextProbeAt

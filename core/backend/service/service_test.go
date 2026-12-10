@@ -790,3 +790,57 @@ func TestLongRunningOperationKeepsIdempotencyAfterHistoryEviction(t *testing.T) 
 		t.Fatalf("cancelled application receipt: %+v %v", final, err)
 	}
 }
+
+func TestReconcileProxyPinsKeepsSleepingHeavyAndClearsRunningFailover(t *testing.T) {
+	opts := options(t, t.TempDir(), &testEngine{}, make(chan time.Time))
+	opts.Compiler.Nodes = &compile.ExternalCompiler{}
+	app := openTestApp(t, opts)
+
+	source := "proxies:\n" +
+		"  - {name: Olc, type: olcrtc, provider: jitsi, room: room, encryption-key: '" + strings.Repeat("a", 64) + "'}\n" +
+		"  - {name: VlessViaOlc, type: socks5, server: 198.51.100.1, port: 443, dialer-proxy: Olc}\n" +
+		"proxy-groups:\n" +
+		"  - {name: Auto, type: fallback, proxies: [DIRECT, Olc, VlessViaOlc]}\n" +
+		"rules: ['MATCH,Auto']\n"
+	request(t, app, "add", "profile.put", map[string]any{
+		"metadata": map[string]any{
+			"id":          "p",
+			"selectedMap": map[string]string{"Auto": "VlessViaOlc"},
+		},
+		"source": source,
+		"select": true,
+	})
+	waitDomain(t, app, "add")
+	request(t, app, "start", "runtime.start", nil)
+	waitRuntime(t, app, "start")
+
+	// While Olc is sleeping, pin on VlessViaOlc (dialer-proxy: Olc) must be preserved.
+	app.reconcileProxyPins(context.Background(), func(context.Context) (map[string]string, error) {
+		return map[string]string{"Auto": ""}, nil
+	})
+	rec, err := app.profiles.Get("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sel map[string]string
+	_ = json.Unmarshal(rec.Metadata["selectedMap"], &sel)
+	if sel["Auto"] != "VlessViaOlc" {
+		t.Fatalf("reconcileProxyPins dropped pin while dialer-proxy heavy node was sleeping: %+v", sel)
+	}
+
+	// Switch pin to DIRECT (no sleeping external node) -> mihomo clearing fixed removes pin.
+	request(t, app, "pin-direct", "profile.put", map[string]any{
+		"metadata":         map[string]any{"id": "p", "selectedMap": map[string]string{"Auto": "DIRECT"}},
+		"expectedRevision": rec.Revision,
+	})
+	waitDomain(t, app, "pin-direct")
+	app.reconcileProxyPins(context.Background(), func(context.Context) (map[string]string, error) {
+		return map[string]string{"Auto": ""}, nil
+	})
+	rec, _ = app.profiles.Get("p")
+	sel = map[string]string{}
+	_ = json.Unmarshal(rec.Metadata["selectedMap"], &sel)
+	if sel["Auto"] != "" {
+		t.Fatalf("reconcileProxyPins did not clear failed-over pin: %+v", sel)
+	}
+}

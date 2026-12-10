@@ -91,10 +91,12 @@ func (b *Backend) submitEngineCommand(id string, command EngineCommand, internal
 	e := &execution{request: r, fingerprint: fp, epoch: c.epoch, ctx: ctx, cancel: cancel, done: make(chan struct{}), receipt: receipt, internal: internal}
 	c.executions[id] = e
 	command.Params = bytes.Clone(command.Params)
+	c.workers.Add(1)
 	go c.executeEngineCommand(e, command)
 	return e, receipt, nil
 }
 func (c *runtimeCoordinator) executeEngineCommand(e *execution, command EngineCommand) {
+	defer c.workers.Done()
 	c.commands.Lock()
 	defer c.commands.Unlock()
 	defer e.cancel()

@@ -188,6 +188,17 @@ func nodeAsleep(name string) bool {
 	return false
 }
 
+// nodeNotReady reports whether an external node has not finished starting yet
+// (sleeping or starting) and therefore cannot pass a synchronous health check.
+func nodeNotReady(name string) bool {
+	for _, node := range runtimeNodes() {
+		if node.Name == name {
+			return !node.Awake || node.State == "sleeping" || node.State == "starting"
+		}
+	}
+	return false
+}
+
 // runtimeNodes reads the node snapshots of the running backend; tests replace
 // it to describe a runtime without one.
 var runtimeNodes = func() []backend.NodeSnapshot {

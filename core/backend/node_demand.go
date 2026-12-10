@@ -298,11 +298,10 @@ func ComputeNodeDemand(
 			}
 			if pinned != "" {
 				pAlive, pWake := memberAliveOrWakeable(pinned, g.Alive, map[string]bool{})
-				// Explicit pin: wake even without HasNetwork if not in backoff.
-				if !pAlive && !pWake {
-					if st, isHeavy := heavy[pinned]; isHeavy && !st.Awake && !st.InBackoff {
-						pWake = true
-					}
+				// Explicit pin: wake even without HasNetwork if not in backoff
+				// (directly or through a dialer-proxy chain).
+				if !pAlive && !pWake && hasWakeableHeavyWithoutNetwork(graph, heavy, pinned) {
+					pWake = true
 				}
 				if pAlive || pWake {
 					memberProbes := appendGroupProbe(probes, GroupProbe{
@@ -390,6 +389,17 @@ func appendGroupProbe(base []GroupProbe, probe GroupProbe) []GroupProbe {
 	copy(out, base)
 	out[len(base)] = probe
 	return out
+}
+
+func hasWakeableHeavyWithoutNetwork(graph RoutingGraph, heavy map[string]HeavyNodeState, target string) bool {
+	seen := map[string]bool{}
+	for name := target; name != "" && !seen[name]; name = graph.DialerProxies[name] {
+		seen[name] = true
+		if st, isHeavy := heavy[name]; isHeavy && !st.Awake && !st.InBackoff {
+			return true
+		}
+	}
+	return false
 }
 
 func clonePinsWith(base map[string]string, group, proxy string) map[string]string {
