@@ -133,7 +133,7 @@ proxy-groups:
 | `mtslink` | `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | MTS Link 永久会议 |
 | `salutejazz` | `datachannel` | `<code>:<password>` | SaluteJazz 房间代码和密码 |
 | `max` | `datachannel` | `https://max.ru/joincall/<hash>` | 必须提供 `provider-token`：MAX calls session key 或 calls token |
-| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | DION 会议链接、`dion://<slug>` 或 `<slug>` |
+| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | DION 会议链接、`dion://<slug>` 或 `<slug>`（需开启访客加入） |
 | `ktalk` | `datachannel` | `https://<space>.ktalk.ru/<room>` | Kontur Talk 房间链接（访客加入） |
 
 令牌只通过私有配置传给 OlcRTC 进程；请勿公开包含令牌的配置。

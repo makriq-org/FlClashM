@@ -155,7 +155,7 @@ proxy-groups:
 | `mtslink` | `vp8channel` | `https://my.mts-link.ru/j/<owner>/<event>` | جلسهٔ دائمی MTS Link |
 | `salutejazz` | `datachannel` | `<code>:<password>` | کد و رمز اتاق SaluteJazz |
 | `max` | `datachannel` | `https://max.ru/joincall/<hash>` | `provider-token` الزامی: calls session key یا calls token در MAX |
-| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | لینک جلسهٔ DION، `dion://<slug>` یا `<slug>` |
+| `dion` | `vp8channel` | `https://dion.vc/event/<slug>` | لینک جلسهٔ DION، `dion://<slug>` یا `<slug>` (نیازمند دسترسی مهمان) |
 | `ktalk` | `datachannel` | `https://<space>.ktalk.ru/<room>` | لینک اتاق Kontur Talk (ورود مهمان) |
 
 توکن فقط در پیکربندی خصوصی به فرایند OlcRTC داده می‌شود؛ پروفایل حاوی آن را منتشر نکنید.
