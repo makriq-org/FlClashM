@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dlclark/regexp2"
+	"github.com/dlclark/regexp2/v2"
 	"go.yaml.in/yaml/v3"
 )
 

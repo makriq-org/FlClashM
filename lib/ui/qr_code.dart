@@ -14,9 +14,9 @@ class QrCodeView extends StatelessWidget {
 
   static QrCode? _encode(String data) {
     try {
-      return QrCode.fromData(
-        data: data,
-        errorCorrectLevel: QrErrorCorrectLevel.M,
+      return QrCode(
+        payload: QrPayload.fromString(data),
+        errorCorrectLevel: QrErrorCorrectLevel.medium,
       );
     } on InputTooLongException {
       return null;
