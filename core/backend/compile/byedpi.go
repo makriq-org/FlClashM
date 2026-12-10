@@ -11,7 +11,7 @@ const ByeDPIFallback = "-n google.com -Qr -f-204 -s1:5+sm -a1 -As -d1 -s3+s -s5+
 
 func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *Node) error {
 	if _, manual := raw["strategy"]; manual {
-		for _, key := range []string{"strategies", "test-urls", "sni", "dns-server"} {
+		for _, key := range []string{"strategies", "test-urls", "sni", "test-dns"} {
 			if _, ok := raw[key]; ok {
 				return errors.New("manual strategy cannot be combined with auto-selection options")
 			}
@@ -123,7 +123,7 @@ func (e *ExternalCompiler) buildByeDPI(ctx context.Context, raw Object, node *No
 	if controls(sni) || strings.ContainsAny(sni, "/@: \\") || sni != strings.TrimSpace(sni) {
 		return errors.New("byedpi SNI must be a hostname")
 	}
-	resolver := strings.TrimSpace(text(raw["dns-server"]))
+	resolver := strings.TrimSpace(text(raw["test-dns"]))
 	if resolver == "" {
 		resolver = "https://1.1.1.1/dns-query"
 	}

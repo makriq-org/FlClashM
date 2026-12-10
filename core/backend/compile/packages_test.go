@@ -115,7 +115,7 @@ func TestCustomInspectionReportsDeclaredAccessControl(t *testing.T) {
 }
 
 func TestBundledAutoStrategyAndFlatOptions(t *testing.T) {
-	source := `proxies: [{name: Bye, type: byedpi, dns-server: system}]`
+	source := `proxies: [{name: Bye, type: byedpi, test-dns: system}]`
 	nodes, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, source), defaults())
 	if err != nil {
 		t.Fatal(err)

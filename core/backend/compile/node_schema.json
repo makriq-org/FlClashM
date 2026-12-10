@@ -31,7 +31,7 @@
     {"path": "byedpi.test-urls", "type": "list", "hasDefault": true, "default": ["https://youtube.com/generate_204"]},
     {"path": "byedpi.test-urls[]", "type": "string"},
     {"path": "byedpi.sni", "type": "string", "hasDefault": true, "default": "google.com"},
-    {"path": "byedpi.dns-server", "type": "string", "hasDefault": true, "default": "https://1.1.1.1/dns-query"},
+    {"path": "byedpi.test-dns", "type": "string", "hasDefault": true, "default": "https://1.1.1.1/dns-query"},
     {"path": "byedpi.listen", "type": "string", "forbidden": "the local listener is owned by FlClashM"},
     {"path": "byedpi.server", "type": "string", "forbidden": "the local listener is owned by FlClashM"},
     {"path": "byedpi.ip", "type": "string", "forbidden": "the local listener address is owned by FlClashM"},

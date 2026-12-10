@@ -62,7 +62,7 @@ proxies:
       - "https://example.org/byedpi-strategies.txt"
 ```
 
-Automatic strategy selection is enabled by default and caches results per physical network (up to 16 networks, without SSID access). The node starts immediately with the cached or fallback strategy while selection continues in the background. To pin a single strategy without auto-selection, set `strategy` (cannot be combined with `strategies`, `test-urls`, `sni`, or `dns-server`):
+Automatic strategy selection is enabled by default and caches results per physical network (up to 16 networks, without SSID access). The node starts immediately with the cached or fallback strategy while selection continues in the background. To pin a single strategy without auto-selection, set `strategy` (cannot be combined with `strategies`, `test-urls`, `sni`, or `test-dns`):
 
 ```yaml
 proxies:
@@ -83,7 +83,7 @@ HTTPS lists contain one strategy per line; empty lines and lines starting with `
 | `strategies` | `[builtin:byebyeedpi]` | Built-ins, inline strategies, and public HTTPS lists in one order |
 | `test-urls` | `["https://youtube.com/generate_204"]` | Public HTTP(S) addresses used for strategy selection |
 | `sni` | `google.com` | Hostname to substitute for `{sni}` |
-| `dns-server` | `https://1.1.1.1/dns-query` | DoH resolver for strategy checks or `system` |
+| `test-dns` | `https://1.1.1.1/dns-query` | DoH resolver for strategy checks or `system` |
 
 </details>
 
@@ -135,7 +135,7 @@ Unsupported provider/transport combinations are rejected before the process star
 | `provider-token` | — | Call service auth token (required for `max`, forbidden for `vkcalls`) |
 | `room-channel` | — | Optional channel name inside the room |
 | `transport` | depends on `provider` | `datachannel`, `vp8channel`, `seichannel`, `videochannel` |
-| `dns-server` | `system` | `system` or `host:port` |
+| `dns-server` | `system` | `system`, `IP` (port 53 by default), or `host:port` |
 | `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
 | `transport-options` | — | Video/SEI transport options; forbidden for `datachannel` |
 
@@ -230,14 +230,14 @@ proxy-groups:
 | `turn-transport` | `udp` | `udp`, `tcp` |
 | `turn-servers` | VK addresses | list of `host` or `host:port` |
 | `turn-port` | VK port | 1…65535 |
-| `dns-server` | `system` | `system` or `IP:port` — the qWDTT resolver itself |
+| `dns-server` | `system` | `system`, `IP` (port 53 by default), or `IP:port` — the qWDTT resolver itself |
 | `always-on` | `false` | Set `true` to disable automatic sleep and keep the node running continuously |
 
 `port` is the port of the server listener that serves the chosen `tunnel`: `wdtt-server` opens separate sockets (`-listen` for `wireguard`, `-listen-direct` for `wireguard-direct`, `-listen-raw` for `raw-ip`). If the port does not match the mode, the server never answers the configuration request and the node stays disconnected.
 
 TURN port priority: the port in `turn-servers`, then `turn-port`, then the port returned by VK.
 
-`dns-server` sets the resolver qWDTT uses to find VK and the server address **before** the tunnel comes up. `system` means the physical network DNS: public resolvers are often blocked on mobile networks, so the carrier DNS becomes primary and Yandex stays as the fallback. An explicit `IP:port` replaces it entirely. The profile never configures the DNS inside the tunnel — the server always supplies it.
+`dns-server` sets the resolver qWDTT uses to find VK and the server address **before** the tunnel comes up. `system` means the physical network DNS: public resolvers are often blocked on mobile networks, so the carrier DNS becomes primary and Yandex stays as the fallback. An explicit `IP` or `IP:port` replaces it entirely. The profile never configures the DNS inside the tunnel — the server always supplies it.
 
 Call links and VK sign-in are not required: qWDTT registers a VK Teams guest itself and creates the call, and TURN credentials come from the VK response. Captcha is solved natively only, with no WebView and no user interaction; if automatic connection fails, the node becomes unavailable. FlClashM keeps the VK Teams credentials cache (`teams-cache`) next to the node configuration so a process restart does not register new guests. Local ports and SOCKS5 service credentials are owned by FlClashM, not by the profile.
 

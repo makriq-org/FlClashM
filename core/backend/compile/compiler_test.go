@@ -541,7 +541,7 @@ func TestByeDPIFlatAutoOptionsAndFallback(t *testing.T) {
 		}
 	})
 	t.Run("custom strategies use first entry as fallback", func(t *testing.T) {
-		config := mustProfile(t, `proxies: [{name: Bye, type: byedpi, strategies: ['-d1', '-d2'], test-urls: ['https://example.com/204'], sni: example.org, dns-server: SYSTEM}]`)
+		config := mustProfile(t, `proxies: [{name: Bye, type: byedpi, strategies: ['-d1', '-d2'], test-urls: ['https://example.com/204'], sni: example.org, test-dns: SYSTEM}]`)
 		nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
 		if err != nil || len(nodes) != 1 {
 			t.Fatalf("compile custom byedpi: nodes=%d err=%v", len(nodes), err)
@@ -554,6 +554,34 @@ func TestByeDPIFlatAutoOptionsAndFallback(t *testing.T) {
 		testCfg := object(native["strategyTest"])
 		if testCfg["sni"] != "example.org" || testCfg["resolver"] != "system" {
 			t.Fatalf("unexpected custom strategyTest: %#v", testCfg)
+		}
+	})
+	t.Run("byedpi rejects old dns-server field and manual+test-dns mix", func(t *testing.T) {
+		for _, source := range []string{
+			`proxies: [{name: Bye, type: byedpi, dns-server: system}]`,
+			`proxies: [{name: Bye, type: byedpi, strategy: '-d1', test-dns: system}]`,
+		} {
+			if _, err := (&ExternalCompiler{}).Compile(context.Background(), mustProfile(t, source), defaults()); err == nil {
+				t.Fatalf("invalid byedpi config accepted: %s", source)
+			}
+		}
+	})
+	t.Run("olcrtc accepts bare IPv4 and IPv6 dns-server with default port 53", func(t *testing.T) {
+		for _, tc := range []struct{ input, want string }{
+			{"1.1.1.1", "1.1.1.1:53"},
+			{"2606:4700:4700::1111", "[2606:4700:4700::1111]:53"},
+			{"[2606:4700:4700::1111]", "[2606:4700:4700::1111]:53"},
+		} {
+			config := mustProfile(t, `proxies: [{name: Olc, type: olcrtc, provider: jitsi, room: r, encryption-key: '`+strings.Repeat("a", 64)+`', dns-server: '`+tc.input+`'}]`)
+			nodes, err := (&ExternalCompiler{}).Compile(context.Background(), config, defaults())
+			if err != nil || len(nodes) != 1 {
+				t.Fatalf("compile olcrtc dns %s: nodes=%d err=%v", tc.input, len(nodes), err)
+			}
+			var native Object
+			_ = json.Unmarshal([]byte(nodes[0].Files["built-in-proxies/olcrtc/"+nodes[0].ID+"/config.yaml"]), &native)
+			if got := object(native["net"])["dns"]; got != tc.want {
+				t.Fatalf("olcrtc dns %s -> %v, want %s", tc.input, got, tc.want)
+			}
 		}
 	})
 }

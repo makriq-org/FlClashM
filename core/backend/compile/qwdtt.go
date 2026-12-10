@@ -95,14 +95,19 @@ func buildQwdtt(raw Object, node *Node, serviceUser, servicePassword string) err
 		dns = "system"
 	}
 	if dns != "system" {
-		host, portText, err := net.SplitHostPort(dns)
-		number, _ := strconv.Atoi(portText)
-		if err != nil || host == "" || number < 1 || number > 65535 || strings.ContainsAny(host, "/@?# ") || controls(host) || strings.IndexByte(host, 92) >= 0 {
-			return errors.New("dns-server must be host:port or system")
-		}
-		address, parseErr := netip.ParseAddr(strings.Trim(host, "[]"))
-		if parseErr != nil || address.Zone() != "" {
-			return errors.New("dns-server host must be an IP address")
+		if addr, ok := parseBareIP(dns); ok {
+			dns = net.JoinHostPort(addr.String(), "53")
+		} else {
+			host, portText, err := net.SplitHostPort(dns)
+			number, _ := strconv.Atoi(portText)
+			if err != nil || host == "" || number < 1 || number > 65535 || strings.ContainsAny(host, "/@?# ") || controls(host) || strings.IndexByte(host, 92) >= 0 {
+				return errors.New("dns-server must be IP, IP:port, or system")
+			}
+			address, parseErr := netip.ParseAddr(strings.Trim(host, "[]"))
+			if parseErr != nil || address.Zone() != "" {
+				return errors.New("dns-server host must be an IP address")
+			}
+			dns = net.JoinHostPort(address.String(), strconv.Itoa(number))
 		}
 	}
 

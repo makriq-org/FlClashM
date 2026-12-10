@@ -159,3 +159,19 @@ proxies:
 		t.Fatalf("bare IPv6 turn-server not bracketed: %v", servers)
 	}
 }
+
+func TestQwdttBareIPDNSDefaultsToPort53(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"1.1.1.1", "custom:1.1.1.1:53"},
+		{"2606:4700:4700::1111", "custom:[2606:4700:4700::1111]:53"},
+		{"[2606:4700:4700::1111]", "custom:[2606:4700:4700::1111]:53"},
+	} {
+		native, node, err := compileQwdtt(t, `{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, dns-server: '`+tc.input+`'}`)
+		if err != nil {
+			t.Fatalf("compile qwdtt dns %s: %v", tc.input, err)
+		}
+		if native["go-dns"] != tc.want || node.Metadata["depends-on-system-dns"] != "" {
+			t.Fatalf("qwdtt dns %s -> %v (meta=%+v), want %s", tc.input, native["go-dns"], node.Metadata, tc.want)
+		}
+	}
+}

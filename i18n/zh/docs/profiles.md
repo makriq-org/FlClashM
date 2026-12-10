@@ -62,7 +62,7 @@ proxies:
       - "https://example.org/byedpi-strategies.txt"
 ```
 
-默认开启自动策略选择并按物理网络缓存结果（最多 16 个网络，无需访问 SSID）。节点立即以缓存或备用策略启动，并在后台继续选择。如需指定固定策略而不启用自动选择，请设置 `strategy`（不能与 `strategies`、`test-urls`、`sni`、`dns-server` 同时使用）：
+默认开启自动策略选择并按物理网络缓存结果（最多 16 个网络，无需访问 SSID）。节点立即以缓存或备用策略启动，并在后台继续选择。如需指定固定策略而不启用自动选择，请设置 `strategy`（不能与 `strategies`、`test-urls`、`sni`、`test-dns` 同时使用）：
 
 ```yaml
 proxies:
@@ -83,7 +83,7 @@ HTTPS 列表每行一个策略；空行和以 `#` 开头的行被忽略。支持
 | `strategies` | `[builtin:byebyeedpi]` | 按顺序组合内置集、内联策略和公开 HTTPS 列表 |
 | `test-urls` | `["https://youtube.com/generate_204"]` | 用于策略选择的公开 HTTP(S) 地址 |
 | `sni` | `google.com` | 替换 `{sni}` 的主机名 |
-| `dns-server` | `https://1.1.1.1/dns-query` | 策略检测用 DoH 解析器，或 `system` |
+| `test-dns` | `https://1.1.1.1/dns-query` | 策略检测用 DoH 解析器，或 `system` |
 
 </details>
 
@@ -135,7 +135,7 @@ proxy-groups:
 | `provider-token` | — | 通话服务认证令牌（`max` 必填，`vkcalls` 禁止） |
 | `room-channel` | — | 房间内可选通道名 |
 | `transport` | 取决于 `provider` | `datachannel`、`vp8channel`、`seichannel`、`videochannel` |
-| `dns-server` | `system` | `system` 或 `host:port` |
+| `dns-server` | `system` | `system`、`IP`（默认端口 53）或 `host:port` |
 | `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
 | `transport-options` | — | 视频/SEI 传输参数；`datachannel` 禁止此段 |
 
@@ -230,14 +230,14 @@ proxy-groups:
 | `turn-transport` | `udp` | `udp`、`tcp` |
 | `turn-servers` | VK 地址 | `host` 或 `host:port` 列表 |
 | `turn-port` | VK 端口 | 1…65535 |
-| `dns-server` | `system` | `system` 或 `IP:port` — qWDTT 自身的解析器 |
+| `dns-server` | `system` | `system`、`IP`（默认端口 53）或 `IP:port` — qWDTT 自身的解析器 |
 | `always-on` | `false` | 设为 `true` 时关闭自动休眠，保持节点始终运行 |
 
 `port` 是服务于所选 `tunnel` 的服务器监听端口：`wdtt-server` 使用独立套接字（`wireguard` 用 `-listen`，`wireguard-direct` 用 `-listen-direct`，`raw-ip` 用 `-listen-raw`）。端口与模式不匹配时，服务器不会响应配置请求，节点将保持未连接状态。
 
 TURN 端口优先级：`turn-servers` 中的端口 → `turn-port` → VK 返回的端口。
 
-`dns-server` 设置 qWDTT 在隧道建立**之前**用于查找 VK 和服务器地址的解析器。`system` 表示物理网络 DNS：移动网络常封锁公共解析器，因此运营商 DNS 成为主用，Yandex 作为备用。显式 `IP:port` 会完全替换它。配置文件从不设置隧道内的 DNS——它始终由服务器提供。
+`dns-server` 设置 qWDTT 在隧道建立**之前**用于查找 VK 和服务器地址的解析器。`system` 表示物理网络 DNS：移动网络常封锁公共解析器，因此运营商 DNS 成为主用，Yandex 作为备用。显式 `IP` 或 `IP:port` 会完全替换它。配置文件从不设置隧道内的 DNS——它始终由服务器提供。
 
 无需通话链接，也无需登录 VK 账号：qWDTT 自行注册 VK Teams 访客并创建通话，TURN 凭据来自 VK 响应。验证码仅通过原生方式处理，不使用 WebView，也不需要用户操作；无法自动连接时，节点进入不可用状态。FlClashM 将 VK Teams 凭据缓存（`teams-cache`）保存在节点配置旁，避免进程重启时注册新的访客。本地端口和 SOCKS5 服务凭据由 FlClashM 管理，而不是由配置提供。
 
