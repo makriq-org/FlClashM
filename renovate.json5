@@ -2,22 +2,26 @@
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   extends: [
     'config:recommended',
-    ':dependencyDashboard',
   ],
 
   timezone: 'Europe/Moscow',
   baseBranchPatterns: ['dev'],
+  useBaseBranchConfig: 'merge',
   schedule: ['before 06:00 on Monday'],
-  dependencyDashboard: true,
+
+  dependencyDashboard: {
+    enabled: true,
+    title: 'build: поддерживать зависимости FlClashM в актуальном состоянии',
+    labels: ['🤖 Renovate'],
+    header: '> [!NOTE]\n> **Служебная панель Renovate** — автоматическая сводка обновлений.\n\nРутинные обновления (`minor`/`patch`) сгруппированы по экосистемам (CI, Go, Android/Gradle, Flutter/Pub) и создаются автоматически по понедельникам в `dev`. Мажорные обновления, `mihomo`, `flutter_rust_bridge`, `rquickjs`, `rust-toolchain` и встроенные runtime-компоненты требуют подтверждения в списке ниже.',
+  },
   dependencyDashboardApproval: false,
-  dependencyDashboardTitle: 'Обновления зависимостей',
-  dependencyDashboardHeader: 'Renovate автоматически создаёт PR обновлений раз в неделю. Этот список справочный: подтверждать создание PR не требуется. Обновления встроенных runtime-компонентов требуют отдельной пересборки бинарников и проверки всех Android ABI.',
 
   automerge: false,
-  prConcurrentLimit: 2,
-  prHourlyLimit: 1,
+  prConcurrentLimit: 4,
+  prHourlyLimit: 2,
   minimumReleaseAge: '7 days',
-  labels: ['task'],
+  labels: ['1 · Обслуживание'],
 
   commitMessagePrefix: 'chore:',
   commitMessageAction: 'обновлён пакет',
@@ -36,8 +40,9 @@
   },
   prFooter: 'PR создан Renovate.',
 
+  // flake.nix закрепляет конкретные коммиты nixpkgs/rust-overlay, без веток Renovate выдаёт undefined.
   nix: {
-    enabled: true,
+    enabled: false,
   },
   lockFileMaintenance: {
     enabled: true,
@@ -45,45 +50,128 @@
   },
 
   packageRules: [
+    // --- Отключённые / заведомо невалидные обновления ---
     {
-      description: 'file_picker 12 требует cross_file 0.3 и dbus 0.7 через file_picker_linux',
+      description: 'github.com/metacubex/utls закреплён через replace на коммите ветки v1.9.0-mod-meta (псевдоверсия ниже v1.8.x)',
+      matchManagers: ['gomod'],
+      matchPackageNames: ['github.com/metacubex/utls'],
+      enabled: false,
+    },
+    {
+      description: 'dev.flutter.flutter-plugin-loader подключается локально через includeBuild из Flutter SDK, а не из Maven Central',
+      matchManagers: ['gradle'],
+      matchPackageNames: ['dev.flutter.flutter-plugin-loader'],
+      enabled: false,
+    },
+    {
+      description: 'Desktop-зависимости в plugins/rust_api/rust/Cargo.toml не участвуют в Android-сборках',
+      matchManagers: ['cargo'],
+      matchPackageNames: [
+        'dispatch2',
+        'global-hotkey',
+        'interprocess',
+        'libc',
+        'tokio',
+        'windows-sys',
+      ],
+      enabled: false,
+    },
+
+    // --- Ограничения совместимости ---
+    {
+      description: 'file_picker 13 и image_picker_platform_interface требуют cross_file ^0.3.x',
       matchManagers: ['pub'],
       matchPackageNames: ['cross_file'],
       allowedVersions: '<0.4.0',
     },
+
+    // --- Группировка рутинных обновлений по экосистемам (чтобы поломка одной не блокировала остальные) ---
     {
-      description: 'connectivity_plus 7.3.2 переходит на dbus 0.8, несовместимый с file_picker_linux 1',
-      matchManagers: ['pub'],
-      matchPackageNames: ['connectivity_plus'],
-      allowedVersions: '<7.3.2',
+      description: 'Рутинные обновления GitHub Actions',
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch', 'digest', 'pin', 'pinDigest'],
+      groupName: 'GitHub Actions',
+      groupSlug: 'ci-actions',
+      commitMessageAction: 'обновлены',
+      commitMessageExtra: '',
     },
     {
-      description: 'Переход desktop-пакетов на nativeapi требует совместимого обновления Rust bridge и API',
-      matchManagers: ['pub'],
-      matchPackageNames: ['hotkey_manager', 'screen_retriever'],
-      allowedVersions: '<0.3.0',
+      description: 'Рутинные обновления Go и Go-модулей (кроме mihomo)',
+      matchManagers: ['gomod'],
+      matchPackageNames: ['!github.com/metacubex/mihomo'],
+      matchUpdateTypes: ['minor', 'patch', 'digest'],
+      groupName: 'Go-зависимости',
+      groupSlug: 'go-deps',
+      commitMessageAction: 'обновлены',
+      commitMessageExtra: '',
     },
     {
-      description: 'window_manager на nativeapi требует совместимого обновления Rust bridge и API',
-      matchManagers: ['pub'],
-      matchPackageNames: ['window_manager'],
-      allowedVersions: '<0.6.0',
+      description: 'Рутинные обновления Gradle, AGP, Kotlin и Android-зависимостей',
+      matchManagers: ['gradle', 'gradle-wrapper'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'Android и Gradle',
+      groupSlug: 'android-gradle',
+      commitMessageAction: 'обновлены',
+      commitMessageExtra: '',
     },
     {
-      description: 'PR встроенных runtime-компонентов требуют ручной подготовки перед слиянием',
+      description: 'Рутинные обновления Flutter/Dart-пакетов (кроме flutter_rust_bridge)',
+      matchManagers: ['pub'],
+      matchPackageNames: ['!flutter_rust_bridge', '!flutter_rust_bridge_hooks'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'Flutter-зависимости',
+      groupSlug: 'flutter-pub',
+      commitMessageAction: 'обновлены',
+      commitMessageExtra: '',
+    },
+
+    // --- Ручное подтверждение через Dependency Dashboard ---
+    {
+      description: 'Мажорные обновления требуют ручного подтверждения через Dependency Dashboard',
+      matchUpdateTypes: ['major'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'Обновления mihomo требуют ручной проверки патчей из tool/patches',
+      matchManagers: ['gomod'],
+      matchPackageNames: ['github.com/metacubex/mihomo'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'flutter_rust_bridge требует синхронного обновления Dart/Rust и перегенерации биндингов',
+      matchPackageNames: ['flutter_rust_bridge', 'flutter_rust_bridge_hooks'],
+      groupName: 'flutter_rust_bridge',
+      groupSlug: 'flutter-rust-bridge',
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'rquickjs собирается на Android через NDK bindgen и проверяется отдельно',
+      matchManagers: ['cargo'],
+      matchPackageNames: ['rquickjs'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'Rust toolchain должен обновляться синхронно с editorRust и rust-overlay в flake.nix',
+      matchManagers: ['rust-toolchain'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'Встроенные runtime-компоненты требуют ручного подтверждения и пересборки всех Android ABI',
       matchManagers: ['custom.regex'],
       matchPackageNames: ['!https://github.com/romanvht/ByeByeDPI'],
+      dependencyDashboardApproval: true,
       minimumReleaseAge: '0 days',
       prBodyNotes: [
         '> [!IMPORTANT]\n> Этот PR только начинает подготовку runtime-обновления. Перед слиянием нужно пересобрать бинарники, обновить SHA-256 и проверить все поддерживаемые Android ABI.',
       ],
     },
     {
-      description: 'Обновления встроенного списка стратегий требуют синхронизации Go-ресурса',
+      description: 'Список стратегий ByeByeDPI требует ручной проверки изменений proxytest_strategies.list и синхронизации Go-ресурса',
       matchPackageNames: ['https://github.com/romanvht/ByeByeDPI'],
+      dependencyDashboardApproval: true,
       minimumReleaseAge: '0 days',
       prBodyNotes: [
-        '> [!IMPORTANT]\n> Renovate обновляет только ссылку на исходный commit. Перед слиянием скопируйте app/src/main/assets/proxytest_strategies.list из этого commit в core/backend/compile/byebyeedpi-strategies.list и выполните go test ./backend/compile из core. Flutter-копию списка создавать не нужно.',
+        '> [!IMPORTANT]\n> Проверьте, изменился ли файл `app/src/main/assets/proxytest_strategies.list` в этом коммите. Если да — скопируйте его в `core/backend/compile/byebyeedpi-strategies.list` и выполните `go test ./backend/compile` из `core`.',
       ],
     },
   ],
@@ -141,7 +229,6 @@
       datasourceTemplate: 'git-refs',
       versioningTemplate: 'exact',
     },
-
     {
       customType: 'regex',
       description: 'Отслеживать источник встроенного Go-списка стратегий ByeByeDPI',
