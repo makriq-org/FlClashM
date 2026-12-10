@@ -70,19 +70,22 @@ func (o autoOptions) batchTimeout(strategies []string) time.Duration {
 	if waves < 1 {
 		waves = 1
 	}
-	hasAuto := false
+	maxAttempts := max(1, o.Test.Requests)
 	for _, s := range strategies {
-		if strategyAutoAttempts(s) > 1 {
-			hasAuto = true
-			break
+		if attempts := strategyAutoAttempts(s); attempts > maxAttempts {
+			maxAttempts = attempts
 		}
 	}
-	budget := base * time.Duration(waves)
-	if hasAuto && budget < base*2 {
-		budget = base * 2
+	perAttempt := base
+	if maxAttempts > 1 && perAttempt > 3*time.Second {
+		perAttempt = 3 * time.Second
 	}
-	if budget > 25*time.Second {
-		budget = 25 * time.Second
+	budget := perAttempt * time.Duration(maxAttempts) * time.Duration(waves)
+	if maxAttempts > 1 {
+		budget += 2 * time.Second
+	}
+	if budget > 30*time.Second {
+		budget = 30 * time.Second
 	}
 	return budget
 }
@@ -223,6 +226,7 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 	n.nextStrategy = 0
 	n.nextSelectionAt = time.Time{}
 	n.selectionFailures = 0
+	n.lastReactiveRecheckAt = time.Time{}
 	n.resetSelectionRun()
 	now := c.now()
 	if valid && cached.Verified && now.Sub(cached.CheckedAt) <= options.cacheTTL(cached.Partial) {
@@ -234,6 +238,15 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 				n.pending = true
 				n.recheck = false
 				c.preparePriorityCandidates(ctx, n, fingerprint, scope, "")
+			} else if cached.Failures > 0 && !cached.LastFailureAt.IsZero() && now.Before(cached.LastFailureAt.Add(recheckConfirmDelay)) {
+				n.nextSelectionAt = cached.LastFailureAt.Add(recheckConfirmDelay)
+			} else {
+				n.recheck = true
+				n.pending = true
+			}
+		} else if cached.Failures > 0 {
+			if !cached.LastFailureAt.IsZero() && now.Before(cached.LastFailureAt.Add(recheckConfirmDelay)) {
+				n.nextSelectionAt = cached.LastFailureAt.Add(recheckConfirmDelay)
 			} else {
 				n.recheck = true
 				n.pending = true
@@ -244,8 +257,10 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 		return nil
 	}
 	start := 0
+	priorFailures := 0
 	if valid && !cached.Verified {
-		retryDelay := strategyRetryBackoff(cached.Failures, options.baseRetryDelay())
+		priorFailures = cached.Failures
+		retryDelay := strategyRetryBackoff(priorFailures, options.baseRetryDelay())
 		if now.Sub(cached.CheckedAt) < retryDelay {
 			n.strategy = cached.Strategy
 			n.nextSelectionAt = cached.CheckedAt.Add(retryDelay)
@@ -263,6 +278,7 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 		return err
 	}
 	verified := selected != ""
+	failures := 0
 	if verified {
 		n.strategy = selected
 		n.nextSelectionAt = now.Add(options.cacheRecheck(partial))
@@ -270,16 +286,15 @@ func (c *runtimeCoordinator) selectForeground(ctx context.Context, n *nodeRuntim
 		n.strategy = options.Fallback
 		n.pending = options.Selection.Background && n.hasMoreStrategies(next)
 		n.nextStrategy = next
-		if !n.pending {
-			n.nextSelectionAt = now.Add(strategyRetryBackoff(cached.Failures+1, options.baseRetryDelay()))
+		if n.pending {
+			failures = priorFailures
+		} else {
+			failures = priorFailures + 1
+			n.nextSelectionAt = now.Add(strategyRetryBackoff(failures, options.baseRetryDelay()))
 		}
 	}
 	if next >= len(options.Strategies) {
 		next = 0
-	}
-	failures := 0
-	if !verified && !n.pending {
-		failures = cached.Failures + 1
 	}
 	n.cache = StrategyCache{
 		Version:           1,
@@ -343,6 +358,9 @@ func (c *runtimeCoordinator) ensureDirectBaseline(ctx context.Context, n *nodeRu
 		cancel()
 		if ctx.Err() != nil {
 			return "", ctx.Err()
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return "", err
 		}
 		if n.testedStrategies == nil {
 			n.testedStrategies = map[string]bool{}
@@ -514,11 +532,11 @@ func (c *runtimeCoordinator) probeBatch(ctx context.Context, n *nodeRuntime, str
 				cleanup, done := context.WithTimeout(context.Background(), 15*time.Second)
 				defer done()
 				stopErr := c.nodeOptions.Adapter.Stop(cleanup, launch.Node.ID)
-				if err == nil && score.isPerfect(n.auto.Test.Ratio) {
-					return result{strategy: launch.Strategy, perfect: true, score: score, err: stopErr}
-				}
 				if stopErr != nil {
 					return result{err: stopErr}
+				}
+				if err == nil && score.isPerfect(n.auto.Test.Ratio) {
+					return result{strategy: launch.Strategy, perfect: true, score: score}
 				}
 				if err == nil && score.isValidPartial(hasBaseline) {
 					return result{strategy: launch.Strategy, score: score}
@@ -597,18 +615,25 @@ func (c *runtimeCoordinator) continueSelection(ctx context.Context, node *nodeRu
 			now := c.now()
 			node.cache.CheckedAt = now.UTC()
 			node.cache.Failures = 0
+			node.cache.LastFailureAt = time.Time{}
 			node.pending = false
 			node.recheck = false
 			node.selectionFailures = 0
 			node.nextSelectionAt = now.Add(options.cacheRecheck(node.cache.Partial))
-			return c.nodeOptions.Cache.Write(ctx, node.plan.ID, node.scope, node.cache)
+			if err := c.nodeOptions.Cache.Write(ctx, node.plan.ID, node.scope, node.cache); err != nil {
+				return err
+			}
+			c.notifyNodeStrategyChanged(ctx, node)
+			return nil
 		}
+		now := c.now()
 		node.cache.Failures++
 		if node.cache.Failures < options.Cache.Failures {
+			node.cache.LastFailureAt = now.UTC()
 			node.pending = false
 			node.recheck = false
 			node.selectionFailures = 0
-			node.nextSelectionAt = c.now().Add(recheckConfirmDelay)
+			node.nextSelectionAt = now.Add(recheckConfirmDelay)
 			return c.nodeOptions.Cache.Write(ctx, node.plan.ID, node.scope, node.cache)
 		}
 		// Recheck confirmed the cached strategy is broken: start a fresh scan
@@ -616,6 +641,8 @@ func (c *runtimeCoordinator) continueSelection(ctx context.Context, node *nodeRu
 		broken := node.cache.Strategy
 		node.recheck = false
 		node.nextStrategy = 0
+		node.cache.Failures = 0
+		node.cache.LastFailureAt = time.Time{}
 		node.resetSelectionRun()
 		if broken != "" {
 			node.testedStrategies[broken] = true
@@ -733,7 +760,7 @@ func (c *runtimeCoordinator) commitSelectedStrategy(
 	} else {
 		node.nextSelectionAt = now.Add(strategyRetryBackoff(failures, options.baseRetryDelay()))
 	}
-	if switched {
+	if switched || verified {
 		c.notifyNodeStrategyChanged(ctx, node)
 	}
 	return nil

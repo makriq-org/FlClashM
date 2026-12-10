@@ -108,8 +108,8 @@ func (c *runtimeCoordinator) measureDirectBaseline(
 	}
 	concurrency = min(concurrency, len(urls))
 	perURL := time.Duration(timeoutSec) * time.Second
-	if perURL <= 0 || perURL > 4*time.Second {
-		perURL = 4 * time.Second
+	if perURL <= 0 {
+		perURL = 5 * time.Second
 	}
 	type outcome struct {
 		url    string

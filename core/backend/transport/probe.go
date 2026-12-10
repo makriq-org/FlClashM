@@ -39,6 +39,8 @@ const (
 	probeMaxDialTargets    = 3
 )
 
+var errDNSNotFound = errors.New("DNS name does not exist")
+
 type dnsEntry struct {
 	addresses []netip.Addr
 	poisoned  bool
@@ -244,19 +246,27 @@ func (p *SOCKSProbe) executeHTTPProbe(
 		TLSClientConfig:        &tls.Config{RootCAs: p.RootCAs, MinVersion: tls.VersionTLS12},
 	}
 	defer transport.CloseIdleConnections()
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+	reqCtx := ctx
+	transport.DialContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		baseCtx, baseCancel := context.WithCancel(reqCtx)
+		defer baseCancel()
+		stop := context.AfterFunc(dialCtx, baseCancel)
+		defer stop()
 		var lastErr error
 		for i, target := range targets {
-			attemptCtx := ctx
+			attemptCtx := baseCtx
 			var cancel context.CancelFunc
 			if len(targets) > 1 && i < len(targets)-1 {
-				if deadline, ok := ctx.Deadline(); ok {
+				if deadline, ok := baseCtx.Deadline(); ok {
 					remaining := time.Until(deadline)
+					if remaining <= 0 {
+						return nil, context.DeadlineExceeded
+					}
 					slice := remaining / time.Duration(len(targets)-i)
 					if slice < 750*time.Millisecond {
 						slice = min(remaining, 750*time.Millisecond)
 					}
-					attemptCtx, cancel = context.WithTimeout(ctx, slice)
+					attemptCtx, cancel = context.WithTimeout(baseCtx, slice)
 				}
 			}
 			conn, err := dialOne(attemptCtx, network, target)
@@ -267,8 +277,8 @@ func (p *SOCKSProbe) executeHTTPProbe(
 				return conn, nil
 			}
 			lastErr = err
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+			if baseCtx.Err() != nil {
+				return nil, baseCtx.Err()
 			}
 		}
 		if lastErr == nil {
@@ -430,25 +440,31 @@ func (p *SOCKSProbe) resolveChain(ctx context.Context, resolvers []string, host 
 	if ok && time.Now().Before(entry.expires) {
 		return append([]netip.Addr(nil), entry.addresses...), entry.poisoned
 	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	budget := 3 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = time.Until(deadline) / 2
+		if budget < time.Second {
+			budget = time.Second
+		}
+		if budget > 4*time.Second {
+			budget = 4 * time.Second
+		}
+	}
 	result := p.flights.DoChan(key, func() (any, error) {
 		candidates := p.orderedResolvers(resolvers)
 		if len(candidates) == 0 {
 			return resolveOutcome{}, nil
 		}
-		budget := 3 * time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			budget = time.Until(deadline) / 2
-			if budget < time.Second {
-				budget = time.Second
-			}
-			if budget > 4*time.Second {
-				budget = 4 * time.Second
-			}
-		}
+		flightCtx, flightCancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+		defer flightCancel()
 		chainDeadline := time.Now().Add(budget)
+		sawPoisoned := false
 		for i, resolver := range candidates {
-			if ctx.Err() != nil {
-				return resolveOutcome{}, ctx.Err()
+			if flightCtx.Err() != nil {
+				break
 			}
 			remaining := time.Until(chainDeadline)
 			if remaining < 300*time.Millisecond {
@@ -458,17 +474,20 @@ func (p *SOCKSProbe) resolveChain(ctx context.Context, resolvers []string, host 
 			if len(candidates)-i > 1 {
 				perResolver = min(remaining, 2500*time.Millisecond)
 			}
-			queryCtx, cancel := context.WithTimeout(ctx, perResolver)
+			queryCtx, cancel := context.WithTimeout(flightCtx, perResolver)
 			answers, err := p.queryDNS(queryCtx, resolver, host)
 			cancel()
 			if err != nil {
-				if ctx.Err() != nil {
-					return resolveOutcome{}, ctx.Err()
+				if flightCtx.Err() != nil {
+					break
+				}
+				if errors.Is(err, errDNSNotFound) {
+					p.storeCache(epoch, key, dnsEntry{expires: time.Now().Add(probeDNSNegativeTTL)})
+					return resolveOutcome{}, nil
 				}
 				p.markResolverFailed(epoch, resolver)
 				continue
 			}
-			p.markResolverHealthy(epoch, resolver)
 			public := make([]netip.Addr, 0, len(answers))
 			for _, ip := range answers {
 				if netpolicy.PublicIP(ip) {
@@ -476,16 +495,24 @@ func (p *SOCKSProbe) resolveChain(ctx context.Context, resolvers []string, host 
 				}
 			}
 			if len(answers) > 0 && len(public) == 0 {
-				outcome := resolveOutcome{poisoned: true}
-				p.storeCache(epoch, key, dnsEntry{poisoned: true, expires: time.Now().Add(10 * time.Second)})
-				return outcome, nil
+				sawPoisoned = true
+				continue
 			}
+			p.markResolverHealthy(epoch, resolver)
 			ttl := probeDNSCacheTTL
 			if len(public) == 0 {
 				ttl = probeDNSNegativeTTL
 			}
 			p.storeCache(epoch, key, dnsEntry{addresses: append([]netip.Addr(nil), public...), expires: time.Now().Add(ttl)})
 			return resolveOutcome{addresses: public}, nil
+		}
+		if sawPoisoned {
+			outcome := resolveOutcome{poisoned: true}
+			p.storeCache(epoch, key, dnsEntry{poisoned: true, expires: time.Now().Add(10 * time.Second)})
+			return outcome, nil
+		}
+		if flightCtx.Err() != nil {
+			return resolveOutcome{}, flightCtx.Err()
 		}
 		return resolveOutcome{}, nil
 	})
@@ -579,6 +606,12 @@ func (p *SOCKSProbe) queryDNS(ctx context.Context, resolver, host string) ([]net
 	v4 := <-v4Ch
 	v6 := <-v6Ch
 	if v4.err != nil && v6.err != nil {
+		if errors.Is(v4.err, errDNSNotFound) && errors.Is(v6.err, errDNSNotFound) {
+			return nil, errDNSNotFound
+		}
+		if errors.Is(v4.err, errDNSNotFound) {
+			return nil, v6.err
+		}
 		return nil, v4.err
 	}
 	seen := map[netip.Addr]bool{}
@@ -631,7 +664,13 @@ func (p *SOCKSProbe) queryDNSType(ctx context.Context, resolver, host string, qt
 		return nil, errors.New("invalid DoH response length")
 	}
 	answer := new(dns.Msg)
-	if err = answer.Unpack(raw); err != nil || answer.Id != query.Id || !answer.Response || answer.Rcode != dns.RcodeSuccess {
+	if err = answer.Unpack(raw); err != nil || answer.Id != query.Id || !answer.Response {
+		return nil, errors.New("invalid DoH response")
+	}
+	if answer.Rcode == dns.RcodeNameError {
+		return nil, errDNSNotFound
+	}
+	if answer.Rcode != dns.RcodeSuccess {
 		return nil, errors.New("invalid DoH response")
 	}
 	addresses := []netip.Addr{}

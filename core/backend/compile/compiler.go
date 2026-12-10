@@ -478,42 +478,36 @@ func text(value any) string { v, _ := value.(string); return v }
 // default_patch.json Chinese defaults when no user DNS was provided.
 func effectiveUserDoH(config, metadata, settings Object) []string {
 	profileDNS := object(config["dns"])
-	nameserver := profileDNS["nameserver"]
-	fallback := profileDNS["fallback"]
+	effective := Object{
+		"nameserver": profileDNS["nameserver"],
+		"fallback":   profileDNS["fallback"],
+	}
 
 	settingsPatch := object(settings["patchClashConfig"])
 	settingsDNS := object(settingsPatch["dns"])
-	sharedKeys, hasSharedKeys, _ := overrideKeys(settingsPatch, "dns")
+	_, hasSharedKeys, _ := overrideKeys(settingsPatch, "dns")
 	metaOverrides := object(metadata["overrides"])
-	metaDNS := object(metaOverrides["dns"])
-	metaKeys, hasMetaKeys, _ := overrideKeys(metaOverrides, "dns")
+	_, hasMetaKeys, _ := overrideKeys(metaOverrides, "dns")
+	custom := metadata["type"] == "custom"
 
 	if settings["overrideDns"] == true && !hasSharedKeys && !hasMetaKeys {
-		if value, ok := settingsDNS["nameserver"]; ok {
-			nameserver = value
-		}
-		if value, ok := settingsDNS["fallback"]; ok {
-			fallback = value
-		}
+		effective["nameserver"] = settingsDNS["nameserver"]
+		effective["fallback"] = settingsDNS["fallback"]
 	} else {
-		if hasSharedKeys {
-			if contains(sharedKeys, "nameserver") {
-				nameserver = settingsDNS["nameserver"]
+		for _, source := range []Object{settingsPatch, metaOverrides} {
+			fragment, exists, err := selectedOverrides(source, "dns", custom)
+			if err != nil || !exists {
+				continue
 			}
-			if contains(sharedKeys, "fallback") {
-				fallback = settingsDNS["fallback"]
+			if value, ok := fragment["nameserver"]; ok {
+				effective["nameserver"] = value
 			}
-		}
-		if hasMetaKeys {
-			if contains(metaKeys, "nameserver") {
-				nameserver = metaDNS["nameserver"]
-			}
-			if contains(metaKeys, "fallback") {
-				fallback = metaDNS["fallback"]
+			if value, ok := fragment["fallback"]; ok {
+				effective["fallback"] = value
 			}
 		}
 	}
-	return extractProfileDoH(Object{"nameserver": nameserver, "fallback": fallback})
+	return extractProfileDoH(effective)
 }
 func list(value any) []any {
 	v, _ := value.([]any)

@@ -206,9 +206,9 @@ func parseByeDPITestURLs(value any) ([]string, error) {
 		return nil
 	}
 	for _, entry := range values {
-		raw := text(entry)
-		if raw == "" || raw != strings.TrimSpace(raw) {
-			return nil, errors.New("test-urls entry must be a nonempty trimmed string")
+		raw := strings.TrimSpace(text(entry))
+		if raw == "" {
+			return nil, errors.New("test-urls entry must be a nonempty string")
 		}
 		if presetName, ok := strings.CutPrefix(raw, "builtin:"); ok {
 			presetURLs, found := bundledTestPreset(presetName)

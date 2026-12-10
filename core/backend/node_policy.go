@@ -16,6 +16,7 @@ type StrategyCache struct {
 	Fingerprint       string    `json:"fingerprint"`
 	Strategy          string    `json:"strategy"`
 	CheckedAt         time.Time `json:"checkedAt"`
+	LastFailureAt     time.Time `json:"lastFailureAt,omitempty"`
 	Failures          int       `json:"failures"`
 	SelectionRevision int       `json:"selectionRevision"`
 	Verified          bool      `json:"verified"`

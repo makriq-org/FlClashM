@@ -681,6 +681,78 @@ proxies:
 			t.Fatalf("default_patch DoH leaked into byedpi resolvers: %#v", got)
 		}
 	})
+	t.Run("byedpi trims test-urls and aligns effectiveUserDoH with DNS overrides", func(t *testing.T) {
+		c := Compiler{
+			Capabilities: Capabilities{Platform: "android", HomeDir: t.TempDir(), ProfilesDir: t.TempDir()},
+			Nodes:        &ExternalCompiler{},
+			Validate:     func(context.Context, Object) error { return nil },
+		}
+		profileText := "dns:\n  enable: true\n  nameserver: [https://dns.quad9.net/dns-query]\n  fallback: [https://dns.adguard-dns.com/dns-query]\nproxies:\n  - name: Bye\n    type: byedpi\n    test-urls: [' https://example.com/ ', ' builtin:cloudflare ']\nrules: [MATCH, Bye]\n"
+
+		// overrideDns=true with only nameserver must NOT inherit profile fallback.
+		rawOverride, _ := json.Marshal(Input{
+			Version: 1,
+			Profile: &RawProfile{ID: "p1", Text: profileText},
+			Settings: Object{
+				"overrideDns": true,
+				"patchClashConfig": Object{
+					"dns": Object{
+						"nameserver": []any{"https://cloudflare-dns.com/dns-query"},
+					},
+				},
+			},
+		})
+		res1, err := c.prepare(context.Background(), rawOverride)
+		if err != nil || len(res1.Nodes) != 1 {
+			t.Fatalf("prepare overrideDns failed: %v", err)
+		}
+		var native1 Object
+		_ = json.Unmarshal([]byte(res1.Nodes[0].Files["built-in-proxies/byedpi/"+res1.Nodes[0].ID+"/config.json"]), &native1)
+		want1 := []any{
+			"https://cloudflare-dns.com/dns-query",
+			"https://9.9.9.9/dns-query",
+			"https://1.1.1.1/dns-query",
+			"https://8.8.8.8/dns-query",
+		}
+		if got := list(object(native1["strategyTest"])["resolvers"]); !reflect.DeepEqual(got, want1) {
+			t.Fatalf("overrideDns leaked profile fallback: got %#v, want %#v", got, want1)
+		}
+		if gotURLs := list(object(native1["strategyTest"])["urls"]); len(gotURLs) != 5 || gotURLs[0] != "https://example.com/" {
+			t.Fatalf("trimmed test-urls failed: %#v", gotURLs)
+		}
+
+		// Key-based override with empty nameserver must preserve profile nameserver (matching selectedOverrides).
+		rawKeyOverride, _ := json.Marshal(Input{
+			Version: 1,
+			Profile: &RawProfile{
+				ID:   "p2",
+				Text: profileText,
+				Metadata: Object{
+					"overrides": Object{
+						"dns-override-keys": []any{"nameserver"},
+						"dns":               Object{"nameserver": []any{}},
+					},
+				},
+			},
+			Settings: Object{},
+		})
+		res2, err := c.prepare(context.Background(), rawKeyOverride)
+		if err != nil || len(res2.Nodes) != 1 {
+			t.Fatalf("prepare empty nameserver override failed: %v", err)
+		}
+		var native2 Object
+		_ = json.Unmarshal([]byte(res2.Nodes[0].Files["built-in-proxies/byedpi/"+res2.Nodes[0].ID+"/config.json"]), &native2)
+		want2 := []any{
+			"https://dns.quad9.net/dns-query",
+			"https://dns.adguard-dns.com/dns-query",
+			"https://9.9.9.9/dns-query",
+			"https://1.1.1.1/dns-query",
+			"https://8.8.8.8/dns-query",
+		}
+		if got := list(object(native2["strategyTest"])["resolvers"]); !reflect.DeepEqual(got, want2) {
+			t.Fatalf("empty nameserver override dropped profile DoH: got %#v, want %#v", got, want2)
+		}
+	})
 	t.Run("olcrtc accepts bare IPv4 and IPv6 dns-server with default port 53", func(t *testing.T) {
 		for _, tc := range []struct{ input, want string }{
 			{"1.1.1.1", "1.1.1.1:53"},

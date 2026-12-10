@@ -573,3 +573,186 @@ func TestStrategyProbeAcceptsRealWorldResponseHeaders(t *testing.T) {
 		t.Fatalf("realistic response headers rejected: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestSOCKSProbeMultiIPFailoverWhenFirstIPTimesOut(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer origin.Close()
+
+	doh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		_ = q.Unpack(body)
+		ans := new(dns.Msg)
+		ans.SetReply(q)
+		if q.Question[0].Qtype == dns.TypeA {
+			ans.Answer = []dns.RR{
+				&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(1, 0, 0, 1)},
+				&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(8, 8, 4, 4)},
+			}
+		}
+		wire, _ := ans.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(wire)
+	}))
+	defer doh.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(origin.Certificate())
+	roots.AddCert(doh.Certificate())
+
+	dohPort := doh.Listener.Addr().(*net.TCPAddr).Port
+	originPort := origin.Listener.Addr().(*net.TCPAddr).Port
+	var dialed []string
+	prober := &SOCKSProbe{
+		RootCAs: roots,
+		Direct: netpolicy.Dialer{
+			ResolveIPs: func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("9.9.9.9")}, nil
+			},
+			Connect: func(ctx context.Context, network, address string) (net.Conn, error) {
+				host, port, _ := net.SplitHostPort(address)
+				if port == strconv.Itoa(dohPort) {
+					return (&net.Dialer{}).DialContext(ctx, network, doh.Listener.Addr().String())
+				}
+				dialed = append(dialed, host)
+				if host == "1.0.0.1" {
+					// Simulate a blackholed IP that never responds until its slice expires.
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, origin.Listener.Addr().String())
+			},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ok, err := prober.ProbeDirect(ctx, backend.NodeProbe{
+		URL:            "https://example.com:" + strconv.Itoa(originPort) + "/",
+		Resolvers:      []string{"https://example.com:" + strconv.Itoa(dohPort) + "/dns-query"},
+		RequireSuccess: true,
+	})
+	if err != nil || !ok {
+		t.Fatalf("multi-IP timeout failover failed: ok=%v err=%v dialed=%v", ok, err, dialed)
+	}
+	if len(dialed) != 2 || dialed[0] != "1.0.0.1" || dialed[1] != "8.8.4.4" {
+		t.Fatalf("expected timeout failover 1.0.0.1 -> 8.8.4.4, got %v", dialed)
+	}
+}
+
+func TestSOCKSProbeNXDOMAINDoesNotBanResolverAndPoisonedFailsOver(t *testing.T) {
+	var primaryCalls atomic.Int32
+	primaryDoH := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		_ = q.Unpack(body)
+		ans := new(dns.Msg)
+		ans.SetReply(q)
+		name := q.Question[0].Name
+		switch {
+		case strings.HasPrefix(name, "missing.example.com."):
+			ans.Rcode = dns.RcodeNameError
+		case strings.HasPrefix(name, "filtered.example.com."):
+			if q.Question[0].Qtype == dns.TypeA {
+				ans.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.IPv4(0, 0, 0, 0),
+				}}
+			}
+		default:
+			if q.Question[0].Qtype == dns.TypeA {
+				ans.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.IPv4(8, 8, 8, 8),
+				}}
+			}
+		}
+		wire, _ := ans.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(wire)
+	}))
+	defer primaryDoH.Close()
+
+	var backupCalls atomic.Int32
+	backupDoH := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupCalls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		_ = q.Unpack(body)
+		ans := new(dns.Msg)
+		ans.SetReply(q)
+		if q.Question[0].Qtype == dns.TypeA {
+			ans.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.IPv4(9, 9, 9, 9),
+			}}
+		}
+		wire, _ := ans.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(wire)
+	}))
+	defer backupDoH.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(primaryDoH.Certificate())
+	roots.AddCert(backupDoH.Certificate())
+
+	primaryPort := primaryDoH.Listener.Addr().(*net.TCPAddr).Port
+	backupPort := backupDoH.Listener.Addr().(*net.TCPAddr).Port
+	primaryURL := "https://example.com:" + strconv.Itoa(primaryPort) + "/dns-query"
+	backupURL := "https://example.com:" + strconv.Itoa(backupPort) + "/dns-query"
+
+	prober := &SOCKSProbe{
+		RootCAs: roots,
+		Direct: netpolicy.Dialer{
+			ResolveIPs: func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			},
+			Connect: func(ctx context.Context, network, address string) (net.Conn, error) {
+				_, p, _ := net.SplitHostPort(address)
+				if p == strconv.Itoa(primaryPort) {
+					return (&net.Dialer{}).DialContext(ctx, network, primaryDoH.Listener.Addr().String())
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, backupDoH.Listener.Addr().String())
+			},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	chain := []string{primaryURL, backupURL}
+
+	// 1. NXDOMAIN on missing.example.com must NOT ban primaryDoH for subsequent domains.
+	addrs, poisoned := prober.resolveChain(ctx, chain, "missing.example.com")
+	if poisoned || len(addrs) != 0 {
+		t.Fatalf("expected empty non-poisoned NXDOMAIN result, got addrs=%v poisoned=%v", addrs, poisoned)
+	}
+	if backupCalls.Load() != 0 {
+		t.Fatalf("NXDOMAIN should not have fallen through to backup DoH: backupCalls=%d", backupCalls.Load())
+	}
+	addrs, poisoned = prober.resolveChain(ctx, chain, "live.example.com")
+	if poisoned || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("8.8.8.8") {
+		t.Fatalf("primary DoH was wrongly banned after NXDOMAIN: addrs=%v poisoned=%v", addrs, poisoned)
+	}
+	if backupCalls.Load() != 0 {
+		t.Fatalf("expected primary DoH to handle live.example.com without backup: backupCalls=%d", backupCalls.Load())
+	}
+
+	// 2. Poisoned 0.0.0.0 from primary DoH must fall through to backup DoH instead of returning poisoned.
+	addrs, poisoned = prober.resolveChain(ctx, chain, "filtered.example.com")
+	if poisoned || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("9.9.9.9") {
+		t.Fatalf("expected failover from poisoned primary to backup 9.9.9.9, got addrs=%v poisoned=%v", addrs, poisoned)
+	}
+	if backupCalls.Load() == 0 {
+		t.Fatal("backup DoH was not queried after poisoned response from primary")
+	}
+
+	// 3. When the only resolver returns 0.0.0.0, poisoned is still enforced.
+	addrs, poisoned = prober.resolveChain(ctx, []string{primaryURL}, "filtered.example.com")
+	if !poisoned || len(addrs) != 0 {
+		t.Fatalf("expected poisoned=true when all resolvers return private IPs, got addrs=%v poisoned=%v", addrs, poisoned)
+	}
+}

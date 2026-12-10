@@ -141,6 +141,9 @@ func (s *CacheStore) Write(ctx context.Context, id, scope string, value backend.
 	}
 	value.Version = 1
 	value.CheckedAt = value.CheckedAt.UTC()
+	if !value.LastFailureAt.IsZero() {
+		value.LastFailureAt = value.LastFailureAt.UTC()
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err

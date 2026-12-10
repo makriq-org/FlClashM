@@ -417,10 +417,11 @@ func TestByeDPIUnverifiedRetryBackoffWithoutRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	mechanism.mu.Lock()
-	if mechanism.probes != probesAfterFirst {
+	probesBeforeFirstRetry := mechanism.probes
+	mechanism.mu.Unlock()
+	if probesBeforeFirstRetry != probesAfterFirst {
 		t.Fatal("retried before backoff elapsed")
 	}
-	mechanism.mu.Unlock()
 
 	// At 5m -> 2nd failed scan schedules 15m backoff (3x).
 	mechanism.advance(time.Minute)
@@ -441,11 +442,12 @@ func TestByeDPIUnverifiedRetryBackoffWithoutRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	mechanism.mu.Lock()
-	if mechanism.probes != probesAfterSecond {
-		t.Fatal("retried before 15m second backoff elapsed")
-	}
+	probesBeforeSecondRetry := mechanism.probes
 	mechanism.strategyResults["-s1"] = map[string]bool{u: true}
 	mechanism.mu.Unlock()
+	if probesBeforeSecondRetry != probesAfterSecond {
+		t.Fatal("retried before 15m second backoff elapsed")
+	}
 
 	mechanism.advance(5 * time.Minute)
 	if err := b.ReconcileNodes(context.Background()); err != nil {
@@ -456,5 +458,163 @@ func TestByeDPIUnverifiedRetryBackoffWithoutRestart(t *testing.T) {
 	mechanism.mu.Unlock()
 	if !recovered.Verified || recovered.Failures != 0 {
 		t.Fatalf("expected recovery after 15m retry backoff, got %+v", recovered)
+	}
+}
+
+func TestByeDPIBatchTimeoutCoversMultiWaveAutoStrategies(t *testing.T) {
+	var opt autoOptions
+	opt.Test.Timeout = 5
+	opt.Test.Concurrency = 16
+	opt.Test.URLs = make([]string, 32)
+	for i := range opt.Test.URLs {
+		opt.Test.URLs[i] = "https://example.com/"
+	}
+	plain := opt.batchTimeout([]string{"-d1"})
+	if plain != 10*time.Second {
+		t.Fatalf("plain 2-wave timeout = %v, want 10s", plain)
+	}
+	multiAuto := opt.batchTimeout([]string{"-n google.com -As -d1 -As -o2 -As -r5"})
+	if multiAuto < 18*time.Second {
+		t.Fatalf("multi--A 2-wave timeout = %v, want >= 18s for 2 waves x 3 attempts x 3s", multiAuto)
+	}
+}
+
+func TestByeDPIRecheckFailureResetsScanBackoffAndPreservesConfirmDelayOnReconnect(t *testing.T) {
+	mechanism := newSmartByeDPIHost()
+	u := "https://yt.example/"
+	mechanism.directResults[u] = false
+	mechanism.strategyResults["-s1"] = map[string]bool{u: true}
+
+	b, _ := openSmartByeDPI(t, mechanism)
+	opt := autoOptions{
+		Strategies: []string{"-s1", "-s2"},
+		Fallback:   "-s1",
+	}
+	opt.Test.URLs = []string{u}
+	opt.Selection.Concurrency = 1
+	opt.Cache.Recheck = 3600
+	opt.Cache.Failures = 2
+	opt.Cache.Retry = 300
+	node := makeByeDPINode(opt)
+
+	run(t, b, "connect", "connect", nodeInput(node))
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Break -s1 and trigger scheduled recheck #1 -> Failures=1, LastFailureAt set.
+	mechanism.mu.Lock()
+	mechanism.strategyResults["-s1"][u] = false
+	mechanism.mu.Unlock()
+	mechanism.advance(time.Hour + time.Second)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.mu.Lock()
+	afterFail1 := mechanism.caches[node.ID+"network-a"]
+	probesAfterFail1 := mechanism.probes
+	mechanism.mu.Unlock()
+	if afterFail1.Failures != 1 || afterFail1.LastFailureAt.IsZero() {
+		t.Fatalf("expected failure #1 with LastFailureAt, got %+v", afterFail1)
+	}
+
+	// Reconnect 10 seconds later: must NOT immediately trigger confirmation recheck.
+	mechanism.advance(10 * time.Second)
+	run(t, b, "stop1", "stop", "")
+	run(t, b, "reconnect", "connect", nodeInput(node))
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.mu.Lock()
+	probesRightAfterReconnect := mechanism.probes
+	mechanism.mu.Unlock()
+	if probesRightAfterReconnect != probesAfterFail1 {
+		t.Fatalf("confirmation recheck fired early after reconnect: probes %d -> %d", probesAfterFail1, probesRightAfterReconnect)
+	}
+
+	// After remaining 80s (total 90s), confirmation recheck fails (#2) and full scan fails ->
+	// backoff must start at Failures=1 (5m), NOT 3 (1h).
+	mechanism.advance(80 * time.Second)
+	for range 4 {
+		if err := b.ReconcileNodes(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mechanism.mu.Lock()
+	afterFullFail := mechanism.caches[node.ID+"network-a"]
+	mechanism.mu.Unlock()
+	if afterFullFail.Verified || afterFullFail.Failures != 1 {
+		t.Fatalf("expected first failed scan after recheck to start at Failures=1 (5m), got %+v", afterFullFail)
+	}
+
+	// Reconnect after 5m retry expires -> second failed scan must advance to Failures=2 (15m).
+	mechanism.advance(5*time.Minute + time.Second)
+	run(t, b, "stop2", "stop", "")
+	run(t, b, "reconnect2", "connect", nodeInput(node))
+	for range 4 {
+		if err := b.ReconcileNodes(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mechanism.mu.Lock()
+	afterReconnectFail := mechanism.caches[node.ID+"network-a"]
+	mechanism.mu.Unlock()
+	if afterReconnectFail.Verified || afterReconnectFail.Failures != 2 {
+		t.Fatalf("expected reconnect scan failure to preserve backoff progression to Failures=2, got %+v", afterReconnectFail)
+	}
+}
+
+func TestByeDPIWinnerOwnStopErrorRejectedAndRecheckRecoveryNotifiesMihomo(t *testing.T) {
+	mechanism := newSmartByeDPIHost()
+	u := "https://yt.example/"
+	mechanism.directResults[u] = false
+	mechanism.strategyResults["-s1"] = map[string]bool{u: true}
+	mechanism.stopErrors["-s1"] = errors.New("winner stop failed")
+
+	b, _ := openSmartByeDPI(t, mechanism)
+	opt := autoOptions{
+		Strategies: []string{"-s1"},
+		Fallback:   "-s1",
+	}
+	opt.Test.URLs = []string{u}
+	opt.Selection.Concurrency = 1
+	opt.Cache.Recheck = 3600
+	node := makeByeDPINode(opt)
+
+	run(t, b, "connect", "connect", nodeInput(node))
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.mu.Lock()
+	unverified := mechanism.caches[node.ID+"network-a"]
+	delete(mechanism.stopErrors, "-s1")
+	mechanism.mu.Unlock()
+	if unverified.Verified {
+		t.Fatalf("winner with own Stop error must not be cached as verified: %+v", unverified)
+	}
+
+	// Retry after transient 30s selection backoff succeeds and notifies mihomo even without switching strategy.
+	mechanism.advance(31 * time.Second)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.mu.Lock()
+	verified := mechanism.caches[node.ID+"network-a"]
+	probesAfterVerify := len(mechanism.proxyProbeCalls)
+	mechanism.mu.Unlock()
+	if !verified.Verified || probesAfterVerify == 0 {
+		t.Fatalf("expected verified fallback to notify mihomo: cache=%+v proxyProbes=%d", verified, probesAfterVerify)
+	}
+
+	// Trigger scheduled recheck pass -> must also notify mihomo so dead groups recover.
+	mechanism.advance(time.Hour + time.Second)
+	if err := b.ReconcileNodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mechanism.mu.Lock()
+	probesAfterRecheck := len(mechanism.proxyProbeCalls)
+	mechanism.mu.Unlock()
+	if probesAfterRecheck <= probesAfterVerify {
+		t.Fatalf("expected successful recheck to notify mihomo: before=%d after=%d", probesAfterVerify, probesAfterRecheck)
 	}
 }
