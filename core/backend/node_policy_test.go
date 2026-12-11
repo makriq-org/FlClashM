@@ -1039,3 +1039,67 @@ func TestAsyncNodeReadinessAndEarlyExitAreObservedAfterOneSecond(t *testing.T) {
 		})
 	}
 }
+
+func TestInspectAndRestartBuiltInNode(t *testing.T) {
+	h := newHost()
+	mechanism := newNodeHost()
+	b, err := Open(newStore(t), h, hostEngine{h}, nil, hostPlatform{h}, NodeOptions{
+		Adapter:     mechanism,
+		Inspection:  mechanism,
+		Cache:       mechanism,
+		ABI:         "host",
+		Now:         mechanism.now,
+		ManualTicks: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	node := NodePlan{
+		ID:       "soar-1",
+		Type:     "soar",
+		Name:     "Soar-RU",
+		Host:     "127.0.0.1",
+		Port:     18080,
+		UDP:      true,
+		AlwaysOn: true,
+		Metadata: map[string]string{
+			"service-auth-user":     "secret-user",
+			"service-auth-password": "secret-password",
+			"soar-discover":         "true",
+			"display-tcp":           "auto",
+		},
+	}
+	run(t, b, "connect", "connect", nodeInput(node))
+
+	snap := b.Snapshot()
+	if len(snap.Nodes) != 1 || snap.Nodes[0].Type != "soar" {
+		t.Fatalf("expected node snapshot type soar, got %+v", snap.Nodes)
+	}
+
+	details, ok := b.InspectNode("Soar-RU")
+	if !ok {
+		t.Fatal("InspectNode did not find Soar-RU")
+	}
+	if details.DisplayType != "Soar" || !details.CanReselect || details.Metadata["display-tcp"] != "auto" {
+		t.Fatalf("unexpected node details: %+v", details)
+	}
+	if _, leaked := details.Metadata["service-auth-password"]; leaked {
+		t.Fatalf("InspectNode leaked credentials in metadata: %+v", details.Metadata)
+	}
+
+	startsBefore := mechanism.starts
+	if err := b.RestartNode(context.Background(), "Soar-RU"); err != nil {
+		t.Fatalf("RestartNode failed: %v", err)
+	}
+	if mechanism.starts != startsBefore+1 {
+		t.Fatalf("expected restart to increment start count, got %d -> %d", startsBefore, mechanism.starts)
+	}
+	if err := b.ReselectNode(context.Background(), "Soar-RU"); err != nil {
+		t.Fatalf("ReselectNode failed: %v", err)
+	}
+	if mechanism.starts != startsBefore+2 {
+		t.Fatalf("expected reselect to increment start count, got %d -> %d", startsBefore+1, mechanism.starts)
+	}
+}

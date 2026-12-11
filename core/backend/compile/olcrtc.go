@@ -150,6 +150,8 @@ func buildOlcRTC(raw Object, node *Node, serviceUser, servicePassword string) er
 		"net":    Object{"transport": transport, "dns": dns},
 		"socks":  Object{"host": "127.0.0.1", "port": node.Port, "user": serviceUser, "pass": servicePassword},
 	}
+	node.Metadata["display-provider"] = provider
+	node.Metadata["display-transport"] = transport
 	if dns == "system" {
 		object(native["net"])["dns"] = "@flclashm-system-dns@"
 		node.Metadata["depends-on-system-dns"] = "true"
