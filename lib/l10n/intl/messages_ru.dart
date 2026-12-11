@@ -1080,7 +1080,12 @@ class MessageLookup extends MessageLookupByLibrary {
       "Секрет внешнего контроллера",
     ),
     "externalLink": MessageLookupByLibrary.simpleMessage("Внешняя ссылка"),
+    "externalNodeDegraded": MessageLookupByLibrary.simpleMessage("Сбой"),
+    "externalNodeRunning": MessageLookupByLibrary.simpleMessage("Работает"),
+    "externalNodeSelecting": MessageLookupByLibrary.simpleMessage("Подбор…"),
     "externalNodeSleeping": MessageLookupByLibrary.simpleMessage("Спит"),
+    "externalNodeStarting": MessageLookupByLibrary.simpleMessage("Запуск…"),
+    "externalNodeStopped": MessageLookupByLibrary.simpleMessage("Остановлен"),
     "externalResources": MessageLookupByLibrary.simpleMessage(
       "Внешние ресурсы",
     ),
@@ -1674,6 +1679,47 @@ class MessageLookup extends MessageLookupByLibrary {
     "noSearchResults": MessageLookupByLibrary.simpleMessage(
       "Ничего не найдено",
     ),
+    "nodeActiveConnections": MessageLookupByLibrary.simpleMessage("Соединения"),
+    "nodeAlwaysOn": MessageLookupByLibrary.simpleMessage("Всегда включён"),
+    "nodeBuiltinSection": MessageLookupByLibrary.simpleMessage(
+      "Встроенный узел",
+    ),
+    "nodeCapabilities": MessageLookupByLibrary.simpleMessage("Возможности"),
+    "nodeCopyStrategy": MessageLookupByLibrary.simpleMessage(
+      "Скопировать стратегию",
+    ),
+    "nodeDelayHistory": MessageLookupByLibrary.simpleMessage(
+      "История задержки",
+    ),
+    "nodeDetails": MessageLookupByLibrary.simpleMessage("О узле"),
+    "nodeDialerProxy": MessageLookupByLibrary.simpleMessage(
+      "Цепочка (dialer-proxy)",
+    ),
+    "nodeLifecycle": MessageLookupByLibrary.simpleMessage("Режим работы"),
+    "nodeNetworkAndRoute": MessageLookupByLibrary.simpleMessage(
+      "Сеть и маршрут",
+    ),
+    "nodeNetworkScope": MessageLookupByLibrary.simpleMessage("Кэш сети"),
+    "nodeOnDemand": MessageLookupByLibrary.simpleMessage("По требованию"),
+    "nodeProcessState": MessageLookupByLibrary.simpleMessage(
+      "Состояние процесса",
+    ),
+    "nodeReselectAction": MessageLookupByLibrary.simpleMessage(
+      "Переподобрать стратегию",
+    ),
+    "nodeResolvedTarget": MessageLookupByLibrary.simpleMessage("Текущий узел"),
+    "nodeRestartAction": MessageLookupByLibrary.simpleMessage(
+      "Перезапустить узел",
+    ),
+    "nodeStrategy": MessageLookupByLibrary.simpleMessage("Стратегия"),
+    "nodeStrategyPartial": MessageLookupByLibrary.simpleMessage("Частичная"),
+    "nodeStrategyStatus": MessageLookupByLibrary.simpleMessage(
+      "Проверка стратегии",
+    ),
+    "nodeStrategyVerified": MessageLookupByLibrary.simpleMessage(
+      "Подтверждена",
+    ),
+    "nodeSystemDns": MessageLookupByLibrary.simpleMessage("Системный DNS"),
     "nodes": MessageLookupByLibrary.simpleMessage("Узлы"),
     "nonTextProviderFile": MessageLookupByLibrary.simpleMessage(
       "Этот внешний ресурс не является текстовым файлом",

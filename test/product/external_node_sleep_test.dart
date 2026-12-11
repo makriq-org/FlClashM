@@ -298,4 +298,57 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'card displays built-in protocol name instead of Socks5 and live selecting state',
+    (tester) async {
+      final c = _container(_Core());
+      globalState.container = c;
+      c.read(externalNodesProvider.notifier).project(
+        runtime: {
+          'instanceId': 'service',
+          'appliedGeneration': 1,
+          'nodesGeneration': 1,
+          'appliedRunning': true,
+          'nodes': [
+            {
+              'nodeId': 'soar-1',
+              'name': _node.name,
+              'type': 'soar',
+              'state': 'running',
+              'awake': true,
+              'selectionPending': true,
+            },
+          ],
+        },
+        profileId: 'p',
+        appliedProfileId: 'p',
+        viewGeneration: 1,
+      );
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: c,
+          child: const TestApp(
+            locale: Locale('ru'),
+            includeNavigatorKey: false,
+            child: SizedBox(
+              width: 250,
+              child: ProxyCard(
+                groupName: 'PROXY',
+                proxy: _node,
+                groupType: GroupType.Selector,
+                type: ProxyCardType.compact,
+                testUrl: _url,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Soar'), findsOneWidget);
+      expect(find.text('Socks5'), findsNothing);
+      expect(find.text('Подбор…'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

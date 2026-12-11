@@ -237,6 +237,7 @@ func openApplicationBackend(options backendHostOptions) error {
 	app, err := application.Open(application.Options{
 		ReadProviderResource: readBackendProviderResource,
 		ReadProxyDefinition:  readBackendProxyDefinition,
+		InspectProxy:         inspectBackendProxy,
 		ReadProxyPins:        readBackendProxyPins,
 		Directory:            filepath.Join(options.Home, "backend"), LegacySettings: options.Legacy, LegacyRunning: options.LegacyRunning, LegacyTimeZone: options.TimeZone, LegacyUTCOffset: options.UTCOffset,
 		Compiler: compiler, ValidateSource: func(ctx context.Context, source string) error {

@@ -9,6 +9,8 @@ import 'package:flclashx/widgets/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'node_detail.dart';
+
 void selectGroupProxy(
   WidgetRef ref, {
   required String groupName,
@@ -126,6 +128,17 @@ class ProxyCard extends ConsumerWidget {
           label: appLocalizations.addToLocalProxies,
           onPressed: () => _handleAddToLocalProxies(ref),
         ),
+      CommonPopupMenuItem(
+        glyph: AppGlyphs.info,
+        label: appLocalizations.nodeDetails,
+        onPressed: () => showNodeDetailSheet(
+          context,
+          proxy: proxy,
+          groupName: groupName,
+          groupType: groupType,
+          testUrl: testUrl,
+        ),
+      ),
     ];
   }
 
@@ -259,8 +272,19 @@ class _ProxyDesc extends ConsumerWidget {
                 .select((state) => state.proxyName),
           )
         : proxy.name;
+    final profileId = ref.watch(currentProfileIdProvider);
+    final builtinProtocol = isGroup
+        ? null
+        : ref.watch(
+            externalNodesProvider.select((nodes) {
+              if (nodes.scope?.profile != profileId) return null;
+              final status = nodes.status(proxy.name);
+              if (status == null || status.type.isEmpty) return null;
+              return status.displayType;
+            }),
+          );
     return EmojiText(
-      _describe(nodeName, isGroup: isGroup),
+      _describe(nodeName, isGroup: isGroup, builtinProtocol: builtinProtocol),
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: style,
@@ -269,9 +293,13 @@ class _ProxyDesc extends ConsumerWidget {
 
   // A nested group reads as the host it resolves to, not its bare type, unless
   // its `groupDescription` speaks for it, which then hides the host.
-  String _describe(String nodeName, {required bool isGroup}) {
+  String _describe(
+    String nodeName, {
+    required bool isGroup,
+    String? builtinProtocol,
+  }) {
     if (!isGroup) {
-      return proxy.description;
+      return proxy.serverDescription ?? builtinProtocol ?? proxy.type;
     }
     return proxy.serverDescription ??
         (nodeName == proxy.name ? proxy.type : nodeName);
@@ -360,11 +388,11 @@ class _DelayTextState extends ConsumerState<_DelayText> {
       realSelectedProxyStateProvider(widget.proxy.name),
     );
     final profileId = ref.watch(currentProfileIdProvider);
-    final sleeping = ref.watch(
+    final nodeStatus = ref.watch(
       externalNodesProvider.select(
-        (nodes) =>
-            nodes.scope?.profile == profileId &&
-            nodes.sleeping(selected.proxyName),
+        (nodes) => nodes.scope?.profile == profileId
+            ? nodes.status(selected.proxyName)
+            : null,
       ),
     );
     final delay = ref.watch(
@@ -376,6 +404,18 @@ class _DelayTextState extends ConsumerState<_DelayText> {
         testUrl: widget.testUrl,
       ),
     );
+    final l10n = context.appLocalizations;
+    final statusBadge = nodeStatus == null
+        ? null
+        : nodeStatus.sleeping
+        ? (l10n.externalNodeSleeping, context.colorScheme.onSurfaceVariant)
+        : nodeStatus.selectionPending
+        ? (l10n.externalNodeSelecting, context.colorScheme.primary)
+        : nodeStatus.starting
+        ? (l10n.externalNodeStarting, context.colorScheme.onSurfaceVariant)
+        : nodeStatus.degraded
+        ? (l10n.externalNodeDegraded, context.colorScheme.error)
+        : null;
     return Actions(
       actions: {
         ActivateIntent: CallbackAction<ActivateIntent>(
@@ -391,14 +431,14 @@ class _DelayTextState extends ConsumerState<_DelayText> {
           height: measure.textHeight(AppTextStyle.caption2),
           child: FadeBox(
             alignment: widget.alignment,
-            child: sleeping
+            child: statusBadge != null
                 ? Text(
-                    context.appLocalizations.externalNodeSleeping,
+                    statusBadge.$1,
                     maxLines: 1,
                     style: AppTextStyle.caption2
-                        .of(context)
+                        .of(context, emphasized: nodeStatus?.degraded == true)
                         .copyWith(
-                          color: context.colorScheme.onSurfaceVariant,
+                          color: statusBadge.$2,
                           overflow: TextOverflow.ellipsis,
                         ),
                   )
