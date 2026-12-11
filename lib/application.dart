@@ -26,7 +26,7 @@ Widget buildManagerStack({
     child: CoreManager(
       child: ConnectivityManager(
         onConnectivityChanged: onConnectivityChanged,
-        child: VpnManager(child: child),
+        child: child,
       ),
     ),
   );
