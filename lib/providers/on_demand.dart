@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/plugins/battery.dart';
+import 'package:flclashx/product/backend/backend.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
@@ -39,7 +40,11 @@ class LocationPermissions extends _$LocationPermissions {
     }
     if (permission == WifiSsidPermission.granted ||
         state != WifiSsidPermission.permanentlyDenied) {
+      final wasGranted = state == WifiSsidPermission.granted;
       state = permission;
+      if (permission == WifiSsidPermission.granted && !wasGranted) {
+        _refreshRemoteNetwork();
+      }
     }
     if (ref.read(excludeSSIDsProvider).isEmpty) {
       _autoRequested = false;
@@ -68,10 +73,27 @@ class LocationPermissions extends _$LocationPermissions {
     try {
       final permission = await wifiSsidManager.requestPermission();
       state = permission;
+      if (permission == WifiSsidPermission.granted) {
+        _refreshRemoteNetwork();
+      }
       return permission;
     } finally {
       _requesting = false;
     }
+  }
+
+  void _refreshRemoteNetwork() {
+    unawaited(
+      backendClient
+          .request(BackendApiMethod.platformRefreshNetwork, {})
+          .catchError((Object error) {
+        commonPrint.log(
+          'refresh remote network error $error',
+          logLevel: LogLevel.warning,
+        );
+        return null;
+      }),
+    );
   }
 }
 

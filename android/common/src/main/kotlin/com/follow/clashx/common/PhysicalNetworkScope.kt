@@ -15,7 +15,7 @@ object PhysicalNetworkScope {
         NetworkCapabilities.TRANSPORT_USB,
     )
 
-    data class Observation(val scope: String, val handle: Long?)
+    data class Observation(val scope: String, val handle: Long?, val transport: String = "none")
 
     fun read(context: Context): String = observe(context).scope
 
@@ -44,8 +44,17 @@ object PhysicalNetworkScope {
             it.first.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } ?: preferred.firstOrNull() ?: candidates.firstOrNull {
             it.first.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } ?: candidates.firstOrNull() ?: return Observation("network-offline", null)
-        return Observation(fingerprint(selected.first, selected.second), selected.third)
+        } ?: candidates.firstOrNull() ?: return Observation("network-offline", null, "none")
+        return Observation(fingerprint(selected.first, selected.second), selected.third, primaryTransport(selected.first))
+    }
+
+    private fun primaryTransport(capabilities: NetworkCapabilities): String = when {
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> "bluetooth"
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_USB) -> "usb"
+        else -> "other"
     }
 
     private fun sharesPhysicalTransport(

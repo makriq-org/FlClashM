@@ -74,6 +74,13 @@ func (a *App) Handle(raw []byte) []byte {
 		if err = decodeParams(request.Input, &p); err == nil {
 			response.Result, err = a.ipQuality(a.ctx, p.IP, p.Refresh)
 		}
+	case "platform.refreshNetwork":
+		if err = decodeParams(request.Input, &struct{}{}); err == nil {
+			if a.refreshNetwork != nil {
+				err = a.refreshNetwork(a.ctx)
+			}
+			response.Result = err == nil
+		}
 
 	case "authoring.snapshot":
 		response.Result = a.profiles.AuthoringSnapshot()

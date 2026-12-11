@@ -47,17 +47,29 @@ class FrontendProjection {
     if (c == null) return;
     final runtime = backendClient.snapshot['runtime'] as Map? ?? {};
     final running = runtime['appliedRunning'] == true;
+    final desiredRunning = runtime['desiredRunning'] == true;
+    final suspended = runtime['suspended'] == true;
+    final ssidRaw = runtime['networkSsid'];
+    final ssid = ssidRaw is String && ssidRaw.isNotEmpty ? ssidRaw : null;
+    final transportRaw = runtime['networkTransport'];
+    final transport = transportRaw is String && transportRaw.isNotEmpty
+        ? transportRaw
+        : 'none';
     final timestamp = runtime['startedAt'];
     final started = timestamp is num
         ? DateTime.fromMillisecondsSinceEpoch(timestamp.toInt())
         : null;
-    c.read(runTimeProvider.notifier).value = running
+    c.read(runtimeSuspendedProvider.notifier).project(suspended: suspended);
+    c.read(currentNetworkTransportProvider.notifier).project(transport);
+    c.read(currentSSIDProvider.notifier).value = ssid;
+    final active = running || (desiredRunning && suspended);
+    c.read(runTimeProvider.notifier).value = active
         ? (started == null
               ? 0
               : DateTime.now().difference(started).inMilliseconds)
         : null;
     c.read(coreStatusProvider.notifier).value = CoreStatus.connected;
-    if (running && c.read(appVisibleProvider)) {
+    if (running && !suspended && c.read(appVisibleProvider)) {
       unawaited(c.read(commonActionProvider.notifier).updateTraffic());
     }
   }
