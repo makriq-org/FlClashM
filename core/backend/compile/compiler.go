@@ -75,6 +75,7 @@ type Prepared struct {
 	Diagnostics              []string `json:"diagnostics"`
 	ProfileAccessControl     Object   `json:"profileAccessControl,omitempty"`
 	CloseConnectionsOnSelect bool     `json:"closeConnectionsOnSelect"`
+	ExcludeSSIDs             []string `json:"excludeSSIDs,omitempty"`
 	SecurityVersion          int      `json:"securityVersion"`
 }
 type Compiler struct {
@@ -469,7 +470,32 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	if value, ok := app["closeConnections"].(bool); ok {
 		closeOnSelect = value
 	}
-	return Prepared{ProfileID: profileID, Config: config, Selected: selected, TestURL: testURL, Nodes: nodes, CoreState: state, Patch: patch, Diagnostics: diagnostics, ProfileAccessControl: profileAccess, CloseConnectionsOnSelect: closeOnSelect, SecurityVersion: runtimeSecurityVersion}, nil
+	excludeSSIDs := extractExcludeSSIDs(settings["excludeSSIDs"])
+	return Prepared{ProfileID: profileID, Config: config, Selected: selected, TestURL: testURL, Nodes: nodes, CoreState: state, Patch: patch, Diagnostics: diagnostics, ProfileAccessControl: profileAccess, CloseConnectionsOnSelect: closeOnSelect, ExcludeSSIDs: excludeSSIDs, SecurityVersion: runtimeSecurityVersion}, nil
+}
+
+func extractExcludeSSIDs(raw any) []string {
+	values, ok := raw.([]any)
+	if !ok || len(values) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(values))
+	for _, entry := range values {
+		ssid := strings.TrimSpace(text(entry))
+		if ssid == "" {
+			continue
+		}
+		if _, dup := seen[ssid]; dup {
+			continue
+		}
+		seen[ssid] = struct{}{}
+		out = append(out, ssid)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 func text(value any) string { v, _ := value.(string); return v }
 

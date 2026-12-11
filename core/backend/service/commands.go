@@ -298,7 +298,7 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 		apply = ownershipChanged
 		for key := range request.Patch {
 			switch key {
-			case "patchClashConfig", "vpnProps", "networkProps", "overrideDns", "scriptProps", "currentProfileId":
+			case "patchClashConfig", "vpnProps", "networkProps", "overrideDns", "scriptProps", "currentProfileId", "excludeSSIDs":
 				apply = true
 			case "appSetting":
 				var fields profiles.Object

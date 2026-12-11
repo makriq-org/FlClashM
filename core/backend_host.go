@@ -238,6 +238,10 @@ func openApplicationBackend(options backendHostOptions) error {
 		ReadProviderResource: readBackendProviderResource,
 		ReadProxyDefinition:  readBackendProxyDefinition,
 		ReadProxyPins:        readBackendProxyPins,
+		RefreshNetwork: func(ctx context.Context) error {
+			var ok bool
+			return platformBroker.Call(ctx, "network.refresh", nil, &ok)
+		},
 		Directory:            filepath.Join(options.Home, "backend"), LegacySettings: options.Legacy, LegacyRunning: options.LegacyRunning, LegacyTimeZone: options.TimeZone, LegacyUTCOffset: options.UTCOffset,
 		Compiler: compiler, ValidateSource: func(ctx context.Context, source string) error {
 			// Validation uses exactly the normal preparation pipeline, without

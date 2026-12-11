@@ -44,9 +44,11 @@ type Options struct {
 	// ReadProviderResource resolves a runtime provider by name and kind (proxy/rule).
 	// The host must enforce the 16 MiB read limit and never interpret names as paths.
 	ReadProviderResource func(context.Context, string, string) ([]byte, error)
+	RefreshNetwork       func(context.Context) error
 }
 type App struct {
 	readProxyDefinition                 func(context.Context, string) (map[string]any, error)
+	refreshNetwork                      func(context.Context) error
 	linkSession                         linkSession
 	qualityMu                           sync.Mutex
 	readProviderResource                func(context.Context, string, string) ([]byte, error)
@@ -151,6 +153,7 @@ func Open(options Options) (*App, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	app := &App{directory: options.Directory, platform: options.Platform, inspection: options.Nodes.Inspection, runtime: runtime, profiles: repository, compiler: options.Compiler, validateSource: options.ValidateSource, operations: operations, ctx: ctx, cancel: cancel, subscribers: map[uint64]chan Event{}}
 	app.readProviderResource = options.ReadProviderResource
+	app.refreshNetwork = options.RefreshNetwork
 	app.now = options.Now
 	if app.now == nil {
 		app.now = time.Now

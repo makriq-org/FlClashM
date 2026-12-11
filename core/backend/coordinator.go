@@ -50,6 +50,9 @@ type Snapshot struct {
 	AppliedGeneration uint64         `json:"appliedGeneration"`
 	DesiredRunning    bool           `json:"desiredRunning"`
 	AppliedRunning    bool           `json:"appliedRunning"`
+	Suspended         bool           `json:"suspended,omitempty"`
+	NetworkSSID       string         `json:"networkSsid,omitempty"`
+	NetworkTransport  string         `json:"networkTransport,omitempty"`
 	Observed          Observation    `json:"observed"`
 	OperationID       string         `json:"operationId,omitempty"`
 	StartedAt         int64          `json:"startedAt,omitempty"`
@@ -118,6 +121,7 @@ type runtimeCoordinator struct {
 	document             Document
 	observed             Observation
 	startedAt            int64
+	suspended            bool
 	epoch                uint64
 	closed               bool
 	active               *execution
@@ -242,7 +246,11 @@ func (b *Backend) Snapshot() Snapshot {
 }
 func (c *runtimeCoordinator) snapshotLocked() Snapshot {
 	s := Snapshot{InstanceID: c.instanceID, APIVersion: APIVersion, Sequence: c.eventSequence, Nodes: append([]NodeSnapshot(nil), c.nodeSnapshot...), NodesGeneration: c.nodesGeneration, Generation: c.document.Generation,
-		DesiredRunning: c.document.Desired.Running, Observed: c.observed, StartedAt: c.startedAt}
+		DesiredRunning: c.document.Desired.Running, Suspended: c.suspended, Observed: c.observed, StartedAt: c.startedAt}
+	if c.policy != nil {
+		s.NetworkSSID = c.policy.network.SSID
+		s.NetworkTransport = c.policy.network.Transport
+	}
 	if a := c.document.Applied; a != nil {
 		s.AppliedGeneration = a.Plan.Generation
 		s.AppliedRunning = a.Running
@@ -719,6 +727,7 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 			return ErrSuperseded
 		}
 		committed := cloneDocument(c.document)
+		c.suspended = false
 		if committed.Applied != nil {
 			committed.Applied.Running = false
 			// Prepared nodes may belong to an interrupted install of another
@@ -753,7 +762,11 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 		err = c.current(e)
 	}
 	touched := false
+	suspended := false
+	effectiveRunning := next.Desired.Running
 	if err == nil {
+		suspended = next.Desired.Running && c.planExcluded(plan)
+		effectiveRunning = next.Desired.Running && !suspended
 		_, hasSelection := c.engine.(SelectionAdapter)
 		_, hasLiveSettings := c.engine.(LiveSettingsAdapter)
 		samePlan := plan != nil && previous.Applied != nil && plan.Digest() == previous.Applied.Plan.Digest
@@ -761,37 +774,37 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 		// only when those were installed for the committed plan in this process;
 		// a superseded install may have left another plan's configuration.
 		residentPlan := previous.Applied != nil && c.residentDigest == previous.Applied.Plan.Digest
-		resident := residentPlan && previous.Applied.Running == next.Desired.Running && e.request.Method != "restart" && (samePlan || hasSelection || hasLiveSettings)
+		resident := residentPlan && previous.Applied.Running == effectiveRunning && e.request.Method != "restart" && (samePlan || hasSelection || hasLiveSettings)
 		if resident {
 			c.mu.Lock()
 			expected := "stopped"
-			if next.Desired.Running {
+			if effectiveRunning {
 				expected = "running"
 			}
 			resident = c.observed.State == expected
 			c.mu.Unlock()
 		}
 		if resident {
-			resident = c.observe(e.ctx, next.Desired.Running) == nil
+			resident = c.observe(e.ctx, effectiveRunning) == nil
 		}
-		if c.keepNodesWarm && !next.Desired.Running && !c.nodesExecuting {
+		if c.keepNodesWarm && !effectiveRunning && !c.nodesExecuting {
 			// A cancelled warm-up may leave a stopped engine but no processes.
 			// Selection/settings shortcuts cannot complete that preparation.
 			resident = false
 		}
 		// Persisted Applied describes the last commit, not an engine resident in
 		// this process. Every in-place optimization requires fresh observations.
-		unchanged := resident && samePlan && !(c.keepNodesWarm && !next.Desired.Running && !c.nodesExecuting)
+		unchanged := resident && samePlan && !(c.keepNodesWarm && !effectiveRunning && !c.nodesExecuting)
 		if err = c.current(e); err == nil && !unchanged {
 			var patched bool
 			var patchErr error
 			if samePlan {
-				patched, patchErr = c.tryPreparedTransition(e, previous, plan, next.Desired.Running)
+				patched, patchErr = c.tryPreparedTransition(e, previous, plan, effectiveRunning)
 			}
 			if !patched && patchErr == nil && resident {
-				patched, patchErr = c.trySelection(e, previous, plan, next.Desired.Running)
+				patched, patchErr = c.trySelection(e, previous, plan, effectiveRunning)
 				if !patched && patchErr == nil {
-					patched, patchErr = c.tryLiveSettings(e, previous, plan, next.Desired.Running)
+					patched, patchErr = c.tryLiveSettings(e, previous, plan, effectiveRunning)
 				}
 			}
 			if patched {
@@ -801,13 +814,15 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 				err = patchErr
 			} else {
 				touched = true
-				err = c.install(e, plan, next.Desired.Running)
+				err = c.install(e, plan, effectiveRunning)
 			}
 		}
 	}
-	if next.Desired.Running && errors.Is(err, ErrNoIngress) &&
+	if effectiveRunning && errors.Is(err, ErrNoIngress) &&
 		(e.request.Method == "apply" || e.request.Method == "recover" || e.request.Method == "warm") {
 		next.Desired.Running = false
+		suspended = false
+		effectiveRunning = false
 		err = c.install(e, plan, false)
 	}
 	if err == nil {
@@ -818,13 +833,14 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 		} else {
 			committed := cloneDocument(c.document)
 			committed.Desired.Running = next.Desired.Running
+			c.suspended = suspended
 			if plan != nil {
 				// Reused preparations and in-place selections keep their nodes,
 				// but the snapshot must refer to the newly committed generation.
 				if c.nodesDigest == plan.Digest() {
 					c.nodesGeneration = plan.Generation()
 				}
-				committed.Applied = &Applied{Plan: plan.Data(), Input: bytes.Clone(next.Desired.Input), Running: next.Desired.Running, Nodes: c.persistedNodes()}
+				committed.Applied = &Applied{Plan: plan.Data(), Input: bytes.Clone(next.Desired.Input), Running: effectiveRunning, Nodes: c.persistedNodes()}
 			}
 			committed.Pending = nil
 			committed.Receipts = appendReceipt(committed.Receipts, Receipt{OperationID: e.request.OperationID, Fingerprint: e.fingerprint, Method: e.request.Method, Status: "succeeded", Generation: e.epoch})
