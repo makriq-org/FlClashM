@@ -53,6 +53,8 @@ type App struct {
 	qualityMu                           sync.Mutex
 	readProviderResource                func(context.Context, string, string) ([]byte, error)
 	noticeMu                            sync.Mutex
+	networkRuleMu                       sync.Mutex
+	lastNetworkRuleKey                  string
 	now                                 func() time.Time
 	runtimeMu                           sync.Mutex
 	resetting                           atomic.Bool
@@ -101,7 +103,11 @@ type Event struct {
 }
 
 func (a *App) NotifyPlatform(event backend.PlatformEvent) error {
-	return a.runtime.NotifyPlatform(event)
+	err := a.runtime.NotifyPlatform(event)
+	if err == nil && event.Kind == "network" {
+		a.evaluateNetworkRules(event)
+	}
+	return err
 }
 
 func Open(options Options) (*App, error) {

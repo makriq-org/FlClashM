@@ -504,28 +504,47 @@ func (c *runtimeCoordinator) planExcluded(plan *RuntimePlan) bool {
 		return false
 	}
 	c.mu.Lock()
-	var ssid string
+	var ssid, transport string
 	if c.policy != nil {
 		ssid = c.policy.network.SSID
+		transport = c.policy.network.Transport
 	}
 	c.mu.Unlock()
-	return planExcludedRaw(plan.Payload(), ssid)
+	return planExcludedRaw(plan.Payload(), ssid, transport)
 }
 
-func planExcludedRaw(payload []byte, ssid string) bool {
-	if ssid == "" || len(payload) == 0 {
+func planExcludedRaw(payload []byte, ssid, transport string) bool {
+	if len(payload) == 0 {
 		return false
 	}
 	var parsed struct {
 		ExcludeSSIDs []string `json:"excludeSSIDs"`
+		SuspendRules []struct {
+			Transport string `json:"transport"`
+			SSID      string `json:"ssid"`
+		} `json:"suspendRules"`
 	}
-	if json.Unmarshal(payload, &parsed) != nil || len(parsed.ExcludeSSIDs) == 0 {
+	if json.Unmarshal(payload, &parsed) != nil {
 		return false
 	}
-	for _, entry := range parsed.ExcludeSSIDs {
-		if entry == ssid {
-			return true
+	if ssid != "" {
+		for _, entry := range parsed.ExcludeSSIDs {
+			if entry == ssid {
+				return true
+			}
 		}
+	}
+	for _, rule := range parsed.SuspendRules {
+		if rule.Transport != "" && rule.Transport != "any" && rule.Transport != transport {
+			continue
+		}
+		if rule.SSID != "" && rule.SSID != ssid {
+			continue
+		}
+		if rule.Transport == "any" && rule.SSID == "" && (transport == "" || transport == "none") {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -542,7 +561,7 @@ func (c *runtimeCoordinator) needsSuspendReconcile() (uint64, bool, error) {
 	if !c.document.Desired.Running || c.document.Applied == nil {
 		return 0, false, nil
 	}
-	shouldSuspend := planExcludedRaw(c.document.Applied.Plan.Payload, c.policy.network.SSID)
+	shouldSuspend := planExcludedRaw(c.document.Applied.Plan.Payload, c.policy.network.SSID, c.policy.network.Transport)
 	if c.document.Applied.Running == !shouldSuspend && c.suspended == shouldSuspend {
 		return 0, false, nil
 	}

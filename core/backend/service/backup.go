@@ -2,7 +2,11 @@ package service
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,9 +19,100 @@ import (
 	"core/backend"
 	"core/backend/compile"
 	"core/backend/profiles"
+	"golang.org/x/crypto/argon2"
 )
 
-func (a *App) exportBackup(ctx context.Context) (Blob, error) {
+var encryptedBackupMagic = []byte("FLCMENC1")
+
+const (
+	backupSaltBytes  = 16
+	backupNonceBytes = 12
+)
+
+func encryptBackupArchive(plaintext []byte, password string) ([]byte, error) {
+	salt := make([]byte, backupSaltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, backupNonceBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	key := argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	header := make([]byte, 0, len(encryptedBackupMagic)+backupSaltBytes+backupNonceBytes)
+	header = append(header, encryptedBackupMagic...)
+	header = append(header, salt...)
+	header = append(header, nonce...)
+	ciphertext := gcm.Seal(nil, nonce, plaintext, encryptedBackupMagic)
+	return append(header, ciphertext...), nil
+}
+
+func decryptBackupFile(name, password string) (string, bool, error) {
+	file, err := os.Open(name)
+	if err != nil {
+		return "", false, err
+	}
+	defer file.Close()
+	magic := make([]byte, len(encryptedBackupMagic))
+	n, readErr := io.ReadFull(file, magic)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return "", false, readErr
+	}
+	if n != len(encryptedBackupMagic) || !bytes.Equal(magic, encryptedBackupMagic) {
+		return name, false, nil
+	}
+	if password == "" {
+		return "", false, backend.WithFailure(errors.New("backup password is required"), "password_required", nil)
+	}
+	rest, err := io.ReadAll(io.LimitReader(file, maxBlobBytes+1))
+	if err != nil {
+		return "", false, err
+	}
+	if int64(len(rest)) > maxBlobBytes || len(rest) < backupSaltBytes+backupNonceBytes+16 {
+		return "", false, errors.New("corrupted encrypted backup")
+	}
+	salt := rest[:backupSaltBytes]
+	nonce := rest[backupSaltBytes : backupSaltBytes+backupNonceBytes]
+	ciphertext := rest[backupSaltBytes+backupNonceBytes:]
+	key := argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", false, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", false, err
+	}
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, encryptedBackupMagic)
+	if err != nil {
+		return "", false, backend.WithFailure(errors.New("invalid backup password"), "invalid_password", nil)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(name), "backup-dec-*.zip")
+	if err != nil {
+		return "", false, err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(plaintext); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", false, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", false, err
+	}
+	return tmpName, true, nil
+}
+
+func (a *App) exportBackup(ctx context.Context, password string) (Blob, error) {
 	// Capture a consistent source/catalog view; retries account for a simultaneous
 	// subscription commit without retaining every original profile in memory.
 	for range 4 {
@@ -31,7 +126,12 @@ func (a *App) exportBackup(ctx context.Context) (Blob, error) {
 			return Blob{}, err
 		}
 		size, writeErr := a.writeBlob(ctx, blob.Token, func(output io.Writer) error {
-			writer := zip.NewWriter(output)
+			var buffer bytes.Buffer
+			target := output
+			if password != "" {
+				target = &buffer
+			}
+			writer := zip.NewWriter(target)
 			var uncompressed int64
 			write := func(name string, reader io.Reader) error {
 				if err := ctx.Err(); err != nil {
@@ -102,6 +202,16 @@ func (a *App) exportBackup(ctx context.Context) (Blob, error) {
 			if err == nil {
 				err = closeErr
 			}
+			if err != nil {
+				return err
+			}
+			if password != "" {
+				encrypted, encErr := encryptBackupArchive(buffer.Bytes(), password)
+				if encErr != nil {
+					return encErr
+				}
+				_, err = output.Write(encrypted)
+			}
 			return err
 		})
 		if writeErr != nil {
@@ -120,12 +230,19 @@ func (a *App) exportBackup(ctx context.Context) (Blob, error) {
 func safeArchiveName(name string) bool {
 	return name != "" && !strings.ContainsAny(name, "\\\x00") && !strings.HasPrefix(name, "/") && path.Clean(name) == strings.TrimSuffix(name, "/") && name != ".." && !strings.HasPrefix(name, "../")
 }
-func (a *App) restoreBackup(ctx context.Context, token string, onlyProfiles, replace bool) (string, error) {
+func (a *App) restoreBackup(ctx context.Context, token string, onlyProfiles, replace bool, password string) (string, error) {
 	name, err := a.blobPath(token)
 	if err != nil {
 		return "", err
 	}
-	archive, err := zip.OpenReader(name)
+	zipPath, temporary, err := decryptBackupFile(name, password)
+	if err != nil {
+		return "", err
+	}
+	if temporary {
+		defer os.Remove(zipPath)
+	}
+	archive, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return "", err
 	}

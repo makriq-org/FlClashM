@@ -6,30 +6,54 @@ typedef BackupDelivery = Future<bool> Function(String archivePath);
 /// that downloads writes to [downloadPath], which is removed afterwards.
 typedef BackupFetch = Future<String?> Function(String downloadPath);
 
+typedef BackupPasswordPrompt = Future<String?> Function({bool invalid});
+
 @Riverpod(keepAlive: true)
 class BackupAction extends _$BackupAction {
   @override
   void build() {}
 
-  Future<bool> backup(BackupDelivery deliver) {
+  Future<bool> backup(BackupDelivery deliver, {String? password}) {
     return _withWorkDir((workDir) async {
-      return deliver(await _createArchive(workDir));
+      return deliver(await _createArchive(workDir, password: password));
     });
   }
 
-  Future<bool> restore(RestoreOption option, BackupFetch fetch) {
+  Future<bool> restore(
+    RestoreOption option,
+    BackupFetch fetch, {
+    BackupPasswordPrompt? askPassword,
+  }) {
     return _withWorkDir((workDir) async {
       final path = await fetch(join(workDir, 'download.zip'));
       if (path == null) return false;
       final token = await backendClient.upload(await File(path).readAsBytes());
       try {
-        await backendClient.command('backup.restore', {
-          'token': token,
-          'onlyProfiles': option == RestoreOption.onlyProfiles,
-          'replace':
-              ref.read(appSettingProvider).restoreStrategy ==
-              RestoreStrategy.override,
-        });
+        String? password;
+        while (true) {
+          try {
+            await backendClient.command('backup.restore', {
+              'token': token,
+              'onlyProfiles': option == RestoreOption.onlyProfiles,
+              'replace':
+                  ref.read(appSettingProvider).restoreStrategy ==
+                  RestoreStrategy.override,
+              if (password != null && password.isNotEmpty) 'password': password,
+            });
+            break;
+          } on BackendException catch (error) {
+            final needsPassword = error.code == 'password_required';
+            final wrongPassword = error.code == 'invalid_password';
+            if ((needsPassword || wrongPassword) && askPassword != null) {
+              password = await askPassword(invalid: wrongPassword);
+              if (password == null || password.isEmpty) {
+                return false;
+              }
+              continue;
+            }
+            rethrow;
+          }
+        }
       } finally {
         await backendClient.discardBlob(token);
       }
@@ -56,8 +80,10 @@ class BackupAction extends _$BackupAction {
     await Directory(join(homeDirPath, 'restore')).safeDelete(recursive: true);
   }
 
-  Future<String> _createArchive(String workDir) async {
-    final receipt = await backendClient.command('backup.export');
+  Future<String> _createArchive(String workDir, {String? password}) async {
+    final receipt = await backendClient.command('backup.export', {
+      if (password != null && password.isNotEmpty) 'password': password,
+    });
     final blob = receipt['blob'] as Map;
     try {
       final path = join(workDir, 'backup.zip');

@@ -329,3 +329,61 @@ func TestLegacyBackupRestoreKeepsDeviceHeaderPreference(t *testing.T) {
 		t.Fatal("explicit backup preference was ignored")
 	}
 }
+
+func TestEncryptedBackupRoundTripAndErrors(t *testing.T) {
+	app := openTestApp(t, options(t, t.TempDir(), &testEngine{}, make(chan time.Time)))
+	request(t, app, "put-secret", "profile.put", map[string]any{
+		"metadata": map[string]any{"id": "sec", "label": "Secret"},
+		"source":   "rules: ['MATCH,DIRECT']\n",
+		"select":   true,
+	})
+	waitDomain(t, app, "put-secret")
+
+	request(t, app, "export-enc", "backup.export", map[string]any{"password": "correct horse battery staple"})
+	exported := waitDomain(t, app, "export-enc")
+	if exported.Blob == nil || exported.Blob.Size <= int64(len(encryptedBackupMagic)) {
+		t.Fatalf("unexpected encrypted blob: %+v", exported.Blob)
+	}
+	name, err := app.blobPath(exported.Blob.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(payload, encryptedBackupMagic) {
+		t.Fatalf("encrypted backup missing magic prefix")
+	}
+	if bytes.Contains(payload, []byte("config.json")) {
+		t.Fatalf("encrypted backup leaked plaintext ZIP entry name")
+	}
+
+	restored := openTestApp(t, options(t, t.TempDir(), &testEngine{}, make(chan time.Time)))
+	blob := upload(t, restored, payload)
+
+	// Without password -> password_required
+	request(t, restored, "restore-nopass", "backup.restore", map[string]any{"token": blob.Token, "replace": true})
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel1()
+	noPass, err := restored.Await(ctx1, "restore-nopass")
+	if err != nil || noPass.Status != "failed" || noPass.ErrorCode != "password_required" {
+		t.Fatalf("expected password_required, got %+v err=%v", noPass, err)
+	}
+
+	// Wrong password -> invalid_password
+	request(t, restored, "restore-wrong", "backup.restore", map[string]any{"token": blob.Token, "replace": true, "password": "wrong"})
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	wrong, err := restored.Await(ctx2, "restore-wrong")
+	if err != nil || wrong.Status != "failed" || wrong.ErrorCode != "invalid_password" {
+		t.Fatalf("expected invalid_password, got %+v err=%v", wrong, err)
+	}
+
+	// Correct password -> succeeds and restores profile
+	request(t, restored, "restore-ok", "backup.restore", map[string]any{"token": blob.Token, "replace": true, "password": "correct horse battery staple"})
+	waitDomain(t, restored, "restore-ok")
+	if len(restored.Snapshot().Catalog.Profiles) != 1 {
+		t.Fatalf("expected 1 restored profile, got %d", len(restored.Snapshot().Catalog.Profiles))
+	}
+}
