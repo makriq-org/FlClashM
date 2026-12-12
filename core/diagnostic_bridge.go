@@ -195,7 +195,14 @@ func diagnosticAction(action *Action) (any, error, bool) {
 		results := make([]string, len(values))
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		ext := &prepare.ExternalCompiler{}
 		for i, mapping := range values {
+			if handled, err := ext.ValidateExternalProxy(ctx, mapping); handled {
+				if err != nil {
+					results[i] = err.Error()
+				}
+				continue
+			}
 			if backendManaged.Load() {
 				// Parsing a proxy can create auxiliary listeners. Production
 				// validation must stay in the isolated Android validator process.

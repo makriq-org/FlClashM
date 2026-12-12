@@ -39,6 +39,21 @@ func (e *ExternalCompiler) Compile(ctx context.Context, config, patch Object) ([
 	return e.compile(ctx, config, patch, extractProfileDoH(object(config["dns"])))
 }
 
+// ValidateExternalProxy checks whether mapping defines a built-in external
+// transport node and validates it through the full node compilation pipeline.
+func (e *ExternalCompiler) ValidateExternalProxy(ctx context.Context, mapping map[string]any) (bool, error) {
+	kind := strings.ToLower(strings.TrimSpace(text(mapping["type"])))
+	if !isExternal(kind) {
+		return false, nil
+	}
+	copied := copyObject(Object(mapping))
+	if strings.TrimSpace(text(copied["name"])) == "" {
+		copied["name"] = "preview"
+	}
+	_, err := e.Compile(ctx, Object{"proxies": []any{copied}}, Object{})
+	return true, err
+}
+
 func (e *ExternalCompiler) compile(ctx context.Context, config, patch Object, profileDoH []string) ([]Node, error) {
 	if e.PortOffset < 0 || e.PortOffset > 16384 {
 		return nil, errors.New("invalid external listener namespace")
