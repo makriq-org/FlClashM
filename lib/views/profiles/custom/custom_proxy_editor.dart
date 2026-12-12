@@ -19,6 +19,7 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
   bool _submitted = false;
   var _revealed = <String>{};
   late Set<ProxyField> _shown;
+  late Set<String> _shownBuiltin;
 
   /// Added options not given a value since, the only ones a save keeps empty.
   late Set<ProxyField> _untouched;
@@ -33,6 +34,7 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
     final proxy = ref.read(customProxyProvider);
     _isNew = proxy.id == -1;
     _shown = _shownIn(proxy);
+    _shownBuiltin = _shownBuiltinIn(proxy);
     _untouched = {
       for (final field in proxy.emptyOptions)
         if (!_hasOptionValue(proxy, field)) field,
@@ -133,6 +135,34 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
       if (_hasOptionValue(proxy, field) || proxy.emptyOptions.contains(field))
         field,
   };
+
+  static bool _hasBuiltinValue(CustomProxy proxy, BuiltinNodeField field) {
+    final value = builtinNodeValueAt(proxy.definition, field.path);
+    if (value == null) return false;
+    if (value is String) return value.isNotEmpty;
+    if (value is List) return value.isNotEmpty;
+    if (value is Map) return value.isNotEmpty;
+    return true;
+  }
+
+  static Set<String> _shownBuiltinIn(CustomProxy proxy) => {
+    for (final field in _builtinOptionalFields(proxy.type))
+      if (_hasBuiltinValue(proxy, field)) field.key,
+  };
+
+  static List<BuiltinNodeField> _builtinOptionalFields(String type) => [
+    for (final field in builtinNodeFieldsOf(type))
+      if (!field.required &&
+          field.key != 'server' &&
+          field.key != 'port' &&
+          field.key != 'udp')
+        field,
+  ];
+
+  static List<BuiltinNodeField> _builtinRequiredFields(String type) => [
+    for (final field in builtinNodeFieldsOf(type))
+      if (field.required && field.key != 'server' && field.key != 'port') field,
+  ];
 
   CustomProxy _withShown(CustomProxy proxy, Set<ProxyField> shown) =>
       proxy.copyWith(
@@ -365,15 +395,35 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
   }
 
   Future<void> _handleSelectType() async {
-    final res = await _selectChoice(
-      title: context.appLocalizations.proxyType,
-      items: customProxyTypes,
-      selectedOf: (state) => state.type,
+    final l10n = context.appLocalizations;
+    final res = await Navigator.of(context).push<String>(
+      PagedSheetRoute(
+        builder: (context) => SelectionSheet<String>(
+          title: l10n.proxyType,
+          sections: [
+            SelectionSection(
+              label: l10n.builtinNodes,
+              items: builtinNodeTypes,
+            ),
+            SelectionSection(
+              label: l10n.standardProxies,
+              items: customProxyTypes,
+            ),
+          ],
+          labelBuilder: builtinNodeDisplayName,
+          selectedOf: (ref) =>
+              ref.watch(customProxyProvider.select((state) => state.type)),
+          onSelected: (item) => Navigator.of(context).pop(item),
+        ),
+      ),
     );
     if (res == null) {
       return;
     }
-    _syncShown(ref.read(customProxyProvider).withType(res));
+    final next = ref.read(customProxyProvider).withType(res);
+    _shownBuiltin = _shownBuiltinIn(next);
+    _syncShown(next);
+    setState(() => _revision++);
   }
 
   Future<void> _handleSelectChoice(ProxyField field) async {
@@ -438,7 +488,7 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
   Widget _buildTypeItem(String type) {
     return _buildPickerItem(
       title: context.appLocalizations.proxyType,
-      value: type,
+      value: builtinNodeDisplayName(type),
       onPressed: _handleSelectType,
     );
   }
@@ -547,6 +597,156 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
         ? proxy.withEntries(field, {}).valueOf(field)
         : null;
     _updateOption(field, value);
+  }
+
+  Widget _buildBuiltinField(
+    CustomProxy proxy,
+    BuiltinNodeField field, {
+    Widget? leading,
+  }) {
+    final l10n = context.appLocalizations;
+    final value = builtinNodeValueAt(proxy.definition, field.path);
+    final hintText =
+        field.hint ?? (field.required ? l10n.required : l10n.optional);
+    void update(Object? next) {
+      ref
+          .read(customProxyProvider.notifier)
+          .update((state) => state.withValueAt(field.path, next));
+    }
+
+    return switch (field.kind) {
+      BuiltinNodeFieldKind.text || BuiltinNodeFieldKind.number => _buildTextItem(
+        title: field.label,
+        key: 'builtin.${field.key}',
+        value: value is List ? value.join(', ') : value?.toString(),
+        maxLength: field.kind == BuiltinNodeFieldKind.number
+            ? 8
+            : TextInputLimits.uri,
+        hintText: hintText,
+        digitsOnly: field.kind == BuiltinNodeFieldKind.number,
+        leading: leading,
+        onChanged: update,
+      ),
+      BuiltinNodeFieldKind.secret => _buildSecretItem(
+        title: field.label,
+        key: 'builtin.${field.key}',
+        value: value?.toString(),
+        hintText: hintText,
+        leading: leading,
+        onChanged: update,
+      ),
+      BuiltinNodeFieldKind.toggle => _buildSwitchItem(
+        title: field.label,
+        value: value == null ? field.defaultValue == true : value == true,
+        leading: leading,
+        onChanged: update,
+      ),
+      BuiltinNodeFieldKind.choice => _buildPickerItem(
+        title: field.label,
+        value:
+            value?.toString() ??
+            (field.defaultValue?.toString() ?? hintText),
+        leading: leading,
+        onPressed: () async {
+          final picked = await _selectChoice(
+            title: field.label,
+            items: field.allowedValues,
+            selectedOf: (state) =>
+                builtinNodeValueAt(state.definition, field.path)?.toString(),
+          );
+          if (picked != null) update(picked);
+        },
+      ),
+      BuiltinNodeFieldKind.list => _buildListItem(
+        proxy,
+        title: field.label,
+        path: field.path,
+        itemMaxLength: TextInputLimits.uri,
+        leading: leading,
+      ),
+      BuiltinNodeFieldKind.map => _buildMapItem(
+        proxy,
+        ProxyField.headers,
+        title: field.label,
+        leading: leading,
+      ),
+    };
+  }
+
+  void _handleAddBuiltinOption(List<BuiltinNodeField> remaining) {
+    final l10n = context.appLocalizations;
+    Navigator.of(context).push(
+      PagedSheetRoute<void>(
+        builder: (_) => SelectionSheet<BuiltinNodeField>(
+          title: l10n.addSettingEntry,
+          sections: [SelectionSection(items: remaining)],
+          labelBuilder: (field) => field.label,
+          selectedOf: (_) => null,
+          removeOnSelect: true,
+          onSelected: (field) {
+            if (!mounted) return;
+            setState(() => _shownBuiltin = {..._shownBuiltin, field.key});
+            final proxy = ref.read(customProxyProvider);
+            final current = builtinNodeValueAt(proxy.definition, field.path);
+            if (current == null) {
+              final initial = switch (field.kind) {
+                BuiltinNodeFieldKind.toggle => field.defaultValue ?? true,
+                BuiltinNodeFieldKind.choice =>
+                  field.defaultValue ?? field.allowedValues.firstOrNull,
+                _ => null,
+              };
+              if (initial != null) {
+                ref
+                    .read(customProxyProvider.notifier)
+                    .update((state) => state.withValueAt(field.path, initial));
+              }
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  void _handleRemoveBuiltinOption(BuiltinNodeField field) {
+    setState(() => _shownBuiltin = {..._shownBuiltin}..remove(field.key));
+    ref
+        .read(customProxyProvider.notifier)
+        .update((state) => state.withValueAt(field.path, null));
+  }
+
+  Widget _buildBuiltinOptions(CustomProxy proxy) {
+    final l10n = context.appLocalizations;
+    final options = _builtinOptionalFields(proxy.type);
+    final remaining = [
+      for (final field in options)
+        if (!_shownBuiltin.contains(field.key)) field,
+    ];
+    void handleAdd() => _handleAddBuiltinOption(remaining);
+    return generateAnimatedSection(
+      title: l10n.options,
+      items: [
+        for (final field in options)
+          if (_shownBuiltin.contains(field.key))
+            KeyedSubtree(
+              key: ValueKey('builtin.${field.key}'),
+              child: _buildBuiltinField(
+                proxy,
+                field,
+                leading: EntryButton.remove(
+                  onPressed: () => _handleRemoveBuiltinOption(field),
+                ),
+              ),
+            ),
+        if (remaining.isNotEmpty)
+          FormRow(
+            key: const ValueKey(#addBuiltin),
+            leading: EntryButton.add(onPressed: handleAdd),
+            title: l10n.addSettingEntry,
+            titleStyle: TextStyle(color: context.colorScheme.primary),
+            onPressed: handleAdd,
+          ),
+      ],
+    );
   }
 
   Widget _buildOptions(CustomProxy proxy) {
@@ -698,10 +898,18 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
           issue is DuplicateNameIssue,
     );
     final easyTier = proxy.type == 'easytier';
+    final builtin = isBuiltinNodeType(proxy.type);
+    final showServerPort =
+        !easyTier && (!builtin || builtinNodeHasServerPort(proxy.type));
+    final showUdp = !builtin || builtinNodeSupportsUdp(proxy.type);
     final fields = proxy.fields;
+    final builtinRequired = builtin
+        ? _builtinRequiredFields(proxy.type)
+        : const <BuiltinNodeField>[];
     return CommonScaffold(
       iconActions: [
-        customQuickEditAction(context, onPressed: _handleQuickEdit),
+        if (!builtin)
+          customQuickEditAction(context, onPressed: _handleQuickEdit),
       ],
       confirmationAction: customSaveAction(context, onPressed: _handleSave),
       body: CustomScrollView(
@@ -725,7 +933,7 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
                       invalid: nameInvalid,
                     ),
                     _buildTypeItem(proxy.type),
-                    if (!easyTier) ...[
+                    if (showServerPort) ...[
                       _buildTextItem(
                         title: appLocalizations.server,
                         key: 'server',
@@ -742,24 +950,33 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
                         digitsOnly: true,
                       ),
                     ],
-                    for (final field in fields)
-                      if (!field.isCredential) _buildField(proxy, field),
-                    _buildSwitchItem(
-                      title: 'UDP',
-                      value: proxy.definition['udp'] == true,
-                      onChanged: (value) => _update('udp', value),
-                    ),
+                    if (builtin)
+                      for (final field in builtinRequired)
+                        if (!field.isSecret) _buildBuiltinField(proxy, field)
+                    else
+                      for (final field in fields)
+                        if (!field.isCredential) _buildField(proxy, field),
+                    if (showUdp)
+                      _buildSwitchItem(
+                        title: 'UDP',
+                        value: proxy.definition['udp'] == true,
+                        onChanged: (value) => _update('udp', value),
+                      ),
                   ],
                 ),
                 if (easyTier) _buildEasyTierSection(proxy),
                 generateSection(
                   title: appLocalizations.authentication,
                   items: [
-                    for (final field in fields)
-                      if (field.isCredential) _buildField(proxy, field),
+                    if (builtin)
+                      for (final field in builtinRequired)
+                        if (field.isSecret) _buildBuiltinField(proxy, field)
+                    else
+                      for (final field in fields)
+                        if (field.isCredential) _buildField(proxy, field),
                   ],
                 ),
-                _buildOptions(proxy),
+                if (builtin) _buildBuiltinOptions(proxy) else _buildOptions(proxy),
                 generateSection(
                   title: appLocalizations.action,
                   items: [

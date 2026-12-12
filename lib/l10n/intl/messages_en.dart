@@ -594,6 +594,7 @@ class MessageLookup extends MessageLookupByLibrary {
     ),
     "blockConnection": MessageLookupByLibrary.simpleMessage("Block connection"),
     "brightness": MessageLookupByLibrary.simpleMessage("Brightness"),
+    "builtinNodes": MessageLookupByLibrary.simpleMessage("Built-in nodes"),
     "buyPlan": MessageLookupByLibrary.simpleMessage("Renew subscription"),
     "buyTraffic": MessageLookupByLibrary.simpleMessage("Buy traffic"),
     "bypassDomain": MessageLookupByLibrary.simpleMessage("Bypass domains"),
@@ -2344,6 +2345,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "standardModeDesc": MessageLookupByLibrary.simpleMessage(
       "Standard mode: adds rules on top of the profile",
     ),
+    "standardProxies": MessageLookupByLibrary.simpleMessage("Standard proxies"),
     "start": MessageLookupByLibrary.simpleMessage("Start"),
     "startFromScratch": MessageLookupByLibrary.simpleMessage(
       "Start from scratch",

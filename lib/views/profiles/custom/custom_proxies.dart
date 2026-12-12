@@ -7,6 +7,7 @@ import 'package:flclashx/features/form/form.dart';
 import 'package:flclashx/l10n/l10n.dart';
 import 'package:flclashx/models/models.dart' hide FileInfo;
 import 'package:flclashx/pages/editor.dart';
+import 'package:flclashx/product/backend/builtin_node_schema.dart';
 import 'package:flclashx/providers/providers.dart';
 import 'package:flclashx/ui/icons/icons.dart';
 import 'package:flclashx/widgets/widgets.dart';
@@ -578,7 +579,11 @@ class _NodeItem extends ConsumerWidget {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
-      subtitle: Text(proxy.type, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+        builtinNodeDisplayName(proxy.type),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [

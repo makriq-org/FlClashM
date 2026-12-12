@@ -1298,5 +1298,7 @@
   "appIsolationInactive": "Starts when the VPN tunnel is active.",
   "appIsolationLimited": "This Android version uses /proc/net for owner lookup, which is less reliable than Android 10+.",
   "appIsolationDegraded": "Owner lookup reported an error; only identified apps can be checked in Balanced mode, while Strict rejects unknown traffic.",
-  "appIsolationUnavailable": "Owner lookup is unavailable on this build."
+  "appIsolationUnavailable": "Owner lookup is unavailable on this build.",
+  "builtinNodes": "Built-in nodes",
+  "standardProxies": "Standard proxies"
 }

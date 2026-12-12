@@ -10947,6 +10947,26 @@ class AppLocalizations {
       args: [],
     );
   }
+
+  /// `Built-in nodes`
+  String get builtinNodes {
+    return Intl.message(
+      'Built-in nodes',
+      name: 'builtinNodes',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Standard proxies`
+  String get standardProxies {
+    return Intl.message(
+      'Standard proxies',
+      name: 'standardProxies',
+      desc: '',
+      args: [],
+    );
+  }
 }
 
 class AppLocalizationDelegate extends LocalizationsDelegate<AppLocalizations> {
