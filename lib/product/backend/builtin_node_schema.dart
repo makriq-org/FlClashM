@@ -4,7 +4,21 @@
 /// `test/product/builtin_node_schema_test.dart`.
 library;
 
-enum BuiltinNodeFieldKind { text, secret, number, toggle, choice, list, map }
+enum BuiltinNodeFieldKind {
+  text,
+  secret,
+  number,
+  toggle,
+  choice,
+  list,
+  map,
+
+  /// One value, or several separated by commas that are saved as a list.
+  textOrList,
+
+  /// A duration with a unit such as `2s`, or whole seconds as a number.
+  duration,
+}
 
 final class BuiltinNodeField {
   const BuiltinNodeField({
@@ -31,6 +45,21 @@ final class BuiltinNodeField {
 
   String get key => path.join('.');
   bool get isSecret => kind == BuiltinNodeFieldKind.secret;
+
+  /// The value saved for [text] typed into this field's text row.
+  Object valueOfText(String text) => switch (kind) {
+    BuiltinNodeFieldKind.textOrList => _textOrList(text),
+    BuiltinNodeFieldKind.duration => int.tryParse(text) ?? text,
+    _ => text,
+  };
+}
+
+Object _textOrList(String text) {
+  final items = [
+    for (final item in text.split(','))
+      if (item.trim().isNotEmpty) item.trim(),
+  ];
+  return items.length > 1 ? items : items.firstOrNull ?? '';
 }
 
 const List<String> builtinNodeTypes = [
@@ -57,8 +86,7 @@ String builtinNodeDisplayName(String type) => switch (type) {
 bool builtinNodeHasServerPort(String type) =>
     type == 'naiveproxy' || type == 'qwdtt';
 
-bool builtinNodeSupportsUdp(String type) =>
-    type == 'byedpi' || type == 'qwdtt';
+bool builtinNodeSupportsUdp(String type) => type == 'byedpi' || type == 'qwdtt';
 
 const Map<String, List<BuiltinNodeField>> builtinNodeSchema = {
   'naiveproxy': [
@@ -155,7 +183,7 @@ const Map<String, List<BuiltinNodeField>> builtinNodeSchema = {
     BuiltinNodeField(
       path: ['test-dns'],
       label: 'Test DNS',
-      kind: BuiltinNodeFieldKind.text,
+      kind: BuiltinNodeFieldKind.textOrList,
       defaultValue: 'auto',
       hint: 'auto',
     ),
@@ -269,7 +297,7 @@ const Map<String, List<BuiltinNodeField>> builtinNodeSchema = {
     BuiltinNodeField(
       path: ['transport-options', 'ack-timeout'],
       label: 'ACK timeout',
-      kind: BuiltinNodeFieldKind.text,
+      kind: BuiltinNodeFieldKind.duration,
       defaultValue: '2s',
       hint: '2s',
     ),

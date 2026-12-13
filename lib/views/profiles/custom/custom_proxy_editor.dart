@@ -401,10 +401,7 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
         builder: (context) => SelectionSheet<String>(
           title: l10n.proxyType,
           sections: [
-            SelectionSection(
-              label: l10n.builtinNodes,
-              items: builtinNodeTypes,
-            ),
+            SelectionSection(label: l10n.builtinNodes, items: builtinNodeTypes),
             SelectionSection(
               label: l10n.standardProxies,
               items: customProxyTypes,
@@ -615,7 +612,10 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
     }
 
     return switch (field.kind) {
-      BuiltinNodeFieldKind.text || BuiltinNodeFieldKind.number => _buildTextItem(
+      BuiltinNodeFieldKind.text ||
+      BuiltinNodeFieldKind.number ||
+      BuiltinNodeFieldKind.textOrList ||
+      BuiltinNodeFieldKind.duration => _buildTextItem(
         title: field.label,
         key: 'builtin.${field.key}',
         value: value is List ? value.join(', ') : value?.toString(),
@@ -625,7 +625,8 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
         hintText: hintText,
         digitsOnly: field.kind == BuiltinNodeFieldKind.number,
         leading: leading,
-        onChanged: update,
+        onChanged: (next) =>
+            update(next is String ? field.valueOfText(next) : next),
       ),
       BuiltinNodeFieldKind.secret => _buildSecretItem(
         title: field.label,
@@ -644,8 +645,7 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
       BuiltinNodeFieldKind.choice => _buildPickerItem(
         title: field.label,
         value:
-            value?.toString() ??
-            (field.defaultValue?.toString() ?? hintText),
+            value?.toString() ?? (field.defaultValue?.toString() ?? hintText),
         leading: leading,
         onPressed: () async {
           final picked = await _selectChoice(

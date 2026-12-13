@@ -54,6 +54,11 @@ void main() {
           equals(rule['required'] == true),
           reason: 'Required mismatch on $fullPath',
         );
+        expect(
+          _kindsFor(rule),
+          contains(field.kind),
+          reason: 'Field kind does not fit the type of $fullPath',
+        );
         final allowed = (rule['allowedValues'] as List?)?.cast<String>();
         if (allowed != null) {
           expect(
@@ -71,4 +76,40 @@ void main() {
       );
     }
   });
+
+  test('mixed-type fields save the value type the backend accepts', () {
+    BuiltinNodeField fieldOf(String type, String key) =>
+        builtinNodeFieldsOf(type).firstWhere((field) => field.key == key);
+
+    final testDns = fieldOf('byedpi', 'test-dns');
+    expect(testDns.valueOfText('auto'), 'auto');
+    expect(
+      testDns.valueOfText(
+        'https://a.example/dns-query, https://b.example/dns-query',
+      ),
+      ['https://a.example/dns-query', 'https://b.example/dns-query'],
+    );
+
+    final ackTimeout = fieldOf('olcrtc', 'transport-options.ack-timeout');
+    expect(ackTimeout.valueOfText('3'), 3);
+    expect(ackTimeout.valueOfText('3s'), '3s');
+  });
+}
+
+/// Field kinds that can edit a value of the rule's JSON type.
+Set<BuiltinNodeFieldKind> _kindsFor(Map<String, dynamic> rule) {
+  final additional = (rule['additionalTypes'] as List?) ?? const [];
+  if (additional.contains('list')) return {BuiltinNodeFieldKind.textOrList};
+  if (additional.contains('integer')) return {BuiltinNodeFieldKind.duration};
+  return switch (rule['type']) {
+    'boolean' => {BuiltinNodeFieldKind.toggle},
+    'integer' => {BuiltinNodeFieldKind.number},
+    'list' => {BuiltinNodeFieldKind.list},
+    'object' => {BuiltinNodeFieldKind.map},
+    _ => {
+      BuiltinNodeFieldKind.text,
+      BuiltinNodeFieldKind.secret,
+      BuiltinNodeFieldKind.choice,
+    },
+  };
 }
