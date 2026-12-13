@@ -49,10 +49,49 @@ type NodeOptions struct {
 type NodeSnapshot struct {
 	ID       string `json:"nodeId"`
 	Name     string `json:"name"`
+	Type     string `json:"type,omitempty"`
 	State    string `json:"state"`
 	Awake    bool   `json:"awake"`
 	Verified bool   `json:"strategyVerified,omitempty"`
 	Pending  bool   `json:"selectionPending,omitempty"`
+}
+
+// NodeDetails exposes read-only runtime diagnostics for a single built-in node.
+// Never includes credentials, tokens or file contents.
+type NodeDetails struct {
+	ID               string            `json:"nodeId"`
+	Name             string            `json:"name"`
+	Type             string            `json:"type"`
+	DisplayType      string            `json:"displayType"`
+	State            string            `json:"state"`
+	Awake            bool              `json:"awake"`
+	AlwaysOn         bool              `json:"alwaysOn"`
+	Strategy         string            `json:"strategy,omitempty"`
+	StrategyVerified bool              `json:"strategyVerified,omitempty"`
+	StrategyPartial  bool              `json:"strategyPartial,omitempty"`
+	SelectionPending bool              `json:"selectionPending,omitempty"`
+	NetworkScope     string            `json:"networkScope,omitempty"`
+	CanReselect      bool              `json:"canReselect,omitempty"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
+}
+
+func NodeDisplayType(kind string) string {
+	switch kind {
+	case "byedpi":
+		return "ByeDPI"
+	case "soar":
+		return "Soar"
+	case "olcrtc":
+		return "OlcRTC"
+	case "stormdns":
+		return "StormDNS"
+	case "qwdtt":
+		return "qWDTT"
+	case "naiveproxy":
+		return "NaiveProxy"
+	default:
+		return kind
+	}
 }
 
 type NodePersisted struct {
@@ -113,24 +152,62 @@ func (c *runtimeCoordinator) wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func safeNodeMetadata(meta map[string]string) map[string]string {
+	if len(meta) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for k, v := range meta {
+		if v == "" {
+			continue
+		}
+		if k == "soar-discover" || k == "depends-on-system-dns" || len(k) > 8 && k[:8] == "display-" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (c *runtimeCoordinator) publishNodes(epoch ...uint64) {
 	snapshots := make([]NodeSnapshot, 0, len(c.nodeOrder))
+	details := make(map[string]NodeDetails, len(c.nodeOrder))
 	for _, id := range c.nodeOrder {
 		n := c.nodes[id]
 		snapshots = append(snapshots, NodeSnapshot{
 			ID:       id,
 			Name:     n.plan.Name,
+			Type:     n.plan.Type,
 			State:    n.observed,
 			Awake:    n.awake,
 			Verified: n.cache.Verified,
 			Pending:  n.pending,
 		})
+		details[n.plan.Name] = NodeDetails{
+			ID:               id,
+			Name:             n.plan.Name,
+			Type:             n.plan.Type,
+			DisplayType:      NodeDisplayType(n.plan.Type),
+			State:            n.observed,
+			Awake:            n.awake,
+			AlwaysOn:         n.plan.AlwaysOn,
+			Strategy:         n.strategy,
+			StrategyVerified: n.cache.Verified,
+			StrategyPartial:  n.cache.Partial,
+			SelectionPending: n.pending,
+			NetworkScope:     n.scope,
+			CanReselect:      n.auto != nil && n.awake,
+			Metadata:         safeNodeMetadata(n.plan.Metadata),
+		}
 	}
 	c.mu.Lock()
 	if len(epoch) > 0 && c.epoch != epoch[0] {
 		c.mu.Unlock()
 		return
 	}
+	c.nodeDetails = details
 	if !reflect.DeepEqual(c.nodeSnapshot, snapshots) {
 		c.nodeSnapshot = snapshots
 		c.publishLocked()
@@ -314,6 +391,33 @@ func (c *runtimeCoordinator) launchNode(ctx context.Context, n *nodeRuntime, asy
 	return ctx.Err()
 }
 
+// relaunchNode prepares and starts a stopped node again; an automatic node first
+// takes its strategy for the current network. A failed start leaves the node in
+// the state from which the node loop retries it.
+func (c *runtimeCoordinator) relaunchNode(ctx context.Context, n *nodeRuntime) error {
+	err := c.nodeOptions.Adapter.Prepare(ctx, n.plan.Clone())
+	if err == nil && n.auto != nil {
+		err = c.selectForeground(ctx, n)
+	}
+	if err == nil {
+		err = c.launchNode(ctx, n, isHeavyNode(n.plan.Type))
+	}
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if isDemandManaged(n.plan) {
+		n.awake = false
+		n.observed = "sleeping"
+		n.wakeFailures++
+		n.retryUntil = c.now().Add(wakeBackoff(n.wakeFailures))
+	} else {
+		n.awake = true
+		n.observed = "degraded"
+		n.retryUntil = c.now().Add(5 * time.Minute)
+	}
+	return err
+}
+
 type coordinatedTransports struct{ c *runtimeCoordinator }
 
 func (a coordinatedTransports) Prepare(ctx context.Context, p *RuntimePlan) error {
@@ -377,4 +481,95 @@ func (a coordinatedTransports) Observe(ctx context.Context) (Observation, error)
 		}
 	}
 	return Observation{State: "running"}, nil
+}
+
+// InspectNode returns a read-only snapshot of runtime details for a built-in node by name.
+func (b *Backend) InspectNode(name string) (NodeDetails, bool) {
+	c := b.coordinator
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nodeDetails == nil {
+		return NodeDetails{}, false
+	}
+	detail, ok := c.nodeDetails[name]
+	if !ok {
+		return NodeDetails{}, false
+	}
+	detail.Metadata = maps.Clone(detail.Metadata)
+	return detail, true
+}
+
+// runningNode finds a built-in node of the running VPN and returns the node
+// loop lifetime: manual actions yield to a newer runtime command like the loop.
+// The caller holds c.commands.
+func (c *runtimeCoordinator) runningNode(name string) (*nodeRuntime, context.Context, error) {
+	c.mu.Lock()
+	closed := c.closed
+	lifetime := c.nodeContext
+	c.mu.Unlock()
+	if closed {
+		return nil, nil, ErrClosed
+	}
+	if lifetime == nil || lifetime.Err() != nil {
+		return nil, nil, errors.New("built-in nodes are not running")
+	}
+	for _, id := range c.nodeOrder {
+		if n := c.nodes[id]; n.plan.Name == name {
+			return n, lifetime, nil
+		}
+	}
+	return nil, nil, errors.New("node not found")
+}
+
+// RestartNode restarts a built-in node of the running VPN by name as a
+// journaled node operation. An automatic node keeps a valid cached strategy.
+func (b *Backend) RestartNode(ctx context.Context, name string) error {
+	c := b.coordinator
+	c.commands.Lock()
+	defer c.commands.Unlock()
+	n, lifetime, err := c.runningNode(name)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(lifetime, cancel)()
+	err = c.nodeOperation(ctx, n.plan.ID, "node.restart", func(operation context.Context) error {
+		if err := c.nodeOptions.Adapter.Stop(operation, n.plan.ID); err != nil {
+			return err
+		}
+		n.wakeFailures = 0
+		n.restartFailures = 0
+		n.retryUntil = time.Time{}
+		return c.relaunchNode(operation, n)
+	})
+	c.publishNodes()
+	c.signalNodeLoop()
+	return err
+}
+
+// ReselectNode makes the node loop search the strategy of an awake automatic
+// node again. The current strategy keeps running until the search commits a
+// new one and is probed only in its regular place of the strategy list.
+func (b *Backend) ReselectNode(ctx context.Context, name string) error {
+	c := b.coordinator
+	c.commands.Lock()
+	defer c.commands.Unlock()
+	n, _, err := c.runningNode(name)
+	if err != nil {
+		return err
+	}
+	if n.auto == nil || !n.awake {
+		return errors.New("node does not support strategy reselection")
+	}
+	n.recheck = false
+	n.pending = true
+	n.nextStrategy = 0
+	n.nextSelectionAt = time.Time{}
+	n.selectionFailures = 0
+	n.resetSelectionRun()
+	c.preparePriorityCandidates(ctx, n, n.cache.Fingerprint, n.scope, n.strategy)
+	c.publishNodes()
+	c.signalNodeLoop()
+	return nil
 }

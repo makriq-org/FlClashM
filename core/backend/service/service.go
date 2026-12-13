@@ -23,6 +23,7 @@ import (
 
 type Options struct {
 	ReadProxyDefinition func(context.Context, string) (map[string]any, error)
+	InspectProxy        func(context.Context, string) (map[string]any, error)
 	ReadProxyPins       func(context.Context) (map[string]string, error)
 	Directory           string
 	LegacySettings      []byte
@@ -47,6 +48,7 @@ type Options struct {
 }
 type App struct {
 	readProxyDefinition                 func(context.Context, string) (map[string]any, error)
+	inspectProxy                        func(context.Context, string) (map[string]any, error)
 	linkSession                         linkSession
 	qualityMu                           sync.Mutex
 	readProviderResource                func(context.Context, string, string) ([]byte, error)
@@ -170,6 +172,7 @@ func Open(options Options) (*App, error) {
 		zone = time.FixedZone("legacy", operations.document.LegacyUTCOffset)
 	}
 	app.readProxyDefinition = options.ReadProxyDefinition
+	app.inspectProxy = options.InspectProxy
 	app.subscriptions = &profiles.Subscriptions{Repository: repository, Client: client, DeviceHeaders: options.DeviceHeaders, UserAgent: options.UserAgent, Now: options.Now, LegacyTimeZone: zone, OnUpdated: app.profileUpdated, DecodeSource: options.Compiler.DecodeProfile}
 	if options.ReadProxyPins != nil {
 		app.workers.Go(func() { app.watchProxyPins(options.ReadProxyPins) })

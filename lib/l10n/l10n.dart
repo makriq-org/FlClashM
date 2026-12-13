@@ -10947,6 +10947,246 @@ class AppLocalizations {
       args: [],
     );
   }
+
+  /// `Starting…`
+  String get externalNodeStarting {
+    return Intl.message(
+      'Starting…',
+      name: 'externalNodeStarting',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Selecting…`
+  String get externalNodeSelecting {
+    return Intl.message(
+      'Selecting…',
+      name: 'externalNodeSelecting',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Error`
+  String get externalNodeDegraded {
+    return Intl.message(
+      'Error',
+      name: 'externalNodeDegraded',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Running`
+  String get externalNodeRunning {
+    return Intl.message(
+      'Running',
+      name: 'externalNodeRunning',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Stopped`
+  String get externalNodeStopped {
+    return Intl.message(
+      'Stopped',
+      name: 'externalNodeStopped',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Node details`
+  String get nodeDetails {
+    return Intl.message(
+      'Node details',
+      name: 'nodeDetails',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Network & route`
+  String get nodeNetworkAndRoute {
+    return Intl.message(
+      'Network & route',
+      name: 'nodeNetworkAndRoute',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Built-in node`
+  String get nodeBuiltinSection {
+    return Intl.message(
+      'Built-in node',
+      name: 'nodeBuiltinSection',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Connections`
+  String get nodeActiveConnections {
+    return Intl.message(
+      'Connections',
+      name: 'nodeActiveConnections',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Delay history`
+  String get nodeDelayHistory {
+    return Intl.message(
+      'Delay history',
+      name: 'nodeDelayHistory',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Dialer proxy`
+  String get nodeDialerProxy {
+    return Intl.message(
+      'Dialer proxy',
+      name: 'nodeDialerProxy',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Resolved target`
+  String get nodeResolvedTarget {
+    return Intl.message(
+      'Resolved target',
+      name: 'nodeResolvedTarget',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Capabilities`
+  String get nodeCapabilities {
+    return Intl.message(
+      'Capabilities',
+      name: 'nodeCapabilities',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Process state`
+  String get nodeProcessState {
+    return Intl.message(
+      'Process state',
+      name: 'nodeProcessState',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Lifecycle`
+  String get nodeLifecycle {
+    return Intl.message('Lifecycle', name: 'nodeLifecycle', desc: '', args: []);
+  }
+
+  /// `Always on`
+  String get nodeAlwaysOn {
+    return Intl.message('Always on', name: 'nodeAlwaysOn', desc: '', args: []);
+  }
+
+  /// `On demand`
+  String get nodeOnDemand {
+    return Intl.message('On demand', name: 'nodeOnDemand', desc: '', args: []);
+  }
+
+  /// `Strategy`
+  String get nodeStrategy {
+    return Intl.message('Strategy', name: 'nodeStrategy', desc: '', args: []);
+  }
+
+  /// `Verification`
+  String get nodeStrategyStatus {
+    return Intl.message(
+      'Verification',
+      name: 'nodeStrategyStatus',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Verified`
+  String get nodeStrategyVerified {
+    return Intl.message(
+      'Verified',
+      name: 'nodeStrategyVerified',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Partial`
+  String get nodeStrategyPartial {
+    return Intl.message(
+      'Partial',
+      name: 'nodeStrategyPartial',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Network cache`
+  String get nodeNetworkScope {
+    return Intl.message(
+      'Network cache',
+      name: 'nodeNetworkScope',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Restart node`
+  String get nodeRestartAction {
+    return Intl.message(
+      'Restart node',
+      name: 'nodeRestartAction',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Reselect strategy`
+  String get nodeReselectAction {
+    return Intl.message(
+      'Reselect strategy',
+      name: 'nodeReselectAction',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Copy strategy`
+  String get nodeCopyStrategy {
+    return Intl.message(
+      'Copy strategy',
+      name: 'nodeCopyStrategy',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `System DNS`
+  String get nodeSystemDns {
+    return Intl.message(
+      'System DNS',
+      name: 'nodeSystemDns',
+      desc: '',
+      args: [],
+    );
+  }
 }
 
 class AppLocalizationDelegate extends LocalizationsDelegate<AppLocalizations> {

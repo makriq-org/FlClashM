@@ -483,6 +483,20 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 			return result, err
 		}
 		apply = a.isCurrent(id)
+	case "node.restart", "node.reselect":
+		var request struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &request); err != nil {
+			return result, err
+		}
+		if request.Name == "" {
+			return result, errors.New("node name is required")
+		}
+		if method == "node.restart" {
+			return result, a.runtime.RestartNode(ctx, request.Name)
+		}
+		return result, a.runtime.ReselectNode(ctx, request.Name)
 	case "profile.reorder":
 		var request struct {
 			ProfileIDs       []string `json:"profileIds"`

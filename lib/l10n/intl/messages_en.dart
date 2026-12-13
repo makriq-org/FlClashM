@@ -1039,7 +1039,12 @@ class MessageLookup extends MessageLookupByLibrary {
       "External controller secret",
     ),
     "externalLink": MessageLookupByLibrary.simpleMessage("External link"),
+    "externalNodeDegraded": MessageLookupByLibrary.simpleMessage("Error"),
+    "externalNodeRunning": MessageLookupByLibrary.simpleMessage("Running"),
+    "externalNodeSelecting": MessageLookupByLibrary.simpleMessage("Selecting…"),
     "externalNodeSleeping": MessageLookupByLibrary.simpleMessage("Sleeping"),
+    "externalNodeStarting": MessageLookupByLibrary.simpleMessage("Starting…"),
+    "externalNodeStopped": MessageLookupByLibrary.simpleMessage("Stopped"),
     "externalResources": MessageLookupByLibrary.simpleMessage(
       "External resources",
     ),
@@ -1599,6 +1604,35 @@ class MessageLookup extends MessageLookupByLibrary {
     "noSearchResults": MessageLookupByLibrary.simpleMessage(
       "No matching results",
     ),
+    "nodeActiveConnections": MessageLookupByLibrary.simpleMessage(
+      "Connections",
+    ),
+    "nodeAlwaysOn": MessageLookupByLibrary.simpleMessage("Always on"),
+    "nodeBuiltinSection": MessageLookupByLibrary.simpleMessage("Built-in node"),
+    "nodeCapabilities": MessageLookupByLibrary.simpleMessage("Capabilities"),
+    "nodeCopyStrategy": MessageLookupByLibrary.simpleMessage("Copy strategy"),
+    "nodeDelayHistory": MessageLookupByLibrary.simpleMessage("Delay history"),
+    "nodeDetails": MessageLookupByLibrary.simpleMessage("Node details"),
+    "nodeDialerProxy": MessageLookupByLibrary.simpleMessage("Dialer proxy"),
+    "nodeLifecycle": MessageLookupByLibrary.simpleMessage("Lifecycle"),
+    "nodeNetworkAndRoute": MessageLookupByLibrary.simpleMessage(
+      "Network & route",
+    ),
+    "nodeNetworkScope": MessageLookupByLibrary.simpleMessage("Network cache"),
+    "nodeOnDemand": MessageLookupByLibrary.simpleMessage("On demand"),
+    "nodeProcessState": MessageLookupByLibrary.simpleMessage("Process state"),
+    "nodeReselectAction": MessageLookupByLibrary.simpleMessage(
+      "Reselect strategy",
+    ),
+    "nodeResolvedTarget": MessageLookupByLibrary.simpleMessage(
+      "Resolved target",
+    ),
+    "nodeRestartAction": MessageLookupByLibrary.simpleMessage("Restart node"),
+    "nodeStrategy": MessageLookupByLibrary.simpleMessage("Strategy"),
+    "nodeStrategyPartial": MessageLookupByLibrary.simpleMessage("Partial"),
+    "nodeStrategyStatus": MessageLookupByLibrary.simpleMessage("Verification"),
+    "nodeStrategyVerified": MessageLookupByLibrary.simpleMessage("Verified"),
+    "nodeSystemDns": MessageLookupByLibrary.simpleMessage("System DNS"),
     "nodes": MessageLookupByLibrary.simpleMessage("Nodes"),
     "nonTextProviderFile": MessageLookupByLibrary.simpleMessage(
       "This external resource is not a text file",

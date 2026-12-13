@@ -23,6 +23,7 @@ abstract final class BackendApiMethod {
   static const String authoringResourceRead = 'authoring.resource.read';
   static const String resourceGet = 'resource.get';
   static const String providerInspect = 'provider.inspect';
+  static const String proxyInspect = 'proxy.inspect';
   static const String linkSessionStart = 'linkSession.start';
   static const String linkSessionGet = 'linkSession.get';
   static const String linkSessionStop = 'linkSession.stop';
@@ -65,6 +66,8 @@ abstract final class BackendApiMethod {
   static const String profileValidate = 'profile.validate';
   static const String profileExport = 'profile.export';
   static const String proxySelect = 'proxy.select';
+  static const String nodeRestart = 'node.restart';
+  static const String nodeReselect = 'node.reselect';
   static const String subscriptionRefresh = 'subscription.refresh';
   static const String profileImportUrl = 'profile.import.url';
   static const String profileImportFile = 'profile.import.file';
@@ -88,6 +91,7 @@ abstract final class BackendApiMethod {
     authoringResourceRead,
     resourceGet,
     providerInspect,
+    proxyInspect,
     linkSessionStart,
     linkSessionGet,
     linkSessionStop,
@@ -132,6 +136,8 @@ abstract final class BackendApiMethod {
     profileValidate,
     profileExport,
     proxySelect,
+    nodeRestart,
+    nodeReselect,
     subscriptionRefresh,
     profileImportUrl,
     profileImportFile,
@@ -548,6 +554,21 @@ extension BackendClientTypedApi on BackendClient {
       'proxy': proxy,
     }),
   );
+
+  Future<Map<String, dynamic>> inspectProxy(String name) async =>
+      Map<String, dynamic>.from(
+        await request(BackendApiMethod.proxyInspect, {'name': name}) as Map,
+      );
+
+  Future<BackendReceipt> restartNode(String name) async =>
+      BackendReceipt.fromJson(
+        await command(BackendApiMethod.nodeRestart, {'name': name}),
+      );
+
+  Future<BackendReceipt> reselectNode(String name) async =>
+      BackendReceipt.fromJson(
+        await command(BackendApiMethod.nodeReselect, {'name': name}),
+      );
 
   Future<BackendReceipt> engineCommand(
     String method, [

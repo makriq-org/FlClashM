@@ -86,6 +86,7 @@ type runtimeCoordinator struct {
 	nodeOrder       []string
 	nodesGeneration uint64
 	nodeSnapshot    []NodeSnapshot
+	nodeDetails     map[string]NodeDetails
 	nodeCancel      context.CancelFunc
 	nodeContext     context.Context
 	nodeWake        chan struct{}
