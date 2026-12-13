@@ -308,6 +308,7 @@ class _OnDemandViewState extends ConsumerState<OnDemandView>
           for (final g in groups)
             (g.name, [for (final proxy in g.all) proxy.name]),
         ],
+        currentProfileId: ref.read(currentProfileIdProvider) ?? '',
       ),
     );
     if (rule == null || !mounted) return;
@@ -337,19 +338,22 @@ class _OnDemandViewState extends ConsumerState<OnDemandView>
     final l10n = context.appLocalizations;
     return switch (rule.action) {
       'suspend' => l10n.networkActionSuspend,
-      'profile' => () {
-        final match = ref
-            .read(profilesProvider)
-            .where((p) => p.id == rule.profileId)
-            .firstOrNull;
-        final label = (match?.label ?? '').isNotEmpty
-            ? match!.label!
-            : rule.profileId;
-        return '${l10n.networkActionSwitchProfile}: $label';
-      }(),
-      'proxy' => '${l10n.networkActionSelectProxy}: ${rule.group} → ${rule.proxy}',
+      'profile' =>
+        '${l10n.networkActionSwitchProfile}: ${_profileLabel(rule.profileId)}',
+      'proxy' =>
+        '${l10n.networkActionSelectProxy}: ${rule.group} → ${rule.proxy} '
+            '(${_profileLabel(rule.profileId)})',
       _ => rule.action,
     };
+  }
+
+  String _profileLabel(String id) {
+    final label = ref
+        .read(profilesProvider)
+        .where((p) => p.id == id)
+        .firstOrNull
+        ?.label;
+    return label == null || label.isEmpty ? id : label;
   }
 
   Widget _buildNetworkScenariosSection(List<NetworkScenarioRule> rules) {
@@ -534,10 +538,14 @@ class _AddNetworkScenarioDialog extends StatefulWidget {
   const _AddNetworkScenarioDialog({
     required this.profiles,
     required this.groups,
+    required this.currentProfileId,
   });
 
   final List<(String id, String label)> profiles;
   final List<(String name, List<String> proxies)> groups;
+
+  /// Profile of [groups]: a proxy rule applies only while it is current.
+  final String currentProfileId;
 
   @override
   State<_AddNetworkScenarioDialog> createState() =>
@@ -575,7 +583,10 @@ class _AddNetworkScenarioDialogState extends State<_AddNetworkScenarioDialog> {
       return false;
     }
     if (_action == 'proxy' &&
-        (_group == null || _group!.isEmpty || _proxy == null || _proxy!.isEmpty)) {
+        (_group == null ||
+            _group!.isEmpty ||
+            _proxy == null ||
+            _proxy!.isEmpty)) {
       return false;
     }
     return true;
@@ -592,7 +603,11 @@ class _AddNetworkScenarioDialogState extends State<_AddNetworkScenarioDialog> {
         transport: transport,
         ssid: ssid,
         action: _action,
-        profileId: _action == 'profile' ? (_profileId ?? '') : '',
+        profileId: switch (_action) {
+          'profile' => _profileId ?? '',
+          'proxy' => widget.currentProfileId,
+          _ => '',
+        },
         group: _action == 'proxy' ? (_group ?? '') : '',
         proxy: _action == 'proxy' ? (_proxy ?? '') : '',
       ),

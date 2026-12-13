@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,7 @@ func TestNetworkScenarioRulesSwitchProfileAndProxy(t *testing.T) {
 					"transport": "wifi",
 					"ssid":      "HomeWiFi",
 					"action":    "proxy",
+					"profileId": "p-wifi",
 					"group":     "PROXY",
 					"proxy":     "DIRECT",
 				},
@@ -79,11 +81,32 @@ func TestNetworkScenarioRulesSwitchProfileAndProxy(t *testing.T) {
 		t.Fatalf("expected cellular rule to switch profile to p-cell, got %s", got)
 	}
 
+	// The HomeWiFi proxy rule belongs to p-wifi and must not touch p-cell.
+	if err := app.NotifyPlatform(backend.PlatformEvent{
+		Sequence:  2,
+		Kind:      "network",
+		Available: true,
+		Validated: true,
+		Scope:     "wifi-0",
+		Transport: "wifi",
+		SSID:      "HomeWiFi",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		time.Sleep(20 * time.Millisecond)
+		for _, p := range app.Snapshot().Catalog.Profiles {
+			if string(p.Metadata["id"]) == `"p-cell"` && strings.Contains(string(p.Metadata["selectedMap"]), "PROXY") {
+				t.Fatal("proxy rule of p-wifi changed the selection of p-cell")
+			}
+		}
+	}
+
 	// Switch back to p-wifi and trigger HomeWiFi proxy rule.
 	request(t, app, "select-wifi", "profile.select", map[string]any{"profileId": "p-wifi"})
 	waitDomain(t, app, "select-wifi")
 	if err := app.NotifyPlatform(backend.PlatformEvent{
-		Sequence:  2,
+		Sequence:  3,
 		Kind:      "network",
 		Available: true,
 		Validated: true,

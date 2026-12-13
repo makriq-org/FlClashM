@@ -71,6 +71,10 @@ func (a *App) evaluateNetworkRules(event backend.PlatformEvent) {
 			})
 			return
 		case "proxy":
+			// Group names belong to the profile the rule was created for.
+			if rule.ProfileID != currentProfileID {
+				continue
+			}
 			group := strings.TrimSpace(rule.Group)
 			proxy := strings.TrimSpace(rule.Proxy)
 			if group == "" || proxy == "" {
