@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
@@ -379,5 +380,41 @@ func TestOnDemandExcludeSSIDsSuspendsAndResumesInBackend(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if snap := b.Snapshot(); snap.DesiredRunning || snap.AppliedRunning || snap.Suspended {
 		t.Fatalf("stopped VPN unexpectedly resumed after leaving excluded SSID: %+v", snap)
+	}
+}
+
+func TestOnDemandCheckIsDeferredWhileCommandRuns(t *testing.T) {
+	h := newHost()
+	b, err := Open(newStore(t), h, policyHostEngine{commandHostEngine{hostEngine{h}}}, hostTransports{h}, hostPlatform{h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	const planJSON = `{"config":{"mode":"rule"},"patch":{"mode":"rule"},"excludeSSIDs":["HomeWiFi"],"nodes":[]}`
+	run(t, b, "connect", "connect", planJSON)
+
+	h.mu.Lock()
+	h.block = "compile"
+	h.entered = make(chan struct{})
+	h.release = make(chan struct{})
+	h.mu.Unlock()
+	if _, err := b.Submit(Request{APIVersion: APIVersion, OperationID: "slow", Method: "apply", Input: Input(planJSON)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("apply did not start")
+	}
+	// The active command may fail without applying the latest network, so the
+	// platform loop must keep the event and retry instead of dropping it.
+	if err := b.coordinator.reconcileSuspend(context.Background(), b); !errors.Is(err, errSuspendDeferred) {
+		t.Fatalf("On-Demand check during an active command returned %v", err)
+	}
+	close(h.release)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := b.Await(ctx, "slow"); err != nil {
+		t.Fatal(err)
 	}
 }

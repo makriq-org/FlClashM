@@ -204,9 +204,7 @@ func (c *runtimeCoordinator) platformLoop(ctx context.Context) {
 			} else {
 				err = b.runSystemCommand(ctx, id, EngineCommand{Method: method, Params: input})
 				if err == nil && event != nil && event.Kind == "network" {
-					if reconcileErr := c.reconcileSuspend(ctx, b); reconcileErr != nil && !errors.Is(reconcileErr, ErrSuperseded) {
-						err = reconcileErr
-					}
+					err = c.reconcileSuspend(ctx, b)
 				}
 			}
 			if ctx.Err() != nil {
@@ -482,16 +480,22 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 	return nil
 }
 
+// errSuspendDeferred defers the On-Demand check while a command runs; that
+// command may fail without applying the network that the check observed.
+var errSuspendDeferred = errors.New("on-demand check deferred by an active command")
+
+// reconcileSuspend aligns the committed plan with the latest network. Any error
+// keeps the network event pending, so the platform loop retries the check.
 func (c *runtimeCoordinator) reconcileSuspend(ctx context.Context, b *Backend) error {
-	need, generation := c.needsSuspendReconcile()
-	if !need {
-		return nil
+	generation, need, err := c.needsSuspendReconcile()
+	if err != nil || !need {
+		return err
 	}
 	id := "system-" + rand.Text()
 	if _, err := b.SubmitAtGeneration(Request{APIVersion: APIVersion, OperationID: id, Method: "recover"}, generation); err != nil {
 		return err
 	}
-	_, err := b.Await(ctx, id)
+	_, err = b.Await(ctx, id)
 	return err
 }
 
@@ -526,16 +530,21 @@ func planExcludedRaw(payload []byte, ssid string) bool {
 	return false
 }
 
-func (c *runtimeCoordinator) needsSuspendReconcile() (bool, uint64) {
+func (c *runtimeCoordinator) needsSuspendReconcile() (uint64, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.policy == nil || c.active != nil || !c.document.Desired.Running || c.document.Applied == nil {
-		return false, 0
+	if c.closed || c.policy == nil {
+		return 0, false, nil
+	}
+	if c.active != nil {
+		return 0, false, errSuspendDeferred
+	}
+	if !c.document.Desired.Running || c.document.Applied == nil {
+		return 0, false, nil
 	}
 	shouldSuspend := planExcludedRaw(c.document.Applied.Plan.Payload, c.policy.network.SSID)
-	wantRunning := !shouldSuspend
-	if c.document.Applied.Running == wantRunning && c.suspended == shouldSuspend {
-		return false, 0
+	if c.document.Applied.Running == !shouldSuspend && c.suspended == shouldSuspend {
+		return 0, false, nil
 	}
-	return true, c.epoch
+	return c.epoch, true, nil
 }
