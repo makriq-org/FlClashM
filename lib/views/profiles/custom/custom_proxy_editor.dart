@@ -950,12 +950,13 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
                         digitsOnly: true,
                       ),
                     ],
-                    if (builtin)
+                    if (builtin) ...[
                       for (final field in builtinRequired)
-                        if (!field.isSecret) _buildBuiltinField(proxy, field)
-                    else
+                        if (!field.isSecret) _buildBuiltinField(proxy, field),
+                    ] else ...[
                       for (final field in fields)
                         if (!field.isCredential) _buildField(proxy, field),
+                    ],
                     if (showUdp)
                       _buildSwitchItem(
                         title: 'UDP',
@@ -968,15 +969,19 @@ class _EditCustomProxyViewState extends ConsumerState<_EditCustomProxyView> {
                 generateSection(
                   title: appLocalizations.authentication,
                   items: [
-                    if (builtin)
+                    if (builtin) ...[
                       for (final field in builtinRequired)
-                        if (field.isSecret) _buildBuiltinField(proxy, field)
-                    else
+                        if (field.isSecret) _buildBuiltinField(proxy, field),
+                    ] else ...[
                       for (final field in fields)
                         if (field.isCredential) _buildField(proxy, field),
+                    ],
                   ],
                 ),
-                if (builtin) _buildBuiltinOptions(proxy) else _buildOptions(proxy),
+                if (builtin)
+                  _buildBuiltinOptions(proxy)
+                else
+                  _buildOptions(proxy),
                 generateSection(
                   title: appLocalizations.action,
                   items: [
