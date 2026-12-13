@@ -1691,7 +1691,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "nodeDelayHistory": MessageLookupByLibrary.simpleMessage(
       "История задержки",
     ),
-    "nodeDetails": MessageLookupByLibrary.simpleMessage("О узле"),
+    "nodeDetails": MessageLookupByLibrary.simpleMessage("Об узле"),
     "nodeDialerProxy": MessageLookupByLibrary.simpleMessage(
       "Цепочка (dialer-proxy)",
     ),

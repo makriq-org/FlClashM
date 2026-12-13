@@ -1305,7 +1305,7 @@
   "externalNodeDegraded": "Сбой",
   "externalNodeRunning": "Работает",
   "externalNodeStopped": "Остановлен",
-  "nodeDetails": "О узле",
+  "nodeDetails": "Об узле",
   "nodeNetworkAndRoute": "Сеть и маршрут",
   "nodeBuiltinSection": "Встроенный узел",
   "nodeActiveConnections": "Соединения",
