@@ -157,6 +157,13 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
             : null,
       ),
     );
+    // Go restarts and reselects built-in nodes only while the VPN is running.
+    final vpnRunning = ref.watch(
+      externalNodesProvider.select(
+        (nodes) =>
+            nodes.scope?.profile == profileId && nodes.scope?.running == true,
+      ),
+    );
     final delay = ref.watch(
       delayProvider(proxyName: widget.proxy.name, testUrl: widget.testUrl),
     );
@@ -230,7 +237,7 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
           isLoading: phase == DelayTestPhase.running,
           onPressed: _handlePing,
         ),
-        if (isBuiltin)
+        if (isBuiltin && vpnRunning)
           IconButtonData(
             glyph: AppGlyphs.sync,
             tooltip: l10n.nodeRestartAction,
@@ -239,7 +246,7 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
               () => backendClient.restartNode(widget.proxy.name),
             ),
           ),
-        if (canReselect)
+        if (canReselect && vpnRunning)
           IconButtonData(
             glyph: AppGlyphs.refresh,
             tooltip: l10n.nodeReselectAction,
