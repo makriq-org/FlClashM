@@ -1041,21 +1041,9 @@ func TestAsyncNodeReadinessAndEarlyExitAreObservedAfterOneSecond(t *testing.T) {
 }
 
 func TestInspectAndRestartBuiltInNode(t *testing.T) {
-	h := newHost()
+	store := newStore(t)
 	mechanism := newNodeHost()
-	b, err := Open(newStore(t), h, hostEngine{h}, nil, hostPlatform{h}, NodeOptions{
-		Adapter:     mechanism,
-		Inspection:  mechanism,
-		Cache:       mechanism,
-		ABI:         "host",
-		Now:         mechanism.now,
-		ManualTicks: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-
+	b := openNodeHost(t, store, mechanism)
 	node := NodePlan{
 		ID:       "soar-1",
 		Type:     "soar",
@@ -1073,33 +1061,95 @@ func TestInspectAndRestartBuiltInNode(t *testing.T) {
 	}
 	run(t, b, "connect", "connect", nodeInput(node))
 
-	snap := b.Snapshot()
-	if len(snap.Nodes) != 1 || snap.Nodes[0].Type != "soar" {
-		t.Fatalf("expected node snapshot type soar, got %+v", snap.Nodes)
-	}
-
 	details, ok := b.InspectNode("Soar-RU")
 	if !ok {
 		t.Fatal("InspectNode did not find Soar-RU")
 	}
-	if details.DisplayType != "Soar" || !details.CanReselect || details.Metadata["display-tcp"] != "auto" {
+	if details.DisplayType != "Soar" || details.CanReselect || details.Metadata["display-tcp"] != "auto" {
 		t.Fatalf("unexpected node details: %+v", details)
 	}
 	if _, leaked := details.Metadata["service-auth-password"]; leaked {
 		t.Fatalf("InspectNode leaked credentials in metadata: %+v", details.Metadata)
 	}
+	if err := b.ReselectNode(context.Background(), "Soar-RU"); err == nil {
+		t.Fatal("node without strategy selection was reselected")
+	}
 
+	mechanism.mu.Lock()
 	startsBefore := mechanism.starts
+	mechanism.mu.Unlock()
 	if err := b.RestartNode(context.Background(), "Soar-RU"); err != nil {
 		t.Fatalf("RestartNode failed: %v", err)
 	}
-	if mechanism.starts != startsBefore+1 {
-		t.Fatalf("expected restart to increment start count, got %d -> %d", startsBefore, mechanism.starts)
+	mechanism.mu.Lock()
+	starts := mechanism.starts
+	mechanism.mu.Unlock()
+	if starts != startsBefore+1 {
+		t.Fatalf("expected restart to start the node once, got %d -> %d", startsBefore, starts)
 	}
-	if err := b.ReselectNode(context.Background(), "Soar-RU"); err != nil {
+	doc, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := doc.Receipts[len(doc.Receipts)-1]
+	if doc.Pending != nil || last.Method != "node.restart" || last.Status != "succeeded" {
+		t.Fatalf("restart was not journaled: pending %+v, last receipt %+v", doc.Pending, last)
+	}
+
+	run(t, b, "stop", "stop", "")
+	if err := b.RestartNode(context.Background(), "Soar-RU"); err == nil {
+		t.Fatal("node of a stopped VPN was restarted")
+	}
+}
+
+func TestReselectNodeSearchesPastVerifiedCache(t *testing.T) {
+	mechanism := newNodeHost()
+	mechanism.goodStrategy = "-d1 -s2"
+	b := openNodeHost(t, newStore(t), mechanism)
+	options := autoOptions{Mode: "auto", Strategies: []string{"-d1 -s1", "-d1 -s2"}, Fallback: "-d1 -s3"}
+	options.Test.URLs = []string{"https://example.com/check"}
+	options.Test.SNI = "example.com"
+	options.Test.Resolver = "system"
+	options.Test.Timeout = 1
+	options.Test.Requests = 1
+	options.Test.Concurrency = 1
+	options.Test.Ratio = 1
+	options.Selection.Concurrency = 2
+	options.Selection.Foreground = 2
+	options.Selection.Background = true
+	options.Cache.TTL = 86400
+	options.Cache.Recheck = 3600
+	options.Cache.Failures = 2
+	options.Cache.Retry = 300
+	node := NodePlan{ID: "byedpi-" + strings.Repeat("b", 32), Name: "Bye", Type: "byedpi", Host: "127.0.0.1", Port: 35600, Files: map[string]string{}, Metadata: map[string]string{"service-auth-user": "service-user", "service-auth-password": "service-password"}}
+	raw, _ := json.Marshal(options)
+	node.Files["built-in-proxies/byedpi/"+node.ID+"/config.json"] = string(raw)
+	run(t, b, "configure", "apply", nodeInput(node))
+	run(t, b, "start", "start", "")
+	if details, _ := b.InspectNode("Bye"); details.Strategy != "-d1 -s2" || !details.CanReselect {
+		t.Fatalf("unexpected node details before reselection: %+v", details)
+	}
+
+	mechanism.mu.Lock()
+	mechanism.goodStrategy = "-d1 -s1"
+	mechanism.mu.Unlock()
+	if err := b.ReselectNode(context.Background(), "Bye"); err != nil {
 		t.Fatalf("ReselectNode failed: %v", err)
 	}
-	if mechanism.starts != startsBefore+2 {
-		t.Fatalf("expected reselect to increment start count, got %d -> %d", startsBefore+1, mechanism.starts)
+	if !b.Snapshot().Nodes[0].Pending {
+		t.Fatal("reselection was not scheduled for the node loop")
+	}
+	// The loop probes one batch per pass: the fallback first, then the list.
+	for pass := 0; pass < 3 && b.Snapshot().Nodes[0].Pending; pass++ {
+		if err := b.ReconcileNodes(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mechanism.mu.Lock()
+	launch := mechanism.processes[node.ID]
+	cached := mechanism.caches[node.ID+"network-a"]
+	mechanism.mu.Unlock()
+	if launch.Strategy != "-d1 -s1" || cached.Strategy != "-d1 -s1" || !cached.Verified {
+		t.Fatal("reselection kept the cached strategy", launch.Strategy, cached)
 	}
 }

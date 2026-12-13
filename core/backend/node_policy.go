@@ -189,10 +189,8 @@ func (c *runtimeCoordinator) publishNodes(epoch ...uint64) {
 			Pending:  n.pending,
 		})
 		autoMode := ""
-		canReselect := n.plan.Metadata["soar-discover"] == "true"
 		if n.auto != nil {
 			autoMode = n.auto.Mode
-			canReselect = true
 		}
 		details[n.plan.Name] = NodeDetails{
 			ID:               id,
@@ -210,7 +208,7 @@ func (c *runtimeCoordinator) publishNodes(epoch ...uint64) {
 			SelectionPending: n.pending,
 			NetworkScope:     n.scope,
 			AutoMode:         autoMode,
-			CanReselect:      canReselect,
+			CanReselect:      n.auto != nil && n.awake,
 			Metadata:         safeNodeMetadata(n.plan.Metadata),
 		}
 	}
@@ -403,6 +401,33 @@ func (c *runtimeCoordinator) launchNode(ctx context.Context, n *nodeRuntime, asy
 	return ctx.Err()
 }
 
+// relaunchNode prepares and starts a stopped node again; an automatic node first
+// takes its strategy for the current network. A failed start leaves the node in
+// the state from which the node loop retries it.
+func (c *runtimeCoordinator) relaunchNode(ctx context.Context, n *nodeRuntime) error {
+	err := c.nodeOptions.Adapter.Prepare(ctx, n.plan.Clone())
+	if err == nil && n.auto != nil {
+		err = c.selectForeground(ctx, n)
+	}
+	if err == nil {
+		err = c.launchNode(ctx, n, isHeavyNode(n.plan.Type))
+	}
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if isDemandManaged(n.plan) {
+		n.awake = false
+		n.observed = "sleeping"
+		n.wakeFailures++
+		n.retryUntil = c.now().Add(wakeBackoff(n.wakeFailures))
+	} else {
+		n.awake = true
+		n.observed = "degraded"
+		n.retryUntil = c.now().Add(5 * time.Minute)
+	}
+	return err
+}
+
 type coordinatedTransports struct{ c *runtimeCoordinator }
 
 func (a coordinatedTransports) Prepare(ctx context.Context, p *RuntimePlan) error {
@@ -484,114 +509,76 @@ func (b *Backend) InspectNode(name string) (NodeDetails, bool) {
 	return detail, true
 }
 
-func (c *runtimeCoordinator) findNodeByName(name string) *nodeRuntime {
+// runningNode finds a built-in node of the running VPN and returns the node
+// loop lifetime: manual actions yield to a newer runtime command like the loop.
+// The caller holds c.commands.
+func (c *runtimeCoordinator) runningNode(name string) (*nodeRuntime, context.Context, error) {
+	c.mu.Lock()
+	closed := c.closed
+	lifetime := c.nodeContext
+	c.mu.Unlock()
+	if closed {
+		return nil, nil, ErrClosed
+	}
+	if lifetime == nil || lifetime.Err() != nil {
+		return nil, nil, errors.New("built-in nodes are not running")
+	}
 	for _, id := range c.nodeOrder {
-		if n := c.nodes[id]; n != nil && n.plan.Name == name {
-			return n
+		if n := c.nodes[id]; n.plan.Name == name {
+			return n, lifetime, nil
 		}
 	}
-	return nil
+	return nil, nil, errors.New("node not found")
 }
 
-// RestartNode restarts (or wakes) a single built-in node by name.
+// RestartNode restarts a built-in node of the running VPN by name as a
+// journaled node operation. An automatic node keeps a valid cached strategy.
 func (b *Backend) RestartNode(ctx context.Context, name string) error {
 	c := b.coordinator
-	if c.nodeOptions == nil {
-		return errors.New("external nodes are unavailable")
-	}
 	c.commands.Lock()
 	defer c.commands.Unlock()
-	c.mu.Lock()
-	closed := c.closed
-	c.mu.Unlock()
-	if closed {
-		return ErrClosed
-	}
-	n := c.findNodeByName(name)
-	if n == nil {
-		return errors.New("node not found")
-	}
-	if err := c.nodeOptions.Adapter.Stop(ctx, n.plan.ID); err != nil {
+	n, lifetime, err := c.runningNode(name)
+	if err != nil {
 		return err
 	}
-	if err := c.nodeOptions.Adapter.Prepare(ctx, n.plan.Clone()); err != nil {
-		n.awake = false
-		n.observed = "degraded"
-		c.publishNodes()
-		return err
-	}
-	n.wakeFailures = 0
-	n.restartFailures = 0
-	n.retryUntil = time.Time{}
-	if err := c.launchNode(ctx, n, isHeavyNode(n.plan.Type)); err != nil {
-		if isDemandManaged(n.plan) {
-			n.awake = false
-			n.observed = "sleeping"
-		} else {
-			n.awake = true
-			n.observed = "degraded"
-		}
-		c.publishNodes()
-		return err
-	}
-	c.publishNodes()
-	c.signalNodeLoop()
-	return nil
-}
-
-// ReselectNode triggers a fresh strategy/resolver selection for a built-in node.
-func (b *Backend) ReselectNode(ctx context.Context, name string) error {
-	c := b.coordinator
-	if c.nodeOptions == nil {
-		return errors.New("external nodes are unavailable")
-	}
-	c.commands.Lock()
-	defer c.commands.Unlock()
-	c.mu.Lock()
-	closed := c.closed
-	c.mu.Unlock()
-	if closed {
-		return ErrClosed
-	}
-	n := c.findNodeByName(name)
-	if n == nil {
-		return errors.New("node not found")
-	}
-	if n.auto == nil && n.plan.Metadata["soar-discover"] != "true" {
-		return errors.New("node does not support automatic reselection")
-	}
-	if err := c.nodeOptions.Adapter.Stop(ctx, n.plan.ID); err != nil {
-		return err
-	}
-	if err := c.nodeOptions.Adapter.Prepare(ctx, n.plan.Clone()); err != nil {
-		n.observed = "degraded"
-		c.publishNodes()
-		return err
-	}
-	if n.auto != nil {
-		n.cache.Verified = false
-		n.cache.Partial = false
-		n.testedStrategies = nil
-		n.bestPartialStrategy = ""
-		n.bestPartialScore = strategyScore{}
-		n.nextStrategy = 0
-		n.pending = true
-		n.recheck = true
-		n.nextSelectionAt = c.now()
-		n.selectionFailures = 0
-		if err := c.selectForeground(ctx, n); err != nil {
-			c.publishNodes()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(lifetime, cancel)()
+	err = c.nodeOperation(ctx, n.plan.ID, "node.restart", func(operation context.Context) error {
+		if err := c.nodeOptions.Adapter.Stop(operation, n.plan.ID); err != nil {
 			return err
 		}
-	}
-	n.wakeFailures = 0
-	n.restartFailures = 0
-	n.retryUntil = time.Time{}
-	if err := c.launchNode(ctx, n, isHeavyNode(n.plan.Type)); err != nil {
-		n.observed = "degraded"
-		c.publishNodes()
+		n.wakeFailures = 0
+		n.restartFailures = 0
+		n.retryUntil = time.Time{}
+		return c.relaunchNode(operation, n)
+	})
+	c.publishNodes()
+	c.signalNodeLoop()
+	return err
+}
+
+// ReselectNode makes the node loop search the strategy of an awake automatic
+// node again. The current strategy keeps running until the search commits a
+// new one and is probed only in its regular place of the strategy list.
+func (b *Backend) ReselectNode(ctx context.Context, name string) error {
+	c := b.coordinator
+	c.commands.Lock()
+	defer c.commands.Unlock()
+	n, _, err := c.runningNode(name)
+	if err != nil {
 		return err
 	}
+	if n.auto == nil || !n.awake {
+		return errors.New("node does not support strategy reselection")
+	}
+	n.recheck = false
+	n.pending = true
+	n.nextStrategy = 0
+	n.nextSelectionAt = time.Time{}
+	n.selectionFailures = 0
+	n.resetSelectionRun()
+	c.preparePriorityCandidates(ctx, n, n.cache.Fingerprint, n.scope, n.strategy)
 	c.publishNodes()
 	c.signalNodeLoop()
 	return nil
