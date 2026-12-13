@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
-import 'package:flclashx/models/models.dart';
 import 'package:flclashx/plugins/app.dart';
 import 'package:flclashx/product/backend/backend.dart';
 import 'package:flclashx/providers/providers.dart';
@@ -302,7 +301,7 @@ class _OnDemandViewState extends ConsumerState<OnDemandView>
       child: _AddNetworkScenarioDialog(
         profiles: [
           for (final p in profiles)
-            (p.id, (p.label ?? '').isNotEmpty ? p.label! : p.id),
+            (p.id, p.label.isNotEmpty ? p.label : p.id),
         ],
         groups: [
           for (final g in groups)
