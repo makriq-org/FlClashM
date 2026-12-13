@@ -131,13 +131,8 @@ class ProxyCard extends ConsumerWidget {
       CommonPopupMenuItem(
         glyph: AppGlyphs.info,
         label: appLocalizations.nodeDetails,
-        onPressed: () => showNodeDetailSheet(
-          context,
-          proxy: proxy,
-          groupName: groupName,
-          groupType: groupType,
-          testUrl: testUrl,
-        ),
+        onPressed: () =>
+            showNodeDetailSheet(context, proxy: proxy, testUrl: testUrl),
       ),
     ];
   }

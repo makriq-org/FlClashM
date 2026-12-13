@@ -6,7 +6,6 @@ import 'package:flclashx/models/models.dart';
 import 'package:flclashx/product/backend/backend.dart';
 import 'package:flclashx/product/backend/external_nodes.dart';
 import 'package:flclashx/providers/providers.dart';
-import 'package:flclashx/state.dart';
 import 'package:flclashx/ui/icons/icons.dart';
 import 'package:flclashx/widgets/widgets.dart';
 import 'package:flutter/services.dart';
@@ -18,33 +17,20 @@ const _statSpacing = 8.0;
 void showNodeDetailSheet(
   BuildContext context, {
   required Proxy proxy,
-  required String groupName,
-  required GroupType groupType,
   String? testUrl,
 }) {
-  showSheet<void>(
-    context: context,
-    builder: (_) => NodeDetailSheet(
-      proxy: proxy,
-      groupName: groupName,
-      groupType: groupType,
-      testUrl: testUrl,
+  unawaited(
+    showSheet<void>(
+      context: context,
+      builder: (_) => NodeDetailSheet(proxy: proxy, testUrl: testUrl),
     ),
   );
 }
 
 class NodeDetailSheet extends ConsumerStatefulWidget {
-  const NodeDetailSheet({
-    super.key,
-    required this.proxy,
-    required this.groupName,
-    required this.groupType,
-    this.testUrl,
-  });
+  const NodeDetailSheet({super.key, required this.proxy, this.testUrl});
 
   final Proxy proxy;
-  final String groupName;
-  final GroupType groupType;
   final String? testUrl;
 
   @override
@@ -93,9 +79,7 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
     }
   }
 
-  Future<void> _runNodeCommand(
-    Future<BackendReceipt> Function() action,
-  ) async {
+  Future<void> _runNodeCommand(Future<BackendReceipt> Function() action) async {
     if (_busyAction) return;
     setState(() => _busyAction = true);
     try {
@@ -184,9 +168,7 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
     );
     final data = _inspected ?? const <String, dynamic>{};
     final rawNode = data['node'];
-    final node = rawNode is Map
-        ? Map<String, dynamic>.from(rawNode)
-        : null;
+    final node = rawNode is Map ? Map<String, dynamic>.from(rawNode) : null;
     final isBuiltin = node != null || nodeStatus != null;
     final protocol =
         (data['displayType'] as String?) ??
@@ -204,8 +186,7 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
     final historyText = _historySummary(data);
     final serverDescription =
         data['serverDescription'] as String? ?? widget.proxy.serverDescription;
-    final nodeState =
-        node?['state'] as String? ?? nodeStatus?.state ?? '';
+    final nodeState = node?['state'] as String? ?? nodeStatus?.state ?? '';
     final selectionPending =
         node?['selectionPending'] == true ||
         nodeStatus?.selectionPending == true;
@@ -254,8 +235,9 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
             glyph: AppGlyphs.sync,
             tooltip: l10n.nodeRestartAction,
             isLoading: _busyAction,
-            onPressed: () =>
-                _runNodeCommand(() => backendClient.restartNode(widget.proxy.name)),
+            onPressed: () => _runNodeCommand(
+              () => backendClient.restartNode(widget.proxy.name),
+            ),
           ),
         if (canReselect)
           IconButtonData(
@@ -360,7 +342,7 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
                         ),
                       if (metadata['display-transport'] is String)
                         _NodeInfoRow(
-                          label: 'Transport',
+                          label: l10n.transport,
                           value: Text(metadata['display-transport'] as String),
                         ),
                       if (metadata['display-mode'] is String)
@@ -431,17 +413,15 @@ class _NodeStatsGrid extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget rowOf(Iterable<(String, String)> pair) {
-      return Row(
-        spacing: _statSpacing,
-        children: [
-          for (final (label, value) in pair)
-            Expanded(
-              child: _NodeStatTile(label: label, value: value),
-            ),
-        ],
-      );
-    }
+    Widget rowOf(Iterable<(String, String)> pair) => Row(
+      spacing: _statSpacing,
+      children: [
+        for (final (label, value) in pair)
+          Expanded(
+            child: _NodeStatTile(label: label, value: value),
+          ),
+      ],
+    );
 
     return Padding(
       padding: const EdgeInsets.only(top: 8),
@@ -501,23 +481,21 @@ class _NodeInfoRow extends StatelessWidget {
   final Widget value;
 
   @override
-  Widget build(BuildContext context) {
-    return ListItem(
-      title: Text(label),
-      trailing: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.sizeOf(context).width * 0.5,
-        ),
-        child: DefaultTextStyle.merge(
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.end,
-          style: AppTextStyle.subheadline
-              .of(context)
-              .copyWith(color: context.colorScheme.onSurfaceVariant),
-          child: value,
-        ),
+  Widget build(BuildContext context) => ListItem(
+    title: Text(label),
+    trailing: ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: MediaQuery.sizeOf(context).width * 0.5,
       ),
-    );
-  }
+      child: DefaultTextStyle.merge(
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        textAlign: TextAlign.end,
+        style: AppTextStyle.subheadline
+            .of(context)
+            .copyWith(color: context.colorScheme.onSurfaceVariant),
+        child: value,
+      ),
+    ),
+  );
 }
