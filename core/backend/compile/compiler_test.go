@@ -941,3 +941,14 @@ func TestExtractExcludeSSIDsKeepsExactNames(t *testing.T) {
 		t.Fatalf("excluded SSIDs = %q", got)
 	}
 }
+
+func TestExtractSuspendRulesKeepsExactSSID(t *testing.T) {
+	got := extractSuspendRules([]any{
+		map[string]any{"action": "suspend", "ssid": " Home "},
+		map[string]any{"action": "suspend", "transport": "cellular", "enabled": false},
+		"broken",
+	})
+	if !reflect.DeepEqual(got, []SuspendRule{{Transport: "wifi", SSID: " Home "}}) {
+		t.Fatalf("suspend rules = %+v", got)
+	}
+}

@@ -489,9 +489,6 @@ func extractSuspendRules(raw any) []SuspendRule {
 	out := make([]SuspendRule, 0, len(values))
 	for _, entry := range values {
 		item := object(entry)
-		if item == nil {
-			continue
-		}
 		if enabled, ok := item["enabled"].(bool); ok && !enabled {
 			continue
 		}
@@ -499,7 +496,7 @@ func extractSuspendRules(raw any) []SuspendRule {
 			continue
 		}
 		transport := strings.ToLower(strings.TrimSpace(text(item["transport"])))
-		ssid := strings.TrimSpace(text(item["ssid"]))
+		ssid := text(item["ssid"])
 		if transport == "" {
 			if ssid != "" {
 				transport = "wifi"

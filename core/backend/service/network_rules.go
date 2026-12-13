@@ -23,11 +23,10 @@ func (a *App) evaluateNetworkRules(event backend.PlatformEvent) {
 		return
 	}
 	transport := strings.ToLower(strings.TrimSpace(event.Transport))
-	ssid := strings.TrimSpace(event.SSID)
 	if transport == "" || transport == "none" {
 		return
 	}
-	key := transport + "|" + ssid + "|" + event.Scope
+	key := transport + "|" + event.SSID + "|" + event.Scope
 	a.networkRuleMu.Lock()
 	if a.lastNetworkRuleKey == key {
 		a.networkRuleMu.Unlock()
@@ -56,8 +55,8 @@ func (a *App) evaluateNetworkRules(event backend.PlatformEvent) {
 		if ruleTransport != "" && ruleTransport != "any" && ruleTransport != transport {
 			continue
 		}
-		ruleSSID := strings.TrimSpace(rule.SSID)
-		if ruleSSID != "" && ruleSSID != ssid {
+		// Spaces are part of an SSID, so names are compared exactly.
+		if rule.SSID != "" && rule.SSID != event.SSID {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(rule.Action)) {
