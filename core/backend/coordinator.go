@@ -727,7 +727,6 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 			return ErrSuperseded
 		}
 		committed := cloneDocument(c.document)
-		c.suspended = false
 		if committed.Applied != nil {
 			committed.Applied.Running = false
 			// Prepared nodes may belong to an interrupted install of another
@@ -738,7 +737,11 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 		}
 		committed.Pending = nil
 		committed.Receipts = appendReceipt(committed.Receipts, Receipt{OperationID: e.request.OperationID, Fingerprint: e.fingerprint, Method: e.request.Method, Status: "succeeded", Generation: e.epoch})
-		return c.saveLocked(committed)
+		if err := c.saveLocked(committed); err != nil {
+			return err
+		}
+		c.suspended = false
+		return nil
 	}
 	var plan *RuntimePlan
 	var err error
@@ -833,7 +836,6 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 		} else {
 			committed := cloneDocument(c.document)
 			committed.Desired.Running = next.Desired.Running
-			c.suspended = suspended
 			if plan != nil {
 				// Reused preparations and in-place selections keep their nodes,
 				// but the snapshot must refer to the newly committed generation.
@@ -844,7 +846,9 @@ func (c *runtimeCoordinator) perform(e *execution) error {
 			}
 			committed.Pending = nil
 			committed.Receipts = appendReceipt(committed.Receipts, Receipt{OperationID: e.request.OperationID, Fingerprint: e.fingerprint, Method: e.request.Method, Status: "succeeded", Generation: e.epoch})
-			err = c.saveLocked(committed)
+			if err = c.saveLocked(committed); err == nil {
+				c.suspended = suspended
+			}
 		}
 		c.mu.Unlock()
 	}
