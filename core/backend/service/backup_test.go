@@ -341,6 +341,9 @@ func TestEncryptedBackupRoundTripAndErrors(t *testing.T) {
 
 	request(t, app, "export-enc", "backup.export", map[string]any{"password": "correct horse battery staple"})
 	exported := waitDomain(t, app, "export-enc")
+	if want, _ := requestFingerprint("backup.export", nil); exported.Fingerprint != want {
+		t.Fatal("backup password reached the persisted operation fingerprint")
+	}
 	if exported.Blob == nil || exported.Blob.Size <= int64(len(encryptedBackupMagic)) {
 		t.Fatalf("unexpected encrypted blob: %+v", exported.Blob)
 	}
