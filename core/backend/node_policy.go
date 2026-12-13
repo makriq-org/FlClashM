@@ -66,14 +66,11 @@ type NodeDetails struct {
 	State            string            `json:"state"`
 	Awake            bool              `json:"awake"`
 	AlwaysOn         bool              `json:"alwaysOn"`
-	DemandManaged    bool              `json:"demandManaged"`
-	UDP              bool              `json:"udp"`
 	Strategy         string            `json:"strategy,omitempty"`
 	StrategyVerified bool              `json:"strategyVerified,omitempty"`
 	StrategyPartial  bool              `json:"strategyPartial,omitempty"`
 	SelectionPending bool              `json:"selectionPending,omitempty"`
 	NetworkScope     string            `json:"networkScope,omitempty"`
-	AutoMode         string            `json:"autoMode,omitempty"`
 	CanReselect      bool              `json:"canReselect,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 }
@@ -188,10 +185,6 @@ func (c *runtimeCoordinator) publishNodes(epoch ...uint64) {
 			Verified: n.cache.Verified,
 			Pending:  n.pending,
 		})
-		autoMode := ""
-		if n.auto != nil {
-			autoMode = n.auto.Mode
-		}
 		details[n.plan.Name] = NodeDetails{
 			ID:               id,
 			Name:             n.plan.Name,
@@ -200,14 +193,11 @@ func (c *runtimeCoordinator) publishNodes(epoch ...uint64) {
 			State:            n.observed,
 			Awake:            n.awake,
 			AlwaysOn:         n.plan.AlwaysOn,
-			DemandManaged:    isDemandManaged(n.plan),
-			UDP:              n.plan.UDP,
 			Strategy:         n.strategy,
 			StrategyVerified: n.cache.Verified,
 			StrategyPartial:  n.cache.Partial,
 			SelectionPending: n.pending,
 			NetworkScope:     n.scope,
-			AutoMode:         autoMode,
 			CanReselect:      n.auto != nil && n.awake,
 			Metadata:         safeNodeMetadata(n.plan.Metadata),
 		}

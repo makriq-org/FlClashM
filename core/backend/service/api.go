@@ -126,10 +126,9 @@ func (a *App) Handle(raw []byte) []byte {
 				if a.inspectProxy != nil {
 					result, err = a.inspectProxy(a.ctx, p.Name)
 				}
+				// A built-in node is described even when mihomo cannot inspect it.
 				node, hasNode := a.runtime.InspectNode(p.Name)
-				if err != nil && !hasNode {
-					// Return inspection error when neither mihomo nor built-in node knows it.
-				} else {
+				if err == nil || hasNode {
 					err = nil
 					if result == nil {
 						result = map[string]any{"name": p.Name}
