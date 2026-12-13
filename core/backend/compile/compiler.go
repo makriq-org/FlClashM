@@ -482,7 +482,7 @@ func extractExcludeSSIDs(raw any) []string {
 	seen := map[string]struct{}{}
 	out := make([]string, 0, len(values))
 	for _, entry := range values {
-		ssid := strings.TrimSpace(text(entry))
+		ssid := text(entry)
 		if ssid == "" {
 			continue
 		}

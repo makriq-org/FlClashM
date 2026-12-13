@@ -124,7 +124,8 @@ internal object BackendOSObserver {
     }
 
     internal fun normalizeSsid(raw: String?): String {
-        val value = raw?.removeSurrounding("\"")?.trim().orEmpty()
+        // Spaces are part of an SSID; the exclusions compare names exactly.
+        val value = raw?.removeSurrounding("\"").orEmpty()
         if (value.isEmpty() || value == WifiManager.UNKNOWN_SSID || value == "<unknown ssid>" || value == "0x") {
             return ""
         }
