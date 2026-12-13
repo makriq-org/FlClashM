@@ -94,10 +94,28 @@ class _BackupAndRestoreState extends ConsumerState<BackupAndRestore>
     );
   }
 
+  /// A mistyped export password would lock the archive for good.
+  Future<String?> _repeatBackupPassword(String password) {
+    final l10n = context.appLocalizations;
+    return dialogs.showCommonDialog<String>(
+      child: InputDialog(
+        title: l10n.backupPasswordRepeat,
+        value: '',
+        obscureText: true,
+        validator: (value) =>
+            value == password ? null : l10n.backupPasswordMismatch,
+      ),
+    );
+  }
+
   Future<void> _backup(BackupDelivery deliver) async {
     final appLocalizations = context.appLocalizations;
     final password = await _askBackupPassword(forRestore: false);
     if (password == null || !mounted) return;
+    if (password.isNotEmpty &&
+        (await _repeatBackupPassword(password) == null || !mounted)) {
+      return;
+    }
     return _run(
       title: appLocalizations.backup,
       successMessage: appLocalizations.backupSuccess,

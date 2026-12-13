@@ -1302,6 +1302,8 @@
   "backupPasswordOptional": "Backup password (optional)",
   "backupPasswordRequired": "Enter backup password",
   "backupPasswordInvalid": "Incorrect backup password",
+  "backupPasswordRepeat": "Repeat backup password",
+  "backupPasswordMismatch": "Passwords do not match",
   "networkScenarios": "Network scenarios",
   "networkScenariosDesc": "Automatically pause VPN, switch profile, or select a proxy when moving between mobile data and Wi-Fi.",
   "networkScenariosEmpty": "No network scenarios",

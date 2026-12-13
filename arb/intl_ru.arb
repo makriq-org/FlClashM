@@ -1303,6 +1303,8 @@
   "backupPasswordOptional": "Пароль архива (необязательно)",
   "backupPasswordRequired": "Введите пароль резервной копии",
   "backupPasswordInvalid": "Неверный пароль резервной копии",
+  "backupPasswordRepeat": "Повторите пароль архива",
+  "backupPasswordMismatch": "Пароли не совпадают",
   "networkScenarios": "Сетевые сценарии",
   "networkScenariosDesc": "Автоматическая пауза VPN, смена профиля или выбор прокси при переходе между мобильной сетью и Wi-Fi.",
   "networkScenariosEmpty": "Сценарии не настроены",

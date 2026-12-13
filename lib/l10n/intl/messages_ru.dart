@@ -579,8 +579,14 @@ class MessageLookup extends MessageLookupByLibrary {
     "backupPasswordInvalid": MessageLookupByLibrary.simpleMessage(
       "Неверный пароль резервной копии",
     ),
+    "backupPasswordMismatch": MessageLookupByLibrary.simpleMessage(
+      "Пароли не совпадают",
+    ),
     "backupPasswordOptional": MessageLookupByLibrary.simpleMessage(
       "Пароль архива (необязательно)",
+    ),
+    "backupPasswordRepeat": MessageLookupByLibrary.simpleMessage(
+      "Повторите пароль архива",
     ),
     "backupPasswordRequired": MessageLookupByLibrary.simpleMessage(
       "Введите пароль резервной копии",

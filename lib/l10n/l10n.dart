@@ -10978,6 +10978,26 @@ class AppLocalizations {
     );
   }
 
+  /// `Repeat backup password`
+  String get backupPasswordRepeat {
+    return Intl.message(
+      'Repeat backup password',
+      name: 'backupPasswordRepeat',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Passwords do not match`
+  String get backupPasswordMismatch {
+    return Intl.message(
+      'Passwords do not match',
+      name: 'backupPasswordMismatch',
+      desc: '',
+      args: [],
+    );
+  }
+
   /// `Network scenarios`
   String get networkScenarios {
     return Intl.message(
