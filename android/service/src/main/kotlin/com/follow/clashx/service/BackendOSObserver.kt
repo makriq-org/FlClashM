@@ -30,6 +30,7 @@ internal object BackendOSObserver {
     private val installed = AtomicBoolean()
     private val sequence = AtomicLong()
     private val wifiCallbackLock = Any()
+    private val publishLock = Any()
     private val wifiInfoByNetwork = ConcurrentHashMap<Network, WifiInfo>()
     @Volatile
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
@@ -132,20 +133,28 @@ internal object BackendOSObserver {
         return value
     }
 
+    /**
+     * Callbacks and [refreshNetwork] publish from different threads. Go keeps the
+     * event with the highest seq, so the snapshot is taken under the same lock
+     * as its seq: a later seq never carries an older observation.
+     */
     private fun publishNetwork() {
-        val networks = connectivity.allNetworks.mapNotNull { connectivity.getNetworkCapabilities(it) }
-            .filter { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) }
-        val physical = PhysicalNetworkScope.observe(context)
-        val ssid = currentSsid(physical)
-        emit(JSONObject().put("kind", "network").put("seq", sequence.incrementAndGet())
-            .put("available", networks.isNotEmpty())
-            .put("validated", networks.any { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) })
-            .put("dns", JSONArray(SystemDnsReader.read()))
-            .put("scope", physical.scope)
-            .put("transport", physical.transport)
-            .put("ssid", ssid)
-            .put("networkHandle", physical.handle))
+        val event = synchronized(publishLock) {
+            val networks = connectivity.allNetworks.mapNotNull { connectivity.getNetworkCapabilities(it) }
+                .filter { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) }
+            val physical = PhysicalNetworkScope.observe(context)
+            JSONObject().put("kind", "network")
+                .put("available", networks.isNotEmpty())
+                .put("validated", networks.any { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) })
+                .put("dns", JSONArray(SystemDnsReader.read()))
+                .put("scope", physical.scope)
+                .put("transport", physical.transport)
+                .put("ssid", currentSsid(physical))
+                .put("networkHandle", physical.handle)
+                .put("seq", sequence.incrementAndGet())
+        }
+        emit(event)
     }
     private fun screen() {
         val power = context.getSystemService(PowerManager::class.java)
