@@ -15,7 +15,7 @@ object PhysicalNetworkScope {
         NetworkCapabilities.TRANSPORT_USB,
     )
 
-    data class Observation(val scope: String, val handle: Long?, val transport: String = "none")
+    data class Observation(val scope: String, val handle: Long?, val transport: String)
 
     fun read(context: Context): String = observe(context).scope
 

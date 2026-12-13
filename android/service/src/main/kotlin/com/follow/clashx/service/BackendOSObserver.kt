@@ -110,12 +110,12 @@ internal object BackendOSObserver {
         }
     }
 
-    private fun currentSsid(onWifi: Boolean): String {
-        if (!onWifi || !hasLocationPermission()) return ""
+    /** SSID of the physical network carrying traffic; empty unless that network is Wi-Fi. */
+    private fun currentSsid(physical: PhysicalNetworkScope.Observation): String {
+        if (physical.transport != "wifi" || !hasLocationPermission()) return ""
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ensureWifiCallback()
-            val active = connectivity.activeNetwork
-            val info = active?.let(wifiInfoByNetwork::get) ?: wifiInfoByNetwork.values.firstOrNull()
+            val info = wifiInfoByNetwork.entries.firstOrNull { it.key.networkHandle == physical.handle }?.value
             return normalizeSsid(info?.ssid)
         }
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return ""
@@ -136,8 +136,7 @@ internal object BackendOSObserver {
             .filter { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
                 it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) }
         val physical = PhysicalNetworkScope.observe(context)
-        val onWifi = physical.transport == "wifi" || networks.any { it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
-        val ssid = currentSsid(onWifi)
+        val ssid = currentSsid(physical)
         emit(JSONObject().put("kind", "network").put("seq", sequence.incrementAndGet())
             .put("available", networks.isNotEmpty())
             .put("validated", networks.any { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) })
