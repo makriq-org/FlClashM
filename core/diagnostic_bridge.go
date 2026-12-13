@@ -195,7 +195,11 @@ func diagnosticAction(action *Action) (any, error, bool) {
 		results := make([]string, len(values))
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		ext := &prepare.ExternalCompiler{}
+		ext := backendNodeCompiler.Load()
+		if ext == nil {
+			// Without the Android backend no remote list can be fetched.
+			ext = &prepare.ExternalCompiler{}
+		}
 		for i, mapping := range values {
 			if handled, err := ext.ValidateExternalProxy(ctx, mapping); handled {
 				if err != nil {

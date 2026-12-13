@@ -61,6 +61,10 @@ func addHostCertificates(roots *x509.CertPool, certificates []string) error {
 var applicationMu sync.Mutex
 var applicationBackend *application.App
 var backendManaged atomic.Bool
+
+// The backend's own node compiler, so that validating a built-in node resolves
+// remote lists exactly like profile preparation does.
+var backendNodeCompiler atomic.Pointer[prepare.ExternalCompiler]
 var platformBroker = &host.Broker{Send: func(request host.Request) {
 	sendMessage(Message{Type: "backendPlatform", Data: request})
 }}
@@ -204,13 +208,14 @@ func openApplicationBackend(options backendHostOptions) error {
 	}}
 	zone := legacyTimeZone(filepath.Join(options.Home, "backend"), options.TimeZone, options.UTCOffset)
 	lists := &prepare.ListStore{Home: options.Home, RootCAs: roots, LegacyTimeZone: zone}
+	nodeCompiler := &prepare.ExternalCompiler{RemoteLists: lists, PortOffset: backendNodePortOffset(options.Package)}
 	compiler := &prepare.Compiler{
 		Capabilities: prepare.Capabilities{Platform: "android", HomeDir: options.Home, ProfilesDir: filepath.Join(options.Home, "profiles"), SelfPackages: backendSelfPackages(options.Package), InstalledPackages: func(ctx context.Context) ([]string, error) {
 			var packages []string
 			err := platformBroker.Call(ctx, "packages.list", nil, &packages)
 			return packages, err
 		}},
-		Scripts: prepare.JavaScript{}, Nodes: &prepare.ExternalCompiler{RemoteLists: lists, PortOffset: backendNodePortOffset(options.Package)}, Lists: &prepare.PackageListCache{ProfilesDir: filepath.Join(options.Home, "profiles"), Client: client},
+		Scripts: prepare.JavaScript{}, Nodes: nodeCompiler, Lists: &prepare.PackageListCache{ProfilesDir: filepath.Join(options.Home, "profiles"), Client: client},
 		Validate: func(ctx context.Context, value prepare.Object) error {
 			return validateThroughHost(ctx, options.Home, value)
 		},
@@ -258,6 +263,7 @@ func openApplicationBackend(options backendHostOptions) error {
 		return err
 	}
 	applicationBackend = app
+	backendNodeCompiler.Store(nodeCompiler)
 	_, events, _ := app.Subscribe(1)
 	go func() {
 		for event := range events {
