@@ -96,6 +96,52 @@ void main() {
     expect(proxies.proxies['GLOBAL']['hidden'], true);
   });
 
+  test(
+    'connection UI reads the mihomo snapshot through the Android action',
+    () async {
+      List<Map<String, Object?>>? connections = [
+        {
+          'id': 'connection-1',
+          'metadata': {
+            'network': 'tcp',
+            'host': 'example.com',
+            'destinationPort': '443',
+            'dnsMode': 'normal',
+          },
+          'upload': 128,
+          'download': 256,
+          'start': '2026-12-11T10:00:00Z',
+          'chains': ['DIRECT'],
+          'rule': 'Match',
+          'rulePayload': '',
+        },
+      ];
+      final core = CoreController.scoped(
+        legacyInvoke: (method, data) async {
+          expect(method, 'getConnections');
+          expect(data, isNull);
+          return jsonEncode({
+            'uploadTotal': 128,
+            'downloadTotal': 256,
+            'connections': connections,
+            'memory': 0,
+          });
+        },
+      );
+
+      final connection = (await core.getConnections()).single;
+      expect(connection.id, 'connection-1');
+      expect(connection.metadata.host, 'example.com');
+      expect(connection.metadata.destinationPort, '443');
+      expect(connection.chains, ['DIRECT']);
+      expect(connection.upload, 128);
+      expect(connection.download, 256);
+
+      connections = null;
+      expect(await core.getConnections(), isEmpty);
+    },
+  );
+
   test('absent legacy provider is nullable and malformed JSON still fails', () {
     expect(decodeLegacyResult(''), isNull);
     expect(decodeLegacyResult('null'), isNull);
