@@ -2,6 +2,7 @@ import 'package:collection/collection.dart';
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/core.dart';
+import 'package:flclashx/product/backend/builtin_node_schema.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:yaml/yaml.dart';
 
@@ -397,30 +398,42 @@ extension CustomProxyExt on CustomProxy {
 
   List<String> get searchFields => [name, type, ?server];
 
-  Set<String> get requiredKeys => switch (type) {
-    'ss' => const {'server', 'port', 'password', 'cipher'},
-    'ssr' => const {'server', 'port', 'password', 'cipher', 'obfs', 'protocol'},
-    'vmess' => const {'server', 'port', 'uuid', 'alterId', 'cipher'},
-    'vless' => const {'server', 'port', 'uuid'},
-    'snell' => const {'server', 'port', 'psk'},
-    'trojan' || 'anytls' => const {'server', 'port', 'password'},
-    'hysteria' => const {'server', 'up', 'down'},
-    'hysteria2' => const {'server'},
-    'wireguard' => const {'private-key'},
-    'ssh' => const {'server', 'port', 'username'},
-    'mieru' => const {'server', 'transport', 'username', 'password'},
-    'sudoku' => const {'server', 'port', 'key'},
-    'masque' => const {'server', 'port', 'private-key', 'public-key'},
-    'openvpn' => const {'server', 'port', 'ca'},
-    'zerotier' => const {'network'},
-    'socks5' ||
-    'http' ||
-    'tuic' ||
-    'shadowquic' ||
-    'gost-relay' ||
-    'trusttunnel' => const {'server', 'port'},
-    _ => const {},
-  };
+  Set<String> get requiredKeys {
+    if (isBuiltinNodeType(type)) {
+      return builtinNodeRequiredKeys(type);
+    }
+    return switch (type) {
+      'ss' => const {'server', 'port', 'password', 'cipher'},
+      'ssr' => const {
+        'server',
+        'port',
+        'password',
+        'cipher',
+        'obfs',
+        'protocol',
+      },
+      'vmess' => const {'server', 'port', 'uuid', 'alterId', 'cipher'},
+      'vless' => const {'server', 'port', 'uuid'},
+      'snell' => const {'server', 'port', 'psk'},
+      'trojan' || 'anytls' => const {'server', 'port', 'password'},
+      'hysteria' => const {'server', 'up', 'down'},
+      'hysteria2' => const {'server'},
+      'wireguard' => const {'private-key'},
+      'ssh' => const {'server', 'port', 'username'},
+      'mieru' => const {'server', 'transport', 'username', 'password'},
+      'sudoku' => const {'server', 'port', 'key'},
+      'masque' => const {'server', 'port', 'private-key', 'public-key'},
+      'openvpn' => const {'server', 'port', 'ca'},
+      'zerotier' => const {'network'},
+      'socks5' ||
+      'http' ||
+      'tuic' ||
+      'shadowquic' ||
+      'gost-relay' ||
+      'trusttunnel' => const {'server', 'port'},
+      _ => const {},
+    };
+  }
 
   /// The rows the form always shows: the credentials and [requiredKeys].
   List<ProxyField> get fields => switch (type) {
@@ -812,6 +825,30 @@ extension CustomProxyExt on CustomProxy {
   CustomProxy withType(String type) {
     if (type == this.type) {
       return this;
+    }
+    if (isBuiltinNodeType(type) || isBuiltinNodeType(this.type)) {
+      final kept = <String, dynamic>{
+        if (name.isNotEmpty) 'name': name,
+        'type': type,
+      };
+      if (isBuiltinNodeType(type)) {
+        final allowedTop = {
+          for (final field in builtinNodeFieldsOf(type)) field.path.first,
+        };
+        for (final key in const ['server', 'port']) {
+          if (allowedTop.contains(key) && definition[key] != null) {
+            kept[key] = definition[key];
+          }
+        }
+        for (final MapEntry(:key, :value)
+            in builtinNodeInitialDefaults(type).entries) {
+          kept.putIfAbsent(key, () => value);
+        }
+        return copyWith(definition: kept, emptyOptions: const {});
+      }
+      if (definition['server'] != null) kept['server'] = definition['server'];
+      if (definition['port'] != null) kept['port'] = definition['port'];
+      return copyWith(definition: kept, emptyOptions: const {});
     }
     var next = withValue('type', type);
     for (final field in ProxyField.values) {

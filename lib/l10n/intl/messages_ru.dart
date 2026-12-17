@@ -633,6 +633,7 @@ class MessageLookup extends MessageLookupByLibrary {
       "Заблокировать соединение",
     ),
     "brightness": MessageLookupByLibrary.simpleMessage("Яркость"),
+    "builtinNodes": MessageLookupByLibrary.simpleMessage("Встроенные узлы"),
     "buyPlan": MessageLookupByLibrary.simpleMessage("Продлить подписку"),
     "buyTraffic": MessageLookupByLibrary.simpleMessage("Докупить трафик"),
     "bypassDomain": MessageLookupByLibrary.simpleMessage("Исключённые домены"),
@@ -2503,6 +2504,9 @@ class MessageLookup extends MessageLookupByLibrary {
     "standard": MessageLookupByLibrary.simpleMessage("Стандартный"),
     "standardModeDesc": MessageLookupByLibrary.simpleMessage(
       "Стандартный режим: добавляет правила поверх профиля",
+    ),
+    "standardProxies": MessageLookupByLibrary.simpleMessage(
+      "Стандартные прокси",
     ),
     "start": MessageLookupByLibrary.simpleMessage("Старт"),
     "startFromScratch": MessageLookupByLibrary.simpleMessage("С нуля"),

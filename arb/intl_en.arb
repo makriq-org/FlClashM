@@ -1315,5 +1315,7 @@
   "networkAction": "Action",
   "networkActionSuspend": "Pause VPN",
   "networkActionSwitchProfile": "Switch profile",
-  "networkActionSelectProxy": "Select proxy"
+  "networkActionSelectProxy": "Select proxy",
+  "builtinNodes": "Built-in nodes",
+  "standardProxies": "Standard proxies"
 }

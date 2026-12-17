@@ -1316,5 +1316,7 @@
   "networkAction": "Действие",
   "networkActionSuspend": "Приостановить VPN",
   "networkActionSwitchProfile": "Переключить профиль",
-  "networkActionSelectProxy": "Выбрать прокси"
+  "networkActionSelectProxy": "Выбрать прокси",
+  "builtinNodes": "Встроенные узлы",
+  "standardProxies": "Стандартные прокси"
 }
