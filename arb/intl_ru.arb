@@ -1299,5 +1299,22 @@
   "appIsolationInactive": "Включается при активном VPN-туннеле.",
   "appIsolationLimited": "На этой версии Android владелец определяется через /proc/net — менее надёжно, чем на Android 10+.",
   "appIsolationDegraded": "Определение владельца завершилось ошибкой: в «Базовом» режиме проверяются только опознанные приложения, в «Строгом» неизвестный трафик отклоняется.",
-  "appIsolationUnavailable": "Определение владельца соединений недоступно в этой сборке."
+  "appIsolationUnavailable": "Определение владельца соединений недоступно в этой сборке.",
+  "backupPasswordOptional": "Пароль архива (необязательно)",
+  "backupPasswordRequired": "Введите пароль резервной копии",
+  "backupPasswordInvalid": "Неверный пароль резервной копии",
+  "backupPasswordRepeat": "Повторите пароль архива",
+  "backupPasswordMismatch": "Пароли не совпадают",
+  "networkScenarios": "Сетевые сценарии",
+  "networkScenariosDesc": "Автоматическая пауза VPN, смена профиля или выбор прокси при переходе между мобильной сетью и Wi-Fi.",
+  "networkScenariosEmpty": "Сценарии не настроены",
+  "addNetworkScenario": "Добавить сценарий",
+  "networkCondition": "Сеть",
+  "networkCellular": "Мобильная сеть",
+  "networkAnyWifi": "Любой Wi-Fi",
+  "networkSpecificWifi": "Конкретный Wi-Fi (SSID)",
+  "networkAction": "Действие",
+  "networkActionSuspend": "Приостановить VPN",
+  "networkActionSwitchProfile": "Переключить профиль",
+  "networkActionSelectProxy": "Выбрать прокси"
 }

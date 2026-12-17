@@ -68,6 +68,7 @@ func selectionOnly(previous, next *RuntimePlan) bool {
 		delete(data, "selected-map")
 		delete(data, "closeConnectionsOnSelect")
 		delete(data, "excludeSSIDs")
+		delete(data, "suspendRules")
 		if raw, ok := data["coreState"]; ok {
 			var state map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &state); err != nil {
@@ -146,6 +147,7 @@ func liveSettingsOnly(previous, next *RuntimePlan) bool {
 			return nil, false
 		}
 		delete(payload, "excludeSSIDs")
+		delete(payload, "suspendRules")
 		var state struct {
 			VPN struct {
 				SystemProxy bool `json:"systemProxy"`

@@ -337,6 +337,9 @@ class MessageLookup extends MessageLookupByLibrary {
     "addFromPhoneTitle": MessageLookupByLibrary.simpleMessage(
       "Добавить с телефона",
     ),
+    "addNetworkScenario": MessageLookupByLibrary.simpleMessage(
+      "Добавить сценарий",
+    ),
     "addNodes": MessageLookupByLibrary.simpleMessage("Добавить узлы"),
     "addOverrideEntry": MessageLookupByLibrary.simpleMessage(
       "Добавить параметр",
@@ -572,6 +575,21 @@ class MessageLookup extends MessageLookupByLibrary {
     ),
     "backupFromNewerVersion": MessageLookupByLibrary.simpleMessage(
       "Резервная копия создана более новой версией приложения. Обновите приложение перед восстановлением",
+    ),
+    "backupPasswordInvalid": MessageLookupByLibrary.simpleMessage(
+      "Неверный пароль резервной копии",
+    ),
+    "backupPasswordMismatch": MessageLookupByLibrary.simpleMessage(
+      "Пароли не совпадают",
+    ),
+    "backupPasswordOptional": MessageLookupByLibrary.simpleMessage(
+      "Пароль архива (необязательно)",
+    ),
+    "backupPasswordRepeat": MessageLookupByLibrary.simpleMessage(
+      "Повторите пароль архива",
+    ),
+    "backupPasswordRequired": MessageLookupByLibrary.simpleMessage(
+      "Введите пароль резервной копии",
     ),
     "backupSuccess": MessageLookupByLibrary.simpleMessage(
       "Резервная копия создана",
@@ -1615,10 +1633,23 @@ class MessageLookup extends MessageLookupByLibrary {
     "navigationBarStyle": MessageLookupByLibrary.simpleMessage("Нижняя панель"),
     "network": MessageLookupByLibrary.simpleMessage("Сеть"),
     "networkAccessDeniedError": m53,
+    "networkAction": MessageLookupByLibrary.simpleMessage("Действие"),
+    "networkActionSelectProxy": MessageLookupByLibrary.simpleMessage(
+      "Выбрать прокси",
+    ),
+    "networkActionSuspend": MessageLookupByLibrary.simpleMessage(
+      "Приостановить VPN",
+    ),
+    "networkActionSwitchProfile": MessageLookupByLibrary.simpleMessage(
+      "Переключить профиль",
+    ),
+    "networkAnyWifi": MessageLookupByLibrary.simpleMessage("Любой Wi-Fi"),
     "networkBadResponseError": m54,
     "networkCancelledError": MessageLookupByLibrary.simpleMessage(
       "Запрос отменён",
     ),
+    "networkCellular": MessageLookupByLibrary.simpleMessage("Мобильная сеть"),
+    "networkCondition": MessageLookupByLibrary.simpleMessage("Сеть"),
     "networkConnectionError": MessageLookupByLibrary.simpleMessage(
       "Не удалось подключиться к серверу. Проверьте подключение к сети или настройки прокси",
     ),
@@ -1635,8 +1666,20 @@ class MessageLookup extends MessageLookupByLibrary {
       "Слишком много запросов (HTTP 429). Подождите немного и повторите попытку",
     ),
     "networkRequestFailed": m56,
+    "networkScenarios": MessageLookupByLibrary.simpleMessage(
+      "Сетевые сценарии",
+    ),
+    "networkScenariosDesc": MessageLookupByLibrary.simpleMessage(
+      "Автоматическая пауза VPN, смена профиля или выбор прокси при переходе между мобильной сетью и Wi-Fi.",
+    ),
+    "networkScenariosEmpty": MessageLookupByLibrary.simpleMessage(
+      "Сценарии не настроены",
+    ),
     "networkSecret": MessageLookupByLibrary.simpleMessage("Секрет сети"),
     "networkServerError": m57,
+    "networkSpecificWifi": MessageLookupByLibrary.simpleMessage(
+      "Конкретный Wi-Fi (SSID)",
+    ),
     "networkSpeed": MessageLookupByLibrary.simpleMessage("Скорость сети"),
     "networkTakeover": MessageLookupByLibrary.simpleMessage("Перехват трафика"),
     "networkTimeoutError": MessageLookupByLibrary.simpleMessage(

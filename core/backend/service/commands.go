@@ -232,7 +232,15 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 		result.Revision = record.Revision
 		return result, ctx.Err()
 	case "backup.export":
-		blob, err := a.exportBackup(ctx)
+		var request struct {
+			Password string `json:"password"`
+		}
+		if len(params) > 0 {
+			if err := decodeParams(params, &request); err != nil {
+				return result, err
+			}
+		}
+		blob, err := a.exportBackup(ctx, request.Password)
 		result.Blob = &blob
 		return result, err
 	case "backup.restore":
@@ -240,11 +248,12 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 			Token        string `json:"token"`
 			OnlyProfiles bool   `json:"onlyProfiles"`
 			Replace      bool   `json:"replace"`
+			Password     string `json:"password"`
 		}
 		if err := decodeParams(params, &request); err != nil {
 			return result, err
 		}
-		runtimeID, err := a.restoreBackup(ctx, request.Token, request.OnlyProfiles, request.Replace)
+		runtimeID, err := a.restoreBackup(ctx, request.Token, request.OnlyProfiles, request.Replace, request.Password)
 		result.RuntimeOperationID = runtimeID
 		result.Revision = a.profiles.Snapshot().Revision
 		return result, err
@@ -298,7 +307,7 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 		apply = ownershipChanged
 		for key := range request.Patch {
 			switch key {
-			case "patchClashConfig", "vpnProps", "networkProps", "overrideDns", "scriptProps", "currentProfileId", "excludeSSIDs":
+			case "patchClashConfig", "vpnProps", "networkProps", "overrideDns", "scriptProps", "currentProfileId", "excludeSSIDs", "networkRules":
 				apply = true
 			case "appSetting":
 				var fields profiles.Object

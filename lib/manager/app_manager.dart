@@ -172,7 +172,7 @@ class _Sidebar extends ConsumerWidget {
             }
           : null,
       windowControls: windowControlsOverSidebar(
-        isMacOS: system.isMacOS,
+        isMacOS: false,
         version: version,
       ),
     );

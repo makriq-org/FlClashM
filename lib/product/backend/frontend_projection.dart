@@ -92,6 +92,9 @@ class FrontendProjection {
       } finally {
         frontendSettingsStore.projecting = false;
       }
+      c
+          .read(networkRulesProvider.notifier)
+          .project(backendClient.sourceSettings['networkRules']);
       final appliedConfig = backendClient.runtimeView['config'];
       final mixedPort = appliedConfig is Map
           ? appliedConfig['mixed-port']
