@@ -62,11 +62,6 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
       ref.read(coreHandlerProvider).setHostActive(visible);
     }, fireImmediately: true);
     ref.listenManual(profileSettingsActionProvider, (_, _) {});
-    ref.listenManual(suspendProvider, (prev, next) {
-      if (prev != next) {
-        ref.read(setupActionProvider.notifier).syncSuspend();
-      }
-    });
   }
 
   @override

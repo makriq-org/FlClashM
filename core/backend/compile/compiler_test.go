@@ -934,3 +934,10 @@ func TestPreparationFailureKeepsTimeoutAndCancellationCodes(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractExcludeSSIDsKeepsExactNames(t *testing.T) {
+	got := extractExcludeSSIDs([]any{" Home ", "Home", "", " Home ", 7})
+	if !reflect.DeepEqual(got, []string{" Home ", "Home"}) {
+		t.Fatalf("excluded SSIDs = %q", got)
+	}
+}

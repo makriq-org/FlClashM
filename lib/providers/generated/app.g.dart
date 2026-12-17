@@ -776,68 +776,6 @@ abstract class _$RunTime extends $Notifier<int?> {
   }
 }
 
-/// What the running Android service was started with: it builds the tunnel
-/// once, so a later change waits for a restart.
-
-@ProviderFor(RunningVpnOptions)
-final runningVpnOptionsProvider = RunningVpnOptionsProvider._();
-
-/// What the running Android service was started with: it builds the tunnel
-/// once, so a later change waits for a restart.
-final class RunningVpnOptionsProvider
-    extends $NotifierProvider<RunningVpnOptions, VpnOptions?> {
-  /// What the running Android service was started with: it builds the tunnel
-  /// once, so a later change waits for a restart.
-  RunningVpnOptionsProvider._()
-    : super(
-        from: null,
-        argument: null,
-        retry: null,
-        name: r'runningVpnOptionsProvider',
-        isAutoDispose: false,
-        dependencies: null,
-        $allTransitiveDependencies: null,
-      );
-
-  @override
-  String debugGetCreateSourceHash() => _$runningVpnOptionsHash();
-
-  @$internal
-  @override
-  RunningVpnOptions create() => RunningVpnOptions();
-
-  /// {@macro riverpod.override_with_value}
-  Override overrideWithValue(VpnOptions? value) {
-    return $ProviderOverride(
-      origin: this,
-      providerOverride: $SyncValueProvider<VpnOptions?>(value),
-    );
-  }
-}
-
-String _$runningVpnOptionsHash() => r'9025007c52157af09895d6e0b3ab3c1f0fa801ca';
-
-/// What the running Android service was started with: it builds the tunnel
-/// once, so a later change waits for a restart.
-
-abstract class _$RunningVpnOptions extends $Notifier<VpnOptions?> {
-  VpnOptions? build();
-  @$mustCallSuper
-  @override
-  WhenComplete runBuild() {
-    final ref = this.ref as $Ref<VpnOptions?, VpnOptions?>;
-    final element =
-        ref.element
-            as $ClassProviderElement<
-              AnyNotifier<VpnOptions?, VpnOptions?>,
-              VpnOptions?,
-              Object?,
-              Object?
-            >;
-    return element.handleCreate(ref, build);
-  }
-}
-
 /// False while the window is hidden or the Android activity is in the
 /// background; work that only feeds the UI waits for it to come back.
 

@@ -6,4 +6,3 @@ export 'locale_manager.dart';
 export 'status_manager.dart';
 export 'theme_manager.dart';
 export 'tile_manager.dart';
-export 'vpn_manager.dart';

@@ -311,18 +311,6 @@ class ProxiesAction extends _$ProxiesAction {
     if (!result.changed) {
       return;
     }
-    try {
-      if (ref.read(appSettingProvider).closeConnections) {
-        await _core.closeConnections();
-      } else {
-        await _core.resetConnections();
-      }
-    } catch (error) {
-      commonPrint.log(
-        'changeProxy($groupName -> $proxyName) connection reset failed: $error',
-        logLevel: coreFailureLogLevel(error),
-      );
-    }
   }
 
   Future<String> updateProvider(
