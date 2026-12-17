@@ -67,6 +67,8 @@ func selectionOnly(previous, next *RuntimePlan) bool {
 		}
 		delete(data, "selected-map")
 		delete(data, "closeConnectionsOnSelect")
+		delete(data, "excludeSSIDs")
+		delete(data, "suspendRules")
 		if raw, ok := data["coreState"]; ok {
 			var state map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &state); err != nil {
@@ -120,9 +122,13 @@ func (c *runtimeCoordinator) trySelection(e *execution, previous Document, next 
 		}
 	}
 	c.publishNodes()
-	if after.Close && !reflect.DeepEqual(before.Selected, after.Selected) {
+	if !reflect.DeepEqual(before.Selected, after.Selected) {
 		if commands, ok := c.engine.(EngineCommandAdapter); ok {
-			if err = commands.Command(e.ctx, EngineCommand{Method: "connections.close"}); err != nil {
+			method := "connections.reset"
+			if after.Close {
+				method = "connections.close"
+			}
+			if err = commands.Command(e.ctx, EngineCommand{Method: method}); err != nil {
 				return true, err
 			}
 		}
@@ -140,6 +146,8 @@ func liveSettingsOnly(previous, next *RuntimePlan) bool {
 		if json.Unmarshal(plan.Payload(), &payload) != nil {
 			return nil, false
 		}
+		delete(payload, "excludeSSIDs")
+		delete(payload, "suspendRules")
 		var state struct {
 			VPN struct {
 				SystemProxy bool `json:"systemProxy"`

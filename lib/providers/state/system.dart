@@ -28,12 +28,8 @@ setupPatch(Ref ref) {
     appendSystemDns: ref.watch(
       networkSettingProvider.select((state) => state.appendSystemDns),
     ),
-    // Android's VPN service takes it on its next start instead.
-    bypassPrivateRoute:
-        system.isDesktop &&
-        ref.watch(
-          networkSettingProvider.select((state) => state.bypassPrivateRoute),
-        ),
+    // Android's VPN service takes bypassPrivateRoute on start instead.
+    bypassPrivateRoute: false,
   );
 }
 
@@ -287,7 +283,5 @@ class AccessControlState extends _$AccessControlState
 
 @riverpod
 bool suspend(Ref ref) {
-  final currentSSID = ref.watch(currentSSIDProvider);
-  final excludeSSIDs = ref.watch(excludeSSIDsProvider);
-  return excludeSSIDs.contains(currentSSID);
+  return ref.watch(runtimeSuspendedProvider);
 }

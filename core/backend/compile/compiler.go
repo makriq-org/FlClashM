@@ -65,17 +65,24 @@ type Node struct {
 	Metadata map[string]string `json:"metadata"`
 }
 type Prepared struct {
-	ProfileID                string   `json:"profileId"`
-	Config                   Object   `json:"config"`
-	Selected                 Object   `json:"selected-map"`
-	TestURL                  string   `json:"test-url"`
-	Nodes                    []Node   `json:"nodes"`
-	CoreState                Object   `json:"coreState"`
-	Patch                    Object   `json:"patch"`
-	Diagnostics              []string `json:"diagnostics"`
-	ProfileAccessControl     Object   `json:"profileAccessControl,omitempty"`
-	CloseConnectionsOnSelect bool     `json:"closeConnectionsOnSelect"`
-	SecurityVersion          int      `json:"securityVersion"`
+	ProfileID                string        `json:"profileId"`
+	Config                   Object        `json:"config"`
+	Selected                 Object        `json:"selected-map"`
+	TestURL                  string        `json:"test-url"`
+	Nodes                    []Node        `json:"nodes"`
+	CoreState                Object        `json:"coreState"`
+	Patch                    Object        `json:"patch"`
+	Diagnostics              []string      `json:"diagnostics"`
+	ProfileAccessControl     Object        `json:"profileAccessControl,omitempty"`
+	CloseConnectionsOnSelect bool          `json:"closeConnectionsOnSelect"`
+	ExcludeSSIDs             []string      `json:"excludeSSIDs,omitempty"`
+	SuspendRules             []SuspendRule `json:"suspendRules,omitempty"`
+	SecurityVersion          int           `json:"securityVersion"`
+}
+
+type SuspendRule struct {
+	Transport string `json:"transport,omitempty"`
+	SSID      string `json:"ssid,omitempty"`
 }
 type Compiler struct {
 	CompileRuleSet   RuleSetCompiler
@@ -469,7 +476,64 @@ func (c *Compiler) prepare(ctx context.Context, input backend.Input) (Prepared, 
 	if value, ok := app["closeConnections"].(bool); ok {
 		closeOnSelect = value
 	}
-	return Prepared{ProfileID: profileID, Config: config, Selected: selected, TestURL: testURL, Nodes: nodes, CoreState: state, Patch: patch, Diagnostics: diagnostics, ProfileAccessControl: profileAccess, CloseConnectionsOnSelect: closeOnSelect, SecurityVersion: runtimeSecurityVersion}, nil
+	excludeSSIDs := extractExcludeSSIDs(settings["excludeSSIDs"])
+	suspendRules := extractSuspendRules(settings["networkRules"])
+	return Prepared{ProfileID: profileID, Config: config, Selected: selected, TestURL: testURL, Nodes: nodes, CoreState: state, Patch: patch, Diagnostics: diagnostics, ProfileAccessControl: profileAccess, CloseConnectionsOnSelect: closeOnSelect, ExcludeSSIDs: excludeSSIDs, SuspendRules: suspendRules, SecurityVersion: runtimeSecurityVersion}, nil
+}
+
+func extractSuspendRules(raw any) []SuspendRule {
+	values, ok := raw.([]any)
+	if !ok || len(values) == 0 {
+		return nil
+	}
+	out := make([]SuspendRule, 0, len(values))
+	for _, entry := range values {
+		item := object(entry)
+		if enabled, ok := item["enabled"].(bool); ok && !enabled {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(text(item["action"]))) != "suspend" {
+			continue
+		}
+		transport := strings.ToLower(strings.TrimSpace(text(item["transport"])))
+		ssid := text(item["ssid"])
+		if transport == "" {
+			if ssid != "" {
+				transport = "wifi"
+			} else {
+				transport = "any"
+			}
+		}
+		out = append(out, SuspendRule{Transport: transport, SSID: ssid})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func extractExcludeSSIDs(raw any) []string {
+	values, ok := raw.([]any)
+	if !ok || len(values) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(values))
+	for _, entry := range values {
+		ssid := text(entry)
+		if ssid == "" {
+			continue
+		}
+		if _, dup := seen[ssid]; dup {
+			continue
+		}
+		seen[ssid] = struct{}{}
+		out = append(out, ssid)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 func text(value any) string { v, _ := value.(string); return v }
 

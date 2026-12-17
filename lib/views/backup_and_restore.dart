@@ -71,12 +71,57 @@ class _BackupAndRestoreState extends ConsumerState<BackupAndRestore>
     );
   }
 
-  Future<void> _backup(BackupDelivery deliver) {
+  Future<String?> _askBackupPassword({
+    required bool forRestore,
+    bool invalid = false,
+  }) {
+    final l10n = context.appLocalizations;
+    return dialogs.showCommonDialog<String>(
+      child: InputDialog(
+        title: forRestore
+            ? (invalid
+                  ? l10n.backupPasswordInvalid
+                  : l10n.backupPasswordRequired)
+            : l10n.backupPasswordOptional,
+        value: '',
+        obscureText: true,
+        validator: forRestore
+            ? (value) => value == null || value.isEmpty
+                  ? l10n.emptyTip(l10n.password).trim()
+                  : null
+            : null,
+      ),
+    );
+  }
+
+  /// A mistyped export password would lock the archive for good.
+  Future<String?> _repeatBackupPassword(String password) {
+    final l10n = context.appLocalizations;
+    return dialogs.showCommonDialog<String>(
+      child: InputDialog(
+        title: l10n.backupPasswordRepeat,
+        value: '',
+        obscureText: true,
+        validator: (value) =>
+            value == password ? null : l10n.backupPasswordMismatch,
+      ),
+    );
+  }
+
+  Future<void> _backup(BackupDelivery deliver) async {
     final appLocalizations = context.appLocalizations;
+    final password = await _askBackupPassword(forRestore: false);
+    if (password == null || !mounted) return;
+    if (password.isNotEmpty &&
+        (await _repeatBackupPassword(password) == null || !mounted)) {
+      return;
+    }
     return _run(
       title: appLocalizations.backup,
       successMessage: appLocalizations.backupSuccess,
-      task: () => ref.read(backupActionProvider.notifier).backup(deliver),
+      task: () => ref
+          .read(backupActionProvider.notifier)
+          .backup(deliver, password: password.isEmpty ? null : password),
     );
   }
 
@@ -85,8 +130,14 @@ class _BackupAndRestoreState extends ConsumerState<BackupAndRestore>
     return _run(
       title: appLocalizations.restore,
       successMessage: appLocalizations.restoreSuccess,
-      task: () =>
-          ref.read(backupActionProvider.notifier).restore(option, fetch),
+      task: () => ref
+          .read(backupActionProvider.notifier)
+          .restore(
+            option,
+            fetch,
+            askPassword: ({bool invalid = false}) =>
+                _askBackupPassword(forRestore: true, invalid: invalid),
+          ),
     );
   }
 
