@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui' show Locale, Brightness, Size;
 
 import 'package:flclashx/common/common.dart';
+import 'package:flclashx/core/method.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/providers/core.dart';
@@ -137,7 +138,20 @@ class Providers extends _$Providers with AutoDisposeNotifierMixin {
   }
 
   Future<void> syncProviders() async {
-    value = await ref.read(coreHandlerProvider).getExternalProviders();
+    try {
+      final providers = await ref
+          .read(coreHandlerProvider)
+          .getExternalProviders();
+      if (!ref.mounted) {
+        return;
+      }
+      value = providers;
+    } catch (error) {
+      commonPrint.log(
+        'syncProviders error: $error',
+        logLevel: coreFailureLogLevel(error),
+      );
+    }
   }
 }
 
