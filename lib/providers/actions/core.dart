@@ -16,7 +16,10 @@ class CoreAction extends _$CoreAction {
       final res = await _core.init(version);
       commonPrint.log('init result: $res');
     } else {
-      await ref.read(proxiesActionProvider.notifier).updateGroups();
+      await Future.wait([
+        ref.read(proxiesActionProvider.notifier).updateGroups(),
+        ref.read(providersProvider.notifier).syncProviders(),
+      ]);
     }
     _core.setHostActive(ref.read(appVisibleProvider));
     try {

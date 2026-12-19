@@ -54,8 +54,8 @@ ActionResult {id?,method?,code,data}; /core.invokeMethod возвращает UT
 Read-only helpers: probe, outboundIp, serviceCheck, watchRoute(bool),
 getConnectionCount, getMemoryStats, encodeShareLinks, decodeShareLinks,
 validateProxies, validateFilters. watchRoute → {"core-epoch","picks-version",picks}.
-getProxies legacy map адаптируется в {proxies,all}; getConnections legacy
-{connections:[]} — в список. DNS и routeChanged events — upstream shapes.
+getProxies legacy map адаптируется в {proxies,all}; getConnections возвращает
+исходный snapshot {connections:[]}. DNS и routeChanged events — upstream shapes.
 
 Узлы в read-only getProxiesData дополнительно содержат optional `provider-name`.
 Go берёт его из применённого engine adapter; отсутствие поля означает узел

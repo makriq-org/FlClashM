@@ -1,11 +1,18 @@
 import 'dart:convert';
 
+import 'package:flclashx/common/common.dart';
 import 'package:flclashx/core/controller.dart';
+import 'package:flclashx/core/event.dart';
 import 'package:flclashx/enum/enum.dart';
+import 'package:flclashx/manager/core_manager.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/providers/providers.dart';
+import 'package:flclashx/views/dashboard/widgets/memory_info.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../helpers/test_app.dart';
 
 void main() {
   test('rule, global and direct modes project the right group visibility', () {
@@ -193,5 +200,169 @@ void main() {
       },
     });
     expect(ProxiesData.fromJson(response).all, ['proxies', 'all']);
+  });
+
+  test('providers sync loads external providers and ignores transport failures', () async {
+    var shouldFail = false;
+    final core = CoreController.scoped(
+      legacyInvoke: (method, data) async {
+        expect(method, 'getExternalProviders');
+        if (shouldFail) throw StateError('binder unavailable');
+        return jsonEncode([
+          {
+            'name': 'sub-a',
+            'type': 'Proxy',
+            'vehicle-type': 'HTTP',
+            'count': 12,
+            'path': '/providers/sub-a',
+            'update-at': '2026-12-18T10:00:00Z',
+          },
+        ]);
+      },
+    );
+    final container = ProviderContainer(
+      overrides: [coreHandlerProvider.overrideWithValue(core)],
+    );
+    addTearDown(container.dispose);
+
+    await container.read(providersProvider.notifier).syncProviders();
+    expect(container.read(providersProvider).map((p) => p.name), ['sub-a']);
+    expect(container.read(providersProvider).single.count, 12);
+
+    shouldFail = true;
+    await container.read(providersProvider.notifier).syncProviders();
+    expect(container.read(providersProvider).map((p) => p.name), ['sub-a']);
+  });
+
+  testWidgets('CoreManager handles loaded("all") and single-provider loaded events', (
+    tester,
+  ) async {
+    final calls = <(String, Object?)>[];
+    final core = CoreController.scoped(
+      legacyInvoke: (method, data) async {
+        calls.add((method, data));
+        if (method == 'getExternalProviders') {
+          return jsonEncode([
+            {
+              'name': 'sub-a',
+              'type': 'Proxy',
+              'vehicle-type': 'HTTP',
+              'count': 5,
+              'path': '/providers/sub-a',
+              'update-at': '2026-12-18T10:00:00Z',
+            },
+          ]);
+        }
+        if (method == 'getExternalProvider' && data == 'sub-a') {
+          return jsonEncode({
+            'name': 'sub-a',
+            'type': 'Proxy',
+            'vehicle-type': 'HTTP',
+            'count': 9,
+            'path': '/providers/sub-a',
+            'update-at': '2026-12-18T11:00:00Z',
+          });
+        }
+        if (method == 'getProxiesData') {
+          return {'all': <String>[], 'proxies': <String, dynamic>{}};
+        }
+        return true;
+      },
+    );
+    late ProviderContainer container;
+    await tester.pumpWidget(
+      TestApp(
+        wrapInProviderScope: true,
+        overrides: [
+          coreHandlerProvider.overrideWithValue(core),
+          appSettingProvider.overrideWithBuild(
+            (_, _) => const AppSettingProps(openLogs: false),
+          ),
+        ],
+        child: CoreManager(
+          child: Consumer(
+            builder: (context, ref, _) {
+              container = ProviderScope.containerOf(context);
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    coreEventManager.sendEvent(
+      const CoreEvent(type: CoreEventType.loaded, data: 'all'),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(container.read(providersProvider).single.count, 5);
+    expect(
+      calls.any((c) => c.$1 == 'getExternalProvider' && c.$2 == 'all'),
+      isFalse,
+    );
+
+    coreEventManager.sendEvent(
+      const CoreEvent(type: CoreEventType.loaded, data: 'sub-a'),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(container.read(providersProvider).single.count, 9);
+
+    // Cancel debounced updateGroups timer scheduled by onLoaded.
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('MemoryInfo treats remote core RSS as a separate process', (
+    tester,
+  ) async {
+    const coreRss = 40 * 1024 * 1024;
+    const coreHeap = 12 * 1024 * 1024;
+    const coreIdle = 4 * 1024 * 1024;
+    const coreStack = 1 * 1024 * 1024;
+    const coreOther = 3 * 1024 * 1024;
+    final core = CoreController.scoped(
+      legacyInvoke: (method, data) async {
+        expect(method, 'getMemoryStats');
+        return {
+          'rss': coreRss,
+          'heapInuse': coreHeap,
+          'heapIdle': coreIdle,
+          'stackInuse': coreStack,
+          'runtimeOther': coreOther,
+        };
+      },
+    );
+    await tester.pumpWidget(
+      TestApp(
+        wrapInProviderScope: true,
+        overrides: [
+          coreHandlerProvider.overrideWithValue(core),
+          coreStatusProvider.overrideWithBuild((_, _) => CoreStatus.connected),
+        ],
+        child: const SizedBox(width: 240, height: 140, child: MemoryInfo()),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byType(MemoryInfo));
+    await tester.pumpAndSettle();
+
+    // Separate :remote process: Core shows full RSS (40 MiB), not runtimeTotal
+    // (20 MiB), and the App section is not labeled as shared.
+    const runtimeTotal = coreHeap + coreIdle + coreStack + coreOther;
+    expect(find.text(coreRss.traffic.show), findsOneWidget);
+    expect(find.text(runtimeTotal.traffic.show), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(MemoryDetailSheet),
+        matching: find.text('App'),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }

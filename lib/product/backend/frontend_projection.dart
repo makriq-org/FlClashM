@@ -113,10 +113,12 @@ class FrontendProjection {
           );
       final instance = runtime['instanceId'] as String?;
       _hostVisibility.synchronize(instance, () async {
-        // A replacement service starts with presentation events disabled.
-        await c
-            .read(coreHandlerProvider)
-            .syncHostActive(c.read(appVisibleProvider));
+        // A replacement service starts with presentation events and logs disabled.
+        final core = c.read(coreHandlerProvider);
+        await core.syncHostActive(c.read(appVisibleProvider));
+        if (c.read(appSettingProvider).openLogs) {
+          core.startLog();
+        }
       });
       final changed = _watcher.observe(
         profileId: config.currentProfileId,
@@ -129,9 +131,17 @@ class FrontendProjection {
           c.read(requestsProvider.notifier).value = FixedList(
             maxRequestsLength,
           );
+          c.read(requestCountProvider.notifier).value = 0;
+          c.read(dnsQueriesProvider.notifier).value = FixedList(
+            maxDnsQueriesLength,
+          );
+          c.read(dnsQueryCountProvider.notifier).value = 0;
           c.read(logsProvider.notifier).value = FixedList(maxLogsLength);
         }
-        await c.read(proxiesActionProvider.notifier).updateGroups();
+        await Future.wait([
+          c.read(proxiesActionProvider.notifier).updateGroups(),
+          c.read(providersProvider.notifier).syncProviders(),
+        ]);
       }
     });
     _tail = run.then<void>((_) {}, onError: (Object _) {});
