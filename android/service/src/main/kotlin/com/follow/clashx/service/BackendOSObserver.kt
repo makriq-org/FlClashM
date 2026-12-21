@@ -32,6 +32,18 @@ internal object BackendOSObserver {
     private val wifiCallbackLock = Any()
     private val publishLock = Any()
     private val wifiInfoByNetwork = ConcurrentHashMap<Network, WifiInfo>()
+    private var lastNetworkSnapshot: PublishedNetwork? = null
+    private var lastScreenSnapshot: Pair<Boolean, Boolean>? = null
+
+    private data class PublishedNetwork(
+        val available: Boolean,
+        val validated: Boolean,
+        val dns: List<String>,
+        val scope: String,
+        val transport: String,
+        val ssid: String,
+        val handle: Long?,
+    )
     @Volatile
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private val context get() = GlobalState.application
@@ -50,15 +62,15 @@ internal object BackendOSObserver {
             if (Build.VERSION.SDK_INT >= 33) addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
         }
         context.registerReceiverCompat(screenReceiver, filter)
-        publishNetwork()
-        screen()
+        publishNetwork(force = true)
+        screen(force = true)
     }
 
     /** Re-checks Wi-Fi SSID callback registration (e.g. after location permission grant) and publishes fresh state. */
     fun refreshNetwork() {
         if (!installed.get()) return
         ensureWifiCallback()
-        publishNetwork()
+        publishNetwork(force = true)
     }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -89,10 +101,14 @@ internal object BackendOSObserver {
             val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
                     val info = capabilities.transportInfo as? WifiInfo
-                    if (info == null) {
+                    val prev = if (info == null) {
                         wifiInfoByNetwork.remove(network)
                     } else {
-                        wifiInfoByNetwork[network] = info
+                        wifiInfoByNetwork.put(network, info)
+                    }
+                    // Ignore pure RSSI / link-speed updates where SSID did not change.
+                    if (normalizeSsid(prev?.ssid) == normalizeSsid(info?.ssid)) {
+                        return
                     }
                     publishNetwork()
                 }
@@ -138,29 +154,51 @@ internal object BackendOSObserver {
      * event with the highest seq, so the snapshot is taken under the same lock
      * as its seq: a later seq never carries an older observation.
      */
-    private fun publishNetwork() {
+    private fun publishNetwork(force: Boolean = false) {
         val event = synchronized(publishLock) {
-            val networks = connectivity.allNetworks.mapNotNull { connectivity.getNetworkCapabilities(it) }
-                .filter { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) }
-            val physical = PhysicalNetworkScope.observe(context)
+            val net = PhysicalNetworkScope.observeSnapshot(context)
+            val physical = net.observation
+            val dns = SystemDnsReader.sanitize(net.dnsServers)
+            val ssid = currentSsid(physical)
+            val current = PublishedNetwork(
+                available = net.available,
+                validated = net.validated,
+                dns = dns,
+                scope = physical.scope,
+                transport = physical.transport,
+                ssid = ssid,
+                handle = physical.handle,
+            )
+            if (!force && current == lastNetworkSnapshot) {
+                return
+            }
+            lastNetworkSnapshot = current
             JSONObject().put("kind", "network")
-                .put("available", networks.isNotEmpty())
-                .put("validated", networks.any { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) })
-                .put("dns", JSONArray(SystemDnsReader.read()))
-                .put("scope", physical.scope)
-                .put("transport", physical.transport)
-                .put("ssid", currentSsid(physical))
-                .put("networkHandle", physical.handle)
+                .put("available", current.available)
+                .put("validated", current.validated)
+                .put("dns", JSONArray(current.dns))
+                .put("scope", current.scope)
+                .put("transport", current.transport)
+                .put("ssid", current.ssid)
+                .put("networkHandle", current.handle)
                 .put("seq", sequence.incrementAndGet())
         }
         emit(event)
     }
-    private fun screen() {
+    private fun screen(force: Boolean = false) {
         val power = context.getSystemService(PowerManager::class.java)
+        val screenOn = power.isInteractive
         val dozing = power.isDeviceIdleMode || (Build.VERSION.SDK_INT >= 33 && power.isDeviceLightIdleMode)
-        emit(JSONObject().put("kind", "screen").put("seq", sequence.incrementAndGet())
-            .put("screenOn", power.isInteractive).put("dozing", dozing))
+        val event = synchronized(publishLock) {
+            val state = screenOn to dozing
+            if (!force && state == lastScreenSnapshot) {
+                return
+            }
+            lastScreenSnapshot = state
+            JSONObject().put("kind", "screen").put("seq", sequence.incrementAndGet())
+                .put("screenOn", screenOn).put("dozing", dozing)
+        }
+        emit(event)
     }
     fun service(kind: String) {
         emit(JSONObject().put("kind", kind).put("seq", sequence.incrementAndGet()))
