@@ -63,6 +63,8 @@ class _DnsQueriesViewState extends ConsumerState<DnsQueriesView>
   late final _physics = FollowEndScrollPhysics(
     isFollowing: () => _listController.value.autoScrollToEnd,
   );
+  var _pageActive = true;
+  var _pendingUpdate = false;
 
   @override
   void initState() {
@@ -80,7 +82,26 @@ class _DnsQueriesViewState extends ConsumerState<DnsQueriesView>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final active =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_pageActive == active) return;
+    _pageActive = active;
+    if (!active) {
+      throttler.cancel((FunctionTag.dnsQueries, this));
+    } else if (_pendingUpdate) {
+      _pendingUpdate = false;
+      updateWhenRouteSettled(
+        () => _listController.setDnsQueries(ref.read(dnsQueriesProvider).list),
+      );
+    }
+  }
+
+  @override
   void dispose() {
+    throttler.cancel((FunctionTag.dnsQueries, this));
     _listController.dispose();
     if (widget.scrollController == null) {
       _scrollController.dispose();
@@ -89,8 +110,12 @@ class _DnsQueriesViewState extends ConsumerState<DnsQueriesView>
   }
 
   void _updateDnsQueriesThrottler() {
+    if (!_pageActive) {
+      _pendingUpdate = true;
+      return;
+    }
     throttler.call((FunctionTag.dnsQueries, this), () {
-      if (!mounted) {
+      if (!mounted || !_pageActive) {
         return;
       }
       updateWhenRouteSettled(
@@ -179,7 +204,7 @@ class _DnsQueriesViewState extends ConsumerState<DnsQueriesView>
                     },
                     child: SuperListView.separated(
                       reverse: true,
-                      shrinkWrap: true,
+                      shrinkWrap: dnsQueries.length < 30,
                       physics: _physics,
                       controller: _scrollController,
                       padding: EdgeInsets.only(
