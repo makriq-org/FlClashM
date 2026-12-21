@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"core/backend"
 	"core/backend/authoring"
 	"core/backend/profiles"
 )
@@ -16,33 +17,47 @@ import (
 // Presentation is a read-only projection for native notifications, tiles and
 // widgets. Reading it never starts, repairs or changes a runtime.
 type Presentation struct {
-	RequiresVPN       bool   `json:"requiresVpn"`
-	HasActiveProfile  bool   `json:"hasActiveProfile"`
-	Mode              string `json:"mode"`
-	GlobalModeEnabled bool   `json:"globalModeEnabled"`
-	NotificationTitle string `json:"notificationTitle"`
-	AppliedGeneration uint64 `json:"appliedGeneration"`
+	RequiresVPN       bool              `json:"requiresVpn"`
+	HasActiveProfile  bool              `json:"hasActiveProfile"`
+	Mode              string            `json:"mode"`
+	GlobalModeEnabled bool              `json:"globalModeEnabled"`
+	NotificationTitle string            `json:"notificationTitle"`
+	AppliedGeneration uint64            `json:"appliedGeneration"`
+	ThemeMode         string            `json:"themeMode,omitempty"`
+	PureBlack         bool              `json:"pureBlack,omitempty"`
+	Runtime           *backend.Snapshot `json:"runtime,omitempty"`
 }
 
 func (a *App) Presentation() Presentation {
-	catalog := a.profiles.Snapshot()
 	var selected string
-	_ = json.Unmarshal(catalog.Settings["currentProfileId"], &selected)
-	value := Presentation{RequiresVPN: a.requiresVPN(), Mode: "rule", GlobalModeEnabled: true, NotificationTitle: "FlClashM", AppliedGeneration: a.runtime.Snapshot().AppliedGeneration}
+	_ = json.Unmarshal(a.profiles.Setting("currentProfileId"), &selected)
+	rt := a.runtime.Snapshot()
+	var theme struct {
+		ThemeMode string `json:"themeMode"`
+		PureBlack bool   `json:"pureBlack"`
+	}
+	_ = json.Unmarshal(a.profiles.Setting("themeProps"), &theme)
+	value := Presentation{
+		RequiresVPN:       a.requiresVPN(),
+		Mode:              "rule",
+		GlobalModeEnabled: true,
+		NotificationTitle: "FlClashM",
+		AppliedGeneration: rt.AppliedGeneration,
+		ThemeMode:         theme.ThemeMode,
+		PureBlack:         theme.PureBlack,
+		Runtime:           &rt,
+	}
 	var metadata profiles.Object
-	for _, record := range catalog.Profiles {
-		var id string
-		_ = json.Unmarshal(record.Metadata["id"], &id)
-		if id == selected {
+	if selected != "" {
+		if record, err := a.profiles.Metadata(selected); err == nil {
 			value.HasActiveProfile = true
 			metadata = record.Metadata
-			break
 		}
 	}
 	var patch struct {
 		Mode string `json:"mode"`
 	}
-	_ = json.Unmarshal(catalog.Settings["patchClashConfig"], &patch)
+	_ = json.Unmarshal(a.profiles.Setting("patchClashConfig"), &patch)
 	if patch.Mode != "" {
 		value.Mode = patch.Mode
 	}
@@ -53,7 +68,6 @@ func (a *App) Presentation() Presentation {
 		value.Mode = "rule"
 	}
 	a.presentationMu.Lock()
-	defer a.presentationMu.Unlock()
 	if a.presentationGeneration != value.AppliedGeneration {
 		plan, input, err := a.runtime.Applied()
 		if err == nil && plan != nil {
@@ -108,25 +122,36 @@ func (a *App) Presentation() Presentation {
 			}
 		}
 	}
-	if a.presentationGeneration != 0 {
-		value.NotificationTitle = a.presentationTitle
-		if a.presentationMode != "" {
-			value.Mode = a.presentationMode
+	hasPresentation := a.presentationGeneration != 0
+	title := a.presentationTitle
+	mode := a.presentationMode
+	groups := append([]string(nil), a.presentationGroups...)
+	savedSelected := a.presentationSelected
+	globalRule := a.presentationGlobalRule
+	a.presentationMu.Unlock()
+
+	if hasPresentation {
+		value.NotificationTitle = title
+		if mode != "" {
+			value.Mode = mode
 		}
 		actual := map[string]string{}
-		if a.inspection != nil {
+		if a.inspection != nil && !strings.EqualFold(value.Mode, "direct") {
 			ctx, cancel := context.WithTimeout(a.ctx, time.Second)
-			graph, err := a.inspection.RoutingGraph(ctx)
-			cancel()
-			if err == nil {
-				for _, group := range a.presentationGroups {
+			if fast, ok := a.inspection.(backend.GroupSelectionsInspector); ok {
+				if live, err := fast.GroupSelections(ctx, groups); err == nil {
+					actual = live
+				}
+			} else if graph, err := a.inspection.RoutingGraph(ctx); err == nil {
+				for _, group := range groups {
 					if g, ok := graph.Groups[group]; ok && g.Now != "" {
 						actual[group] = g.Now
 					}
 				}
 			}
+			cancel()
 		}
-		for _, group := range a.presentationGroups {
+		for _, group := range groups {
 			// A retained GLOBAL selection is relevant only in global mode or
 			// when applied rules route to it. Direct mode has no proxy node.
 			switch strings.ToLower(value.Mode) {
@@ -137,20 +162,20 @@ func (a *App) Presentation() Presentation {
 					continue
 				}
 			default:
-				if group == "GLOBAL" && !a.presentationGlobalRule {
+				if group == "GLOBAL" && !globalRule {
 					continue
 				}
 			}
 			name := actual[group]
 			if name == "" {
-				name = a.presentationSelected[group]
+				name = savedSelected[group]
 			}
 			seen := map[string]bool{}
 			for name != "" && !seen[name] {
 				seen[name] = true
 				next := actual[name]
 				if next == "" {
-					next = a.presentationSelected[name]
+					next = savedSelected[name]
 				}
 				if next == "" {
 					break
@@ -195,7 +220,7 @@ func (a *App) requiresVPN() bool {
 	var props struct {
 		Enable *bool `json:"enable"`
 	}
-	_ = json.Unmarshal(a.profiles.Snapshot().Settings["vpnProps"], &props)
+	_ = json.Unmarshal(a.profiles.Setting("vpnProps"), &props)
 	return props.Enable == nil || *props.Enable
 }
 

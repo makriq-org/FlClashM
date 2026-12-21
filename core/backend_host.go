@@ -248,7 +248,7 @@ func openApplicationBackend(options backendHostOptions) error {
 			var ok bool
 			return platformBroker.Call(ctx, "network.refresh", nil, &ok)
 		},
-		Directory:            filepath.Join(options.Home, "backend"), LegacySettings: options.Legacy, LegacyRunning: options.LegacyRunning, LegacyTimeZone: options.TimeZone, LegacyUTCOffset: options.UTCOffset,
+		Directory: filepath.Join(options.Home, "backend"), LegacySettings: options.Legacy, LegacyRunning: options.LegacyRunning, LegacyTimeZone: options.TimeZone, LegacyUTCOffset: options.UTCOffset,
 		Compiler: compiler, ValidateSource: func(ctx context.Context, source string) error {
 			// Validation uses exactly the normal preparation pipeline, without
 			// installing a plan or starting a process.
@@ -854,6 +854,34 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 	return graph, nil
 }
 
+func (backendInspection) GroupSelections(ctx context.Context, names []string) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for !runLock.TryLock() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer runLock.Unlock()
+	proxies := tunnel.Proxies()
+	out := make(map[string]string, len(names))
+	for _, name := range names {
+		p, ok := proxies[name]
+		if !ok {
+			continue
+		}
+		if group, ok := p.Adapter().(outboundgroup.ProxyGroup); ok {
+			if now := group.Now(); now != "" {
+				out[name] = now
+			}
+		}
+	}
+	return out, nil
+}
+
 func (backendInspection) Connections(ctx context.Context) ([][]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1039,7 +1067,7 @@ func readBackendProxyPins(ctx context.Context) (map[string]string, error) {
 	runLock.Lock()
 	defer runLock.Unlock()
 	result := map[string]string{}
-	for name, proxy := range proxiesWithProviders() {
+	for name, proxy := range tunnel.Proxies() {
 		if proxy.Type() != constant.Fallback {
 			continue
 		}

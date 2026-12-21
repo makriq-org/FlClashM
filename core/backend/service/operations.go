@@ -54,6 +54,7 @@ type operationStore struct {
 	path     string
 	document appDocument
 	running  map[string]*operation
+	lastInfo os.FileInfo
 }
 
 func openOperations(directory string, legacyResume bool, zone string, offset int) (*operationStore, error) {
@@ -114,14 +115,28 @@ func readBounded(name string, limit int64) ([]byte, error) {
 	}
 	return raw, err
 }
+func (s *operationStore) unchangedOnDisk() bool {
+	if s.lastInfo == nil {
+		return false
+	}
+	info, err := os.Stat(s.path)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(s.lastInfo, info) &&
+		info.Size() == s.lastInfo.Size() &&
+		info.ModTime().Equal(s.lastInfo.ModTime())
+}
 func (s *operationStore) saveLocked(next appDocument) error {
-	if raw, err := readBounded(s.path, maxLedgerBytes); err == nil {
-		var current appDocument
-		if err = decodeDocument(raw, &current); err != nil {
+	if !s.unchangedOnDisk() {
+		if raw, err := readBounded(s.path, maxLedgerBytes); err == nil {
+			var current appDocument
+			if err = decodeDocument(raw, &current); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
 	raw, err := json.Marshal(next)
 	if err != nil {
@@ -150,6 +165,11 @@ func (s *operationStore) saveLocked(next appDocument) error {
 	}
 	if err != nil {
 		return err
+	}
+	if info, statErr := os.Stat(s.path); statErr == nil {
+		s.lastInfo = info
+	} else {
+		s.lastInfo = nil
 	}
 	// After the rename the new journal is what every later read observes;
 	// memory must follow it even if the directory flush fails (the next save
