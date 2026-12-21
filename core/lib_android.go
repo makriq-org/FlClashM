@@ -34,13 +34,20 @@ type TunHandler struct {
 	listener *sing_tun.Listener
 	callback unsafe.Pointer
 
-	// limit guards handleProtect/handleResolveProcess; ownerLimit is separate
-	// so bursts of connection-owner lookups can never starve VpnService.protect.
-	limit      *semaphore.Weighted
-	ownerLimit *semaphore.Weighted
-	packets    *isolation.PacketQueue
-	closed     atomic.Bool
+	// Separate semaphores ensure slow process/owner lookups can never starve
+	// VpnService.protect for new outbound sockets.
+	protectLimit *semaphore.Weighted
+	processLimit *semaphore.Weighted
+	ownerLimit   *semaphore.Weighted
+	packets      *isolation.PacketQueue
+	closed       atomic.Bool
 }
+
+const (
+	tunProtectSlots = 8
+	tunProcessSlots = 4
+	tunOwnerSlots   = 4
+)
 
 func (t *TunHandler) close() {
 	t.closed.Store(true)
@@ -56,15 +63,19 @@ func (t *TunHandler) close() {
 	// use-after-free on an in-flight JNI call.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	drainedLimit := t.limit.Acquire(ctx, 4) == nil
-	if drainedLimit {
-		defer t.limit.Release(4)
+	drainedProtect := t.protectLimit == nil || t.protectLimit.Acquire(ctx, tunProtectSlots) == nil
+	if drainedProtect && t.protectLimit != nil {
+		defer t.protectLimit.Release(tunProtectSlots)
 	}
-	drainedOwner := t.ownerLimit == nil || t.ownerLimit.Acquire(ctx, 4) == nil
+	drainedProcess := t.processLimit == nil || t.processLimit.Acquire(ctx, tunProcessSlots) == nil
+	if drainedProcess && t.processLimit != nil {
+		defer t.processLimit.Release(tunProcessSlots)
+	}
+	drainedOwner := t.ownerLimit == nil || t.ownerLimit.Acquire(ctx, tunOwnerSlots) == nil
 	if drainedOwner && t.ownerLimit != nil {
-		defer t.ownerLimit.Release(4)
+		defer t.ownerLimit.Release(tunOwnerSlots)
 	}
-	drained := drainedLimit && drainedOwner
+	drained := drainedProtect && drainedProcess && drainedOwner
 	if !drained {
 		log.Warnln("TunHandler.close: drain timed out, leaking callback global ref to avoid use-after-free")
 	}
@@ -91,8 +102,8 @@ func (t *TunHandler) close() {
 }
 
 func (t *TunHandler) handleProtect(fd int) bool {
-	_ = t.limit.Acquire(context.Background(), 1)
-	defer t.limit.Release(1)
+	_ = t.protectLimit.Acquire(context.Background(), 1)
+	defer t.protectLimit.Release(1)
 
 	if t.closed.Load() {
 		return false
@@ -103,8 +114,8 @@ func (t *TunHandler) handleProtect(fd int) bool {
 }
 
 func (t *TunHandler) handleResolveProcess(source, target net.Addr) string {
-	_ = t.limit.Acquire(context.Background(), 1)
-	defer t.limit.Release(1)
+	_ = t.processLimit.Acquire(context.Background(), 1)
+	defer t.processLimit.Release(1)
 
 	if t.closed.Load() {
 		return ""
@@ -247,10 +258,11 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 	tunHandler = nil
 	if fd != 0 {
 		tunHandler = &TunHandler{
-			callback:   callback,
-			limit:      semaphore.NewWeighted(4),
-			ownerLimit: semaphore.NewWeighted(4),
-			packets:    isolation.NewPacketQueue(),
+			callback:     callback,
+			protectLimit: semaphore.NewWeighted(tunProtectSlots),
+			processLimit: semaphore.NewWeighted(tunProcessSlots),
+			ownerLimit:   semaphore.NewWeighted(tunOwnerSlots),
+			packets:      isolation.NewPacketQueue(),
 		}
 		// Android routes already exist: publish protection before waiting for
 		// config or draining the previous JNI callback generation.
@@ -388,8 +400,8 @@ func removeTunHook() {
 }
 
 func handleGetAndroidVpnOptions() string {
-	runLock.Lock()
-	defer runLock.Unlock()
+	runLock.RLock()
+	defer runLock.RUnlock()
 	if currentConfig == nil {
 		return ""
 	}
@@ -453,8 +465,8 @@ func normalizeSystemDNSServers(dnsServers []string) []string {
 }
 
 func handleGetCurrentProfileName() string {
-	runLock.Lock()
-	defer runLock.Unlock()
+	runLock.RLock()
+	defer runLock.RUnlock()
 	if state.CurrentState == nil {
 		return ""
 	}

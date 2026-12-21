@@ -191,7 +191,7 @@ func Open(options Options) (*App, error) {
 	if options.ReadProxyPins != nil {
 		app.workers.Go(func() { app.watchProxyPins(options.ReadProxyPins) })
 	}
-	runtimeEvents, detach := runtime.Subscribe(1)
+	runtimeEvents, detach := runtime.Subscribe(32)
 	app.workers.Go(func() {
 		defer detach()
 		var retainedGeneration uint64

@@ -269,7 +269,7 @@ func openApplicationBackend(options backendHostOptions) error {
 	}
 	applicationBackend = app
 	backendNodeCompiler.Store(nodeCompiler)
-	_, events, _ := app.Subscribe(1)
+	_, events, _ := app.Subscribe(32)
 	go func() {
 		for event := range events {
 			sendMessage(Message{Type: "backend", Data: event})
@@ -705,14 +705,14 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 	if err := ctx.Err(); err != nil {
 		return backend.RoutingGraph{}, err
 	}
-	for !runLock.TryLock() {
+	for !runLock.TryRLock() {
 		select {
 		case <-ctx.Done():
 			return backend.RoutingGraph{}, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	defer runLock.Unlock()
+	defer runLock.RUnlock()
 
 	mode := strings.ToLower(tunnel.Mode().String())
 	graph := backend.RoutingGraph{
@@ -858,14 +858,14 @@ func (backendInspection) GroupSelections(ctx context.Context, names []string) (m
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for !runLock.TryLock() {
+	for !runLock.TryRLock() {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	defer runLock.Unlock()
+	defer runLock.RUnlock()
 	proxies := tunnel.Proxies()
 	out := make(map[string]string, len(names))
 	for _, name := range names {
@@ -895,9 +895,9 @@ func (backendInspection) Connections(ctx context.Context) ([][]string, error) {
 }
 
 func (backendInspection) ProbeProxy(ctx context.Context, name string, probe backend.GroupProbe) (bool, error) {
-	runLock.Lock()
+	runLock.RLock()
 	p := proxiesWithProviders()[name]
-	runLock.Unlock()
+	runLock.RUnlock()
 	if p == nil {
 		return false, errors.New("unknown proxy")
 	}
@@ -914,7 +914,7 @@ func (backendInspection) RefreshFallbackGroups(ctx context.Context, names []stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for !runLock.TryLock() {
+	for !runLock.TryRLock() {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -940,7 +940,7 @@ func (backendInspection) RefreshFallbackGroups(ctx context.Context, names []stri
 			}
 		}
 	}
-	runLock.Unlock()
+	runLock.RUnlock()
 	for _, provider := range providers {
 		go func(pd cp.ProxyProvider) {
 			pd.HealthCheck()
@@ -1064,8 +1064,8 @@ func readBackendProxyPins(ctx context.Context) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	runLock.Lock()
-	defer runLock.Unlock()
+	runLock.RLock()
+	defer runLock.RUnlock()
 	result := map[string]string{}
 	for name, proxy := range tunnel.Proxies() {
 		if proxy.Type() != constant.Fallback {

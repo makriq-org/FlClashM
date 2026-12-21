@@ -58,6 +58,7 @@ static void dispatch_event(event_listener_func fn, void *listener, const char *d
 import "C"
 import (
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -72,8 +73,9 @@ var (
 		eventListenerFunc  C.event_listener_func
 	}
 
-	eventListenerMu sync.Mutex
-	eventListener   unsafe.Pointer
+	eventListenerMu  sync.Mutex
+	eventListener    unsafe.Pointer
+	eventListenerSet atomic.Bool
 )
 
 func Protect(callback unsafe.Pointer, fd int) {
@@ -192,9 +194,7 @@ func registerCallbacks(
 // hasEventListener lets sendMessage skip the JSON marshal entirely when nobody
 // is attached (emitEvent would drop the payload after the fact anyway).
 func hasEventListener() bool {
-	eventListenerMu.Lock()
-	defer eventListenerMu.Unlock()
-	return eventListener != nil
+	return eventListenerSet.Load()
 }
 
 //export setEventListener
@@ -204,6 +204,7 @@ func setEventListener(listener unsafe.Pointer) {
 	eventListenerMu.Lock()
 	prev := eventListener
 	eventListener = listener
+	eventListenerSet.Store(listener != nil)
 	if prev != nil {
 		releaseObject(prev)
 	}
