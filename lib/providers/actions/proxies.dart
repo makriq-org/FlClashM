@@ -44,11 +44,19 @@ class ProxiesAction extends _$ProxiesAction {
 
   Timer? _delayFlushTimer;
 
+  final Map<String, Timer> _uiMetaTimers = {};
+
   final Map<(String?, String), String> _pendingSelectedRollback = {};
 
   @override
   void build() {
-    ref.onDispose(() => _delayFlushTimer?.cancel());
+    ref.onDispose(() {
+      _delayFlushTimer?.cancel();
+      for (final timer in _uiMetaTimers.values) {
+        timer.cancel();
+      }
+      _uiMetaTimers.clear();
+    });
     ref.listen(externalNodesProvider, (previous, next) {
       if (previous == null) return;
       if (previous.scope != next.scope) cancelDelayTests();
@@ -232,20 +240,60 @@ class ProxiesAction extends _$ProxiesAction {
     }
   }
 
+  void _scheduleUiMetaPersist(
+    String key,
+    String profileId,
+    Map<String, dynamic> patch,
+  ) {
+    _uiMetaTimers[key]?.cancel();
+    _uiMetaTimers[key] = Timer(const Duration(milliseconds: 350), () {
+      _uiMetaTimers.remove(key);
+      unawaited(
+        backendClient
+            .command(BackendApiMethod.profilePut, {
+              'metadata': {'id': profileId, ...patch},
+            })
+            .catchError((Object error) {
+              commonPrint.log(
+                'profile ui metadata sync failed: $error',
+                logLevel: coreFailureLogLevel(error),
+              );
+              return const <String, dynamic>{};
+            }),
+      );
+    });
+  }
+
   void updateCurrentGroupName(String groupName) {
     final profile = ref.read(currentProfileProvider);
     if (profile == null || profile.currentGroupName == groupName) return;
     ref
         .read(profilesProvider.notifier)
-        .put(profile.copyWith(currentGroupName: groupName));
+        .updateLocal(
+          profile.id,
+          (current) => current.copyWith(currentGroupName: groupName),
+        );
+    _scheduleUiMetaPersist('group:${profile.id}', profile.id, {
+      'currentGroupName': groupName,
+    });
   }
 
   void updateCurrentUnfoldSet(Set<String> value) {
     final currentProfile = ref.read(currentProfileProvider);
-    if (currentProfile == null) return;
+    if (currentProfile == null ||
+        (currentProfile.unfoldSet.length == value.length &&
+            currentProfile.unfoldSet.containsAll(value))) {
+      return;
+    }
     ref
         .read(profilesProvider.notifier)
-        .put(currentProfile.copyWith(unfoldSet: value));
+        .updateLocal(
+          currentProfile.id,
+          (current) => current.copyWith(unfoldSet: value),
+        );
+    _scheduleUiMetaPersist('unfold:${currentProfile.id}', currentProfile.id, {
+      'unfoldSet': value.toList(),
+    });
   }
 
   void setShownGroupsUnfolded(bool unfold) {

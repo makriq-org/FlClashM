@@ -5,7 +5,7 @@ import 'backend.dart';
 
 /// Schema bridge; unknown fork and future keys remain in Go untouched.
 Map<String, dynamic> frontendSettings(Map<String, dynamic> input) {
-  final json = Map<String, dynamic>.from(jsonDecode(jsonEncode(input)) as Map);
+  final json = _cloneMap(input);
   const aliases = {
     'appSetting': 'appSettingProps',
     'proxiesStyle': 'proxiesStyleProps',
@@ -29,6 +29,17 @@ Map<String, dynamic> frontendSettings(Map<String, dynamic> input) {
   return json;
 }
 
+Map<String, dynamic> _cloneMap(Map<dynamic, dynamic> value) => {
+  for (final entry in value.entries)
+    entry.key as String: _cloneValue(entry.value),
+};
+
+dynamic _cloneValue(dynamic value) => switch (value) {
+  Map() => _cloneMap(value),
+  List() => [for (final item in value) _cloneValue(item)],
+  _ => value,
+};
+
 Map<String, dynamic> backendSettings(Config config) {
   final json = Map<String, dynamic>.from(jsonDecode(jsonEncode(config)) as Map);
   const aliases = {
@@ -49,6 +60,22 @@ Map<String, dynamic> backendSettings(Config config) {
   final vpn = json['vpnProps'];
   if (vpn is Map) vpn['accessControl'] = vpn.remove('accessControlProps');
   return json;
+}
+
+/// Runtime notifications do not change settings. Invalidate on both source
+/// revision and catalog revision, since a replacement can reuse revisions.
+class FrontendConfigCache {
+  (int, int)? _revision;
+  late Config _config;
+
+  Config read(BackendClient client) {
+    final revision = (client.sourceRevision, client.catalogRevision);
+    if (_revision != revision) {
+      _config = Config.fromJson(frontendSettings(client.sourceSettings));
+      _revision = revision;
+    }
+    return _config;
+  }
 }
 
 class FrontendSettings {
@@ -118,7 +145,7 @@ class FrontendSettings {
     Map<String, dynamic> after,
   ) => {
     for (final e in after.entries)
-      if (jsonEncode(before[e.key]) != jsonEncode(e.value))
+      if (!_jsonEquals(before[e.key], e.value))
         e.key:
             _objects.contains(e.key) && before[e.key] is Map && e.value is Map
             ? _diff(
@@ -127,6 +154,27 @@ class FrontendSettings {
               )
             : e.value,
   };
+
+  static bool _jsonEquals(dynamic a, dynamic b) {
+    if (identical(a, b)) return true;
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final entry in a.entries) {
+        if (!b.containsKey(entry.key) || !_jsonEquals(entry.value, b[entry.key])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_jsonEquals(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    return a == b;
+  }
 }
 
 final frontendSettingsStore = FrontendSettings();

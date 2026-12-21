@@ -13,13 +13,17 @@ import 'frontend_settings.dart';
 
 class FrontendProjection {
   ProviderContainer? _container;
-  StreamSubscription<Map<String, dynamic>>? _events;
+  StreamSubscription<void>? _events;
   Future<void> _tail = Future.value();
   Timer? _ticker;
+  var _configs = FrontendConfigCache();
+  Config? _presentedConfig;
   var _hostVisibility = HostVisibilityProjection();
   final _watcher = ProjectionWatcher();
   void attach(ProviderContainer container) {
     _container = container;
+    _configs = FrontendConfigCache();
+    _presentedConfig = null;
     _hostVisibility.dispose();
     _hostVisibility = HostVisibilityProjection(
       onError: (error) => commonPrint.log('Backend visibility: $error'),
@@ -30,7 +34,7 @@ class FrontendProjection {
       }),
     );
     unawaited(_events?.cancel());
-    _events = backendClient.changes.listen((_) {
+    _events = backendClient.changeNotifications.listen((_) {
       unawaited(
         refresh().catchError((Object error) {
           commonPrint.log('Backend projection: $error');
@@ -39,13 +43,22 @@ class FrontendProjection {
     });
     _ticker?.cancel();
     // Presentation clock only; never schedules subscription/runtime work.
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _runtime());
+    _ticker = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _runtime(periodic: true),
+    );
   }
 
-  void _runtime() {
+  /// Called when the app returns to the foreground so runtime duration and
+  /// traffic resume immediately without waiting for the next timer tick.
+  void syncRuntime() => _runtime();
+
+  void _runtime({bool periodic = false}) {
     final c = _container;
     if (c == null) return;
-    final runtime = backendClient.snapshot['runtime'] as Map? ?? {};
+    final visible = c.read(appVisibleProvider);
+    if (periodic && !visible) return;
+    final runtime = backendClient.runtime;
     final running = runtime['appliedRunning'] == true;
     final desiredRunning = runtime['desiredRunning'] == true;
     final suspended = runtime['suspended'] == true;
@@ -69,7 +82,10 @@ class FrontendProjection {
               : DateTime.now().difference(started).inMilliseconds)
         : null;
     c.read(coreStatusProvider.notifier).value = CoreStatus.connected;
-    if (running && !suspended && c.read(appVisibleProvider)) {
+    if (running &&
+        !suspended &&
+        visible &&
+        c.read(currentPageLabelProvider) == PageLabel.dashboard) {
       unawaited(c.read(commonActionProvider.notifier).updateTraffic());
     }
   }
@@ -79,14 +95,14 @@ class FrontendProjection {
       final c = _container;
       if (c == null) return;
       await database.refreshFromGo(ifChanged: true);
-      final config = Config.fromJson(
-        frontendSettings(backendClient.sourceSettings),
-      );
+      final config = _configs.read(backendClient);
       frontendSettingsStore.projecting = true;
       try {
-        if (!frontendSettingsStore.pending) {
+        if (!frontendSettingsStore.pending &&
+            (_presentedConfig != config || c.read(configProvider) != config)) {
           frontendSettingsStore.project(config);
           writeConfig(c, config);
+          _presentedConfig = config;
         }
         _runtime();
       } finally {
@@ -94,21 +110,18 @@ class FrontendProjection {
       }
       c
           .read(networkRulesProvider.notifier)
-          .project(backendClient.sourceSettings['networkRules']);
-      final appliedConfig = backendClient.runtimeView['config'];
-      final mixedPort = appliedConfig is Map
-          ? appliedConfig['mixed-port']
-          : null;
+          .project(backendClient.networkRulesSetting);
       c
           .read(appliedMixedPortProvider.notifier)
-          .project(mixedPort is int ? mixedPort : null);
-      final runtime = backendClient.snapshot['runtime'] as Map? ?? {};
+          .project(backendClient.appliedMixedPort);
+      final runtime = backendClient.runtime;
+      final appliedProfileId = backendClient.appliedProfileId;
       c
           .read(externalNodesProvider.notifier)
           .project(
             runtime: runtime,
             profileId: config.currentProfileId,
-            appliedProfileId: backendClient.runtimeView['profileId'] as String?,
+            appliedProfileId: appliedProfileId,
             viewGeneration: backendClient.runtimeViewGeneration,
           );
       final instance = runtime['instanceId'] as String?;
@@ -122,7 +135,7 @@ class FrontendProjection {
       });
       final changed = _watcher.observe(
         profileId: config.currentProfileId,
-        appliedProfileId: backendClient.runtimeView['profileId'] as String?,
+        appliedProfileId: appliedProfileId,
         generation: (runtime['appliedGeneration'] as num?)?.toInt(),
       );
       final needGroups =

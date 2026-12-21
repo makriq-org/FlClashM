@@ -199,6 +199,17 @@ class Profiles extends _$Profiles {
 
   Profile labeled(Profile profile) => state.optimizeLabel(profile);
 
+  /// Updates an existing profile in local Riverpod state immediately without
+  /// triggering a full `authoring.replace` catalog write. Callers persist the
+  /// targeted metadata patch separately via `profile.put`.
+  void updateLocal(String id, Profile Function(Profile current) update) {
+    final existing = state.getProfile(id);
+    if (existing == null) return;
+    final next = update(existing);
+    if (next == existing) return;
+    state = state.copyAndPut(next, (item) => item.id == id);
+  }
+
   /// A new provider label follows into custom profiles whatever path set it.
   void put(Profile profile) {
     unawaited(putAsync(profile));
