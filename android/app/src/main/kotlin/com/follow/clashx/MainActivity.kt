@@ -60,9 +60,9 @@ class MainActivity : FlutterActivity() {
         updateWindowBackground(StartupAppearance.read(this))
     }
 
-    override fun onPause() {
+    override fun onStop() {
         highRefreshRate.release()
-        super.onPause()
+        super.onStop()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

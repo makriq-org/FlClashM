@@ -48,11 +48,6 @@ class _ListRowSeparator extends SingleChildRenderObjectWidget {
       ..color = _color(context)
       ..textDirection = Directionality.of(context)
       ..devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
-    // A reorder hands a row a new neighbour below without changing any of
-    // its own properties.
-    if (separated) {
-      renderObject.markNeedsPaint();
-    }
   }
 }
 
@@ -386,6 +381,9 @@ abstract final class _PixelRealignment {
     }
     var needsFrame = false;
     for (final row in _rows) {
+      if (!row.attached || !row.hasSize || row._paintedOverhang == null) {
+        continue;
+      }
       needsFrame = row._realign() || needsFrame;
     }
     if (needsFrame) {
