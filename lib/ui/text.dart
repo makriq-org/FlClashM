@@ -64,8 +64,20 @@ class EmojiText extends StatelessWidget {
     this.style,
   });
 
+  static bool _isAsciiOnly(String text) {
+    for (var i = 0; i < text.length; i++) {
+      if (text.codeUnitAt(i) > 0x7F) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// The spans [EmojiText] lays [text] out in, emoji in their own font.
   static TextSpan spanOf(String text, TextStyle? style) {
+    if (text.isEmpty || _isAsciiOnly(text)) {
+      return TextSpan(text: text, style: style);
+    }
     final List<TextSpan> spans = [];
     final matches = emojiRegex().allMatches(text);
 

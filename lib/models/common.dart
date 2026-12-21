@@ -207,6 +207,7 @@ abstract class LogsState with _$LogsState {
 }
 
 final _logSearchTexts = Expando<String>();
+final _logsStateListCache = Expando<List<Log>>();
 
 extension LogsStateExt on LogsState {
   bool get isSearching => keywords.isNotEmpty || SearchQuery(query).isNotEmpty;
@@ -216,7 +217,7 @@ extension LogsStateExt on LogsState {
     if (keywords.isEmpty && searchQuery.isEmpty) {
       return logs;
     }
-    return logs
+    return _logsStateListCache[this] ??= logs
         .where(
           (log) => keywords.every((keyword) => keyword == log.logLevel.name),
         )
@@ -240,6 +241,7 @@ abstract class TrackerInfosState with _$TrackerInfosState {
 }
 
 final _trackerInfoSearchTexts = Expando<String>();
+final _trackerInfosStateListCache = Expando<List<TrackerInfo>>();
 
 extension TrackerInfosStateExt on TrackerInfosState {
   bool get isSearching => keywords.isNotEmpty || SearchQuery(query).isNotEmpty;
@@ -249,7 +251,7 @@ extension TrackerInfosStateExt on TrackerInfosState {
     if (keywords.isEmpty && searchQuery.isEmpty) {
       return trackerInfos;
     }
-    return trackerInfos
+    return _trackerInfosStateListCache[this] ??= trackerInfos
         .where(
           (trackerInfo) => keywords.every(
             (keyword) =>
@@ -324,6 +326,9 @@ abstract class DnsQueriesState with _$DnsQueriesState {
   }) = _DnsQueriesState;
 }
 
+final _dnsQuerySearchTexts = Expando<String>();
+final _dnsQueriesStateListCache = Expando<List<DnsQuery>>();
+
 extension DnsQueriesStateExt on DnsQueriesState {
   bool get isSearching => keywords.isNotEmpty || SearchQuery(query).isNotEmpty;
 
@@ -332,9 +337,13 @@ extension DnsQueriesStateExt on DnsQueriesState {
     if (keywords.isEmpty && searchQuery.isEmpty) {
       return dnsQueries;
     }
-    return dnsQueries
+    return _dnsQueriesStateListCache[this] ??= dnsQueries
         .where((dnsQuery) => keywords.every(dnsQuery.tags.contains))
-        .whereMatches(searchQuery, (dnsQuery) => dnsQuery.searchFields)
+        .whereMatches(
+          searchQuery,
+          (dnsQuery) => dnsQuery.searchFields,
+          texts: _dnsQuerySearchTexts,
+        )
         .toList();
   }
 }

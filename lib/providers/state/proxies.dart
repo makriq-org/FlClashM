@@ -182,7 +182,9 @@ bool currentGroupDelayTesting(Ref ref) {
 
 @riverpod
 String realTestUrl(Ref ref, [String? testUrl]) {
-  final currentTestUrl = ref.watch(appSettingProvider).testUrl;
+  final currentTestUrl = ref.watch(
+    appSettingProvider.select((state) => state.testUrl),
+  );
   return testUrl.takeFirstValid([currentTestUrl]);
 }
 
@@ -215,7 +217,7 @@ DelayTestPhase? delayTestPhase(
 @riverpod
 Map<String, String> selectedMap(Ref ref) {
   final selectedMap = ref.watch(
-    currentProfileProvider.select((state) => state?.selectedMap ?? {}),
+    currentProfileProvider.select((state) => state?.selectedMap ?? const {}),
   );
   return selectedMap;
 }
@@ -223,13 +225,22 @@ Map<String, String> selectedMap(Ref ref) {
 @riverpod
 Set<String> unfoldSet(Ref ref) {
   final unfoldSet = ref.watch(
-    currentProfileProvider.select((state) => state?.unfoldSet ?? {}),
+    currentProfileProvider.select((state) => state?.unfoldSet ?? const {}),
   );
   return unfoldSet;
 }
 
 @riverpod
 SelectedProxyState realSelectedProxyState(Ref ref, String proxyName) {
+  if (proxyName.isEmpty) {
+    return SelectedProxyState(proxyName: proxyName);
+  }
+  final isGroup = ref.watch(
+    groupsProvider.select((state) => state.getGroup(proxyName) != null),
+  );
+  if (!isGroup) {
+    return SelectedProxyState(proxyName: proxyName, group: true);
+  }
   final groups = ref.watch(groupsProvider);
   final selectedMap = ref.watch(selectedMapProvider);
   return computeRealSelectedProxyState(

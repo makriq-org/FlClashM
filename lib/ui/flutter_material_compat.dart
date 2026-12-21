@@ -13,9 +13,13 @@ class FlutterMaterialCompat extends ui.StatelessWidget {
 
   final ui.Widget child;
 
-  @override
-  ui.Widget build(ui.BuildContext context) {
-    final colors = ui.Theme.of(context).colorScheme;
+  static ui.ColorScheme? _cachedColors;
+  static flutter.ThemeData? _cachedTheme;
+
+  static flutter.ThemeData _themeFor(ui.ColorScheme colors) {
+    if (_cachedColors == colors && _cachedTheme != null) {
+      return _cachedTheme!;
+    }
     final scheme =
         flutter.ColorScheme.fromSeed(
           seedColor: colors.primary,
@@ -34,9 +38,15 @@ class FlutterMaterialCompat extends ui.StatelessWidget {
           onErrorContainer: colors.onErrorContainer,
           outline: colors.outline,
         );
-    return flutter.Theme(
-      data: flutter.ThemeData(colorScheme: scheme, useMaterial3: true),
-      child: child,
-    );
+    final theme = flutter.ThemeData(colorScheme: scheme, useMaterial3: true);
+    _cachedColors = colors;
+    _cachedTheme = theme;
+    return theme;
+  }
+
+  @override
+  ui.Widget build(ui.BuildContext context) {
+    final colors = ui.Theme.of(context).colorScheme;
+    return flutter.Theme(data: _themeFor(colors), child: child);
   }
 }
