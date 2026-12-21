@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/product/backend/backend_connection.dart';
@@ -23,6 +24,8 @@ class ClashLib  {
 
   final MethodChannel _channel =
       const MethodChannel('com.makriq.flclash/service');
+  final MethodChannel _coreChannel =
+      const MethodChannel('com.makriq.flclash/core');
   final _backendEvents = StreamController<Map<String, dynamic>>.broadcast(
     sync: true,
   );
@@ -35,20 +38,28 @@ class ClashLib  {
   Future<bool> requestVpnPermission() async =>
       await _channel.invokeMethod<bool>('requestVpnPermission') ?? false;
 
+  static String? _decodePayload(Object? value) => switch (value) {
+    final Uint8List bytes => bytes.isEmpty ? null : utf8.decode(bytes),
+    final String text => text.isEmpty ? null : text,
+    _ => null,
+  };
+
   Future<Map<String, dynamic>> invokeBackend(
     Map<String, dynamic> request,
   ) async {
     if (!await preload())
       throw StateError('Android backend connection is unavailable');
-    final raw = await _channel.invokeMethod<String>(
-      'invokeAction',
-      jsonEncode({
-        'id': request['operationId'],
-        'method': 'backend',
-        'data': request,
-      }),
+    final raw = _decodePayload(
+      await _coreChannel.invokeMethod<Object>(
+        'invokeAction',
+        jsonEncode({
+          'id': request['operationId'],
+          'method': 'backend',
+          'data': request,
+        }),
+      ),
     );
-    if (raw == null || raw.isEmpty) throw StateError('Empty backend response');
+    if (raw == null) throw StateError('Empty backend response');
     final envelope = Map<String, dynamic>.from(jsonDecode(raw) as Map);
     if (envelope['code'] != 0) throw StateError('${envelope['data']}');
     return Map<String, dynamic>.from(envelope['data'] as Map);
@@ -69,7 +80,7 @@ class ClashLib  {
   Future<bool> _connect() async {
     try {
       await _channel
-          .invokeMethod<String>('init')
+          .invokeMethod<String>('init', const {'eventEncoding': 'utf8'})
           .timeout(const Duration(seconds: 15));
       _crashCount = 0;
       return true;
@@ -114,8 +125,8 @@ class ClashLib  {
   Future<dynamic> _onMethodCall(MethodCall call) async {
     switch (call.method) {
       case 'event':
-        final raw = call.arguments as String?;
-        if (raw == null || raw.isEmpty) return null;
+        final raw = _decodePayload(call.arguments);
+        if (raw == null) return null;
         try {
           final envelope = json.decode(raw) as Map;
           final message = envelope['data'];
@@ -184,10 +195,16 @@ class ClashLib  {
   Future<String> readAndroidVpnOptions() async => await _channel.invokeMethod<String>('getAndroidVpnOptions') ?? '';
   Future<dynamic> invokeAction(String method, Object? data) async {
     if (!await preload()) throw StateError('Android backend unavailable');
-    final raw = await _channel.invokeMethod<String>('invokeAction', jsonEncode({
-      'id': DateTime.now().microsecondsSinceEpoch.toString(),
-      'method': method, 'data': data,
-    }));
+    final raw = _decodePayload(
+      await _coreChannel.invokeMethod<Object>(
+        'invokeAction',
+        jsonEncode({
+          'id': DateTime.now().microsecondsSinceEpoch.toString(),
+          'method': method,
+          'data': data,
+        }),
+      ),
+    );
     if (raw == null) throw StateError('No response for $method');
     final response = jsonDecode(raw) as Map;
     if (response['code'] != 0) throw StateError('${response['data']}');

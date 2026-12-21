@@ -19,7 +19,7 @@ class App {
   final floatingKeyboard = ValueNotifier(false);
 
   App._internal() {
-    methodChannel = const MethodChannel("app");
+    methodChannel = const MethodChannel("com.makriq.flclash/app");
     methodChannel.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'exit':

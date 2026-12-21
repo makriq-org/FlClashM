@@ -606,7 +606,7 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             return installedPackageSnapshot
         }
         installedPackageSnapshot = packageManager
-            ?.getInstalledPackages(PackageManager.GET_META_DATA or PackageManager.GET_PERMISSIONS)
+            ?.getInstalledPackages(PackageManager.GET_PERMISSIONS)
             ?.toList()
             ?: emptyList()
         packages.clear()
