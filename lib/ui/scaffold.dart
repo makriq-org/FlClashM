@@ -1089,7 +1089,6 @@ const _searchSettleDuration = Duration(milliseconds: 450);
 final _searchCurve = SpringCurve(_searchSpring, seconds: 0.45);
 const double _searchFieldGap = 12;
 const double _regularSearchWidth = 280;
-const double _searchBlur = 6;
 
 double _shownAt(double t) => ((t - 0.5) / 0.4).clamp(0.0, 1.0);
 

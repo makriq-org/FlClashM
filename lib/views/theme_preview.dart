@@ -210,15 +210,17 @@ class _ThemeLivePreviewState extends ConsumerState<ThemeLivePreview>
                 child: AnimatedBuilder(
                   key: ValueKey((floatingBar, liquidGlass)),
                   animation: _slideCurve,
-                  builder: (_, _) => MiniScreen(
-                    colorScheme: colorScheme,
-                    floatingBar: floatingBar,
-                    liquidGlass: liquidGlass,
-                    selected: _selected,
-                    previous: _previous,
-                    progress: _previous == null ? 1 : _slideCurve.value,
-                    tabAnimation: tabAnimation,
-                    onSelect: _select,
+                  builder: (_, _) => RepaintBoundary(
+                    child: MiniScreen(
+                      colorScheme: colorScheme,
+                      floatingBar: floatingBar,
+                      liquidGlass: liquidGlass,
+                      selected: _selected,
+                      previous: _previous,
+                      progress: _previous == null ? 1 : _slideCurve.value,
+                      tabAnimation: tabAnimation,
+                      onSelect: _select,
+                    ),
                   ),
                 ),
               ),
@@ -404,9 +406,22 @@ class _MiniScreenPainter extends CustomPainter {
     ShapeBorder shape, {
     List<BoxShadow>? shadows,
   }) {
-    ShapeDecoration(color: color, shape: shape, shadows: shadows)
-        .createBoxPainter(() {})
-        .paint(canvas, rect.topLeft, ImageConfiguration(size: rect.size));
+    if (shadows != null) {
+      for (final shadow in shadows) {
+        final shadowRect = rect.shift(shadow.offset).inflate(shadow.spreadRadius);
+        if (shape.preferPaintInterior) {
+          shape.paintInterior(canvas, shadowRect, shadow.toPaint());
+        } else {
+          canvas.drawPath(shape.getOuterPath(shadowRect), shadow.toPaint());
+        }
+      }
+    }
+    final paint = Paint()..color = color;
+    if (shape.preferPaintInterior) {
+      shape.paintInterior(canvas, rect, paint);
+    } else {
+      canvas.drawPath(shape.getOuterPath(rect), paint);
+    }
   }
 
   @override
@@ -534,7 +549,7 @@ class _MiniScreenPainter extends CustomPainter {
       size.height - geometry.pageBottom,
     );
     if (alpha < 255) {
-      canvas.saveLayer(null, Paint()..color = Color.fromARGB(alpha, 0, 0, 0));
+      canvas.saveLayer(content, Paint()..color = Color.fromARGB(alpha, 0, 0, 0));
     } else {
       canvas.save();
     }

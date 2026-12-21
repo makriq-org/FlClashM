@@ -13,6 +13,13 @@ class Glyph {
 
   static const size = 24.0;
   static const strokeWidth = 1.8;
+
+  static final _hasDetailsCache = Expando<bool>();
+
+  bool get hasDetails =>
+      _hasDetailsCache[this] ??= shapes.any(
+        (shape) => shape.role == GlyphRole.detail,
+      );
 }
 
 sealed class GlyphShape {
@@ -21,7 +28,11 @@ sealed class GlyphShape {
   final GlyphRole role;
   final bool solid;
 
-  Path get path;
+  static final _cachedPaths = Expando<Path>();
+
+  Path get path => _cachedPaths[this] ??= buildPath();
+
+  Path buildPath();
 }
 
 class GlyphBox extends GlyphShape {
@@ -41,7 +52,7 @@ class GlyphBox extends GlyphShape {
   final double radius;
 
   @override
-  Path get path => Path()
+  Path buildPath() => Path()
     ..addRSuperellipse(
       RSuperellipse.fromLTRBR(
         left,
@@ -61,7 +72,7 @@ class GlyphCircle extends GlyphShape {
   final double radius;
 
   @override
-  Path get path =>
+  Path buildPath() =>
       Path()..addOval(Rect.fromCircle(center: Offset(x, y), radius: radius));
 }
 
@@ -74,7 +85,7 @@ class GlyphOval extends GlyphShape {
   final double bottom;
 
   @override
-  Path get path => Path()..addOval(Rect.fromLTRB(left, top, right, bottom));
+  Path buildPath() => Path()..addOval(Rect.fromLTRB(left, top, right, bottom));
 }
 
 class GlyphArc extends GlyphShape {
@@ -94,7 +105,7 @@ class GlyphArc extends GlyphShape {
   final double sweep;
 
   @override
-  Path get path => Path()
+  Path buildPath() => Path()
     ..addArc(
       Rect.fromCircle(center: Offset(x, y), radius: radius),
       start,
@@ -113,7 +124,7 @@ class GlyphLink extends GlyphShape {
   final double radius;
 
   @override
-  Path get path {
+  Path buildPath() {
     final delta = to - from;
     final inset = delta / delta.distance * (radius + Glyph.strokeWidth);
     final start = from + inset;
@@ -131,12 +142,8 @@ class GlyphPath extends GlyphShape {
 
   final String data;
 
-  static final _parsed = Expando<Path>();
-
   @override
-  Path get path => _parsed[this] ??= _parse(data);
-
-  static Path _parse(String data) {
+  Path buildPath() {
     final writer = _PathWriter();
     writeSvgPathDataToPath(data, writer);
     return writer.path;
@@ -200,7 +207,7 @@ class GlyphPolyline extends GlyphShape {
   }
 
   @override
-  Path get path {
+  Path buildPath() {
     final path = Path();
     final count = vertices.length;
     final first = closed ? _corner(0).$2 : vertices.first.offset;

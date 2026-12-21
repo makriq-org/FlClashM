@@ -46,24 +46,24 @@ class GlyphPainter extends CustomPainter {
     final detailScale = cut
         ? (fill - _detailSwap) / (1 - _detailSwap)
         : 1 - fill / _detailSwap;
+    final hasDetails = glyph.hasDetails;
+    final needsLayer = color.a < 1 || (cut && detailScale > 0 && hasDetails);
     canvas.save();
     canvas.scale(size.shortestSide / Glyph.size);
     // Opaque strokes under one alpha keep a translucent color even on overlaps,
     // and cutouts clear only the glyph's own layer.
-    if (color.a < 1 || (cut && detailScale > 0)) {
+    if (needsLayer) {
       canvas.saveLayer(
         _grid,
         Paint()..color = Color.fromRGBO(0, 0, 0, color.a),
       );
-    } else {
-      canvas.save();
     }
     for (final shape in glyph.shapes) {
       if (shape.role == GlyphRole.body) {
         _paintFill(canvas, shape.path, opaque);
       }
     }
-    if (detailScale > 0) {
+    if (hasDetails && detailScale > 0) {
       for (final shape in glyph.shapes) {
         if (shape.role == GlyphRole.detail) {
           _paintDetail(canvas, shape, opaque, detailScale, cut: cut);
@@ -77,7 +77,9 @@ class GlyphPainter extends CustomPainter {
         canvas.drawPath(shape.path, paintFor(shape));
       }
     }
-    canvas.restore();
+    if (needsLayer) {
+      canvas.restore();
+    }
     canvas.restore();
   }
 
