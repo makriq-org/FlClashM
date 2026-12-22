@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'dart:ui' as ui show ImageFilter;
 
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
@@ -250,7 +251,9 @@ class _LiquidGlassSettingState extends ConsumerState<_LiquidGlassSetting> {
     if (_kept || _shown == LiquidGlassMode.none) {
       return;
     }
-    if (!_load.overloadedAfter(timings.map((t) => t.rasterDuration))) {
+    if (!_load.overloadedAfter(
+      timings.map((t) => t.buildDuration + t.rasterDuration),
+    )) {
       return;
     }
     setState(() => _cap = LiquidGlassMode.values[_shown.index - 1]);
@@ -279,15 +282,23 @@ class _LiquidGlassSettingState extends ConsumerState<_LiquidGlassSetting> {
     final chosen = ref.watch(
       themeSettingProvider.select((state) => state.liquidGlass),
     );
+    final refreshRate = View.maybeOf(context)?.display.refreshRate ?? 60.0;
+    if (refreshRate > 0) {
+      _load.frameBudget = Duration(
+        microseconds: (1000000 / max(60.0, refreshRate)).round(),
+      );
+    }
     final mode = chosen.index < _cap.index ? chosen : _cap;
     _shown = mode;
+    final useHostCapture =
+        mode != LiquidGlassMode.none && ui.ImageFilter.isShaderFilterSupported;
     return LiquidGlassScope(
       enabled: mode != LiquidGlassMode.none,
       quality: mode == LiquidGlassMode.ultra
           ? LiquidGlassQuality.ultra
           : LiquidGlassQuality.standard,
       child: LiquidGlassHost(
-        enabled: mode != LiquidGlassMode.none,
+        enabled: useHostCapture,
         child: widget.child,
       ),
     );

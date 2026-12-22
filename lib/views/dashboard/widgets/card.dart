@@ -1,5 +1,5 @@
 import 'dart:math' as math;
-import 'dart:ui' show ImageFilter, lerpDouble;
+import 'dart:ui' show lerpDouble;
 
 import 'package:flclashx/state.dart';
 import 'package:flclashx/ui/icons/icons.dart';
@@ -628,11 +628,7 @@ class ShapeBadge extends StatelessWidget {
           children: [
             ClipPath(
               clipper: ShapeClipper(path: path, rotation: rotation),
-              // MSAA clips each sample whole; without it the flag's stacked
-              // stripes would each blend into the clip's soft edge.
-              clipBehavior: ImageFilter.isShaderFilterSupported
-                  ? Clip.antiAlias
-                  : Clip.antiAliasWithSaveLayer,
+              clipBehavior: Clip.antiAlias,
               child: background,
             ),
             if (child != null) Center(child: child),
@@ -894,6 +890,35 @@ class DashboardFadeOut extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scrollable = ScrollConfiguration(
+      behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+      child: child,
+    );
+    if (PageBackdropScope.of(context) == null) {
+      final cardColor = DashboardColors.of(context).card;
+      return Stack(
+        children: [
+          scrollable,
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: height,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [cardColor.withValues(alpha: 0), cardColor],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     return ShaderMask(
       blendMode: BlendMode.dstIn,
       shaderCallback: (bounds) {
@@ -907,10 +932,7 @@ class DashboardFadeOut extends StatelessWidget {
           stops: [0, stop, 1],
         ).createShader(bounds);
       },
-      child: ScrollConfiguration(
-        behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-        child: child,
-      ),
+      child: scrollable,
     );
   }
 }
