@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <malloc.h>
 #include <cstring>
+#include <pthread.h>
 
 static JavaVM *global_vm;
 
@@ -10,8 +11,25 @@ static jclass c_string;
 static jmethodID m_new_string;
 static jmethodID m_get_bytes;
 
+static pthread_once_t jni_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t jni_thread_key;
+static bool jni_key_ready = false;
+
+static void jni_thread_destructor(void *value) {
+    if (value == nullptr) return;
+    JavaVM *vm = global_vm;
+    if (vm != nullptr) {
+        vm->DetachCurrentThread();
+    }
+}
+
+static void init_jni_thread_key() {
+    jni_key_ready = (pthread_key_create(&jni_thread_key, jni_thread_destructor) == 0);
+}
+
 void initialize_jni(JavaVM *vm, JNIEnv *env) {
     global_vm = vm;
+    pthread_once(&jni_key_once, init_jni_thread_key);
 
     c_string = reinterpret_cast<jclass>(new_global(find_class("java/lang/String")));
     m_new_string = find_method(c_string, "<init>", "([B)V");
@@ -69,7 +87,26 @@ void jni_attach_thread(scoped_jni *jni) {
         jni->require_release = 0;
         return;
     }
+    pthread_once(&jni_key_once, init_jni_thread_key);
+    if (jni_key_ready) {
+        if (auto *cached = static_cast<JNIEnv *>(pthread_getspecific(jni_thread_key));
+            cached != nullptr) {
+            jni->env = cached;
+            jni->require_release = 0;
+            return;
+        }
+    }
     if (vm->GetEnv(reinterpret_cast<void **>(&jni->env), JNI_VERSION_1_6) == JNI_OK) {
+        jni->require_release = 0;
+        return;
+    }
+    if (jni_key_ready) {
+        if (vm->AttachCurrentThreadAsDaemon(&jni->env, nullptr) != JNI_OK) {
+            jni->env = nullptr;
+            jni->require_release = 0;
+            return;
+        }
+        pthread_setspecific(jni_thread_key, jni->env);
         jni->require_release = 0;
         return;
     }

@@ -37,7 +37,7 @@ var (
 	currentConfig           *config.Config
 	version                 atomic.Int32
 	isRunning               = false
-	runLock                 sync.Mutex
+	runLock                 sync.RWMutex
 	testDelaySem            = semaphore.NewWeighted(50)
 	proxyDescMu             sync.RWMutex
 	proxyDescriptions       = map[string]string{}
@@ -617,8 +617,8 @@ func applyRuntimeUpdateToSnapshot(params *UpdateParams) {
 }
 
 func handleRuntimeSnapshot() *RuntimeSnapshot {
-	runLock.Lock()
-	defer runLock.Unlock()
+	runLock.RLock()
+	defer runLock.RUnlock()
 	return &RuntimeSnapshot{
 		Config:    cloneRuntimeRawConfig(currentRuntimeRawConfig),
 		Listeners: listener.GetPorts(),

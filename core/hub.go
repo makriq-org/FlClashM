@@ -575,6 +575,7 @@ func handleValidateConfig(bytes []byte) string {
 }
 
 func handleGetProxies() interface{} {
+	// Exclusive lock required: Fallback.MarshalJSON() calls Now(), which may clear selected.
 	runLock.Lock()
 	defer runLock.Unlock()
 	return proxiesWithDescriptions()
@@ -691,13 +692,13 @@ func handleAsyncTestDelay(paramsString string, fn func(string)) {
 		if timeout > time.Minute {
 			timeout = time.Minute
 		}
-		runLock.Lock()
+		runLock.RLock()
 		proxy := proxiesWithProviders()[params.ProxyName]
 		testURL := params.TestUrl
 		if testURL == "" {
 			testURL = currentTestURL
 		}
-		runLock.Unlock()
+		runLock.RUnlock()
 		if testURL == "" {
 			testURL = "https://www.gstatic.com/generate_204"
 		}
@@ -725,8 +726,6 @@ func handleAsyncTestDelay(paramsString string, fn func(string)) {
 }
 
 func handleGetConnections() string {
-	runLock.Lock()
-	defer runLock.Unlock()
 	snapshot := statistic.DefaultManager.Snapshot()
 	data, err := json.Marshal(snapshot)
 	if err != nil {
@@ -791,8 +790,8 @@ func handleGetExternalProviders() string {
 }
 
 func handleGetExternalProvider(externalProviderName string) string {
-	runLock.Lock()
-	defer runLock.Unlock()
+	runLock.RLock()
+	defer runLock.RUnlock()
 	// Provider-loaded events can arrive before the UI has requested the list.
 	externalProvider, exist := getExternalProvidersRaw()[externalProviderName]
 	if !exist {
