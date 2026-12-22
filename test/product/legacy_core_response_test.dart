@@ -227,12 +227,72 @@ void main() {
     addTearDown(container.dispose);
 
     expect(await container.read(providersProvider.notifier).syncProviders(), isTrue);
+    expect(container.read(providersProvider.notifier).needsSync, isFalse);
     expect(container.read(providersProvider).map((p) => p.name), ['sub-a']);
     expect(container.read(providersProvider).single.count, 12);
 
     shouldFail = true;
     expect(await container.read(providersProvider.notifier).syncProviders(), isFalse);
+    expect(container.read(providersProvider.notifier).needsSync, isTrue);
     expect(container.read(providersProvider).map((p) => p.name), ['sub-a']);
+
+    shouldFail = false;
+    expect(await container.read(providersProvider.notifier).syncProviders(), isTrue);
+    expect(container.read(providersProvider.notifier).needsSync, isFalse);
+  });
+
+  test('providers sync does not overwrite newer setProvider update', () async {
+    final inFlight = Completer<String>();
+    final core = CoreController.scoped(
+      legacyInvoke: (method, data) {
+        expect(method, 'getExternalProviders');
+        return inFlight.future;
+      },
+    );
+    final container = ProviderContainer(
+      overrides: [coreHandlerProvider.overrideWithValue(core)],
+    );
+    addTearDown(container.dispose);
+
+    final notifier = container.read(providersProvider.notifier);
+    notifier.value = [
+      ExternalProvider(
+        name: 'sub-a',
+        type: 'Proxy',
+        vehicleType: 'HTTP',
+        count: 5,
+        path: '/providers/sub-a',
+        updateAt: DateTime.utc(2026, 12, 19, 10),
+      ),
+    ];
+
+    final pendingSync = notifier.syncProviders();
+    notifier.setProvider(
+      ExternalProvider(
+        name: 'sub-a',
+        type: 'Proxy',
+        vehicleType: 'HTTP',
+        count: 9,
+        path: '/providers/sub-a',
+        updateAt: DateTime.utc(2026, 12, 19, 11),
+      ),
+    );
+
+    inFlight.complete(
+      jsonEncode([
+        {
+          'name': 'sub-a',
+          'type': 'Proxy',
+          'vehicle-type': 'HTTP',
+          'count': 5,
+          'path': '/providers/sub-a',
+          'update-at': '2026-12-19T10:00:00Z',
+        },
+      ]),
+    );
+    expect(await pendingSync, isFalse);
+    expect(container.read(providersProvider).single.count, 9);
+    expect(notifier.needsSync, isTrue);
   });
 
   test('providers sync drops stale out-of-order responses', () async {

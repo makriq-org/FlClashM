@@ -18,10 +18,8 @@ class FrontendProjection {
   Timer? _ticker;
   var _hostVisibility = HostVisibilityProjection();
   final _watcher = ProjectionWatcher();
-  var _providersSyncPending = false;
   void attach(ProviderContainer container) {
     _container = container;
-    _providersSyncPending = false;
     _hostVisibility.dispose();
     _hostVisibility = HostVisibilityProjection(
       onError: (error) => commonPrint.log('Backend visibility: $error'),
@@ -129,7 +127,8 @@ class FrontendProjection {
       );
       final needGroups =
           changed != ProjectionChange.none || c.read(groupsProvider).isEmpty;
-      final needProviders = needGroups || _providersSyncPending;
+      final needProviders =
+          needGroups || c.read(providersProvider.notifier).needsSync;
       if (needGroups || needProviders) {
         if (changed == ProjectionChange.profile) {
           c.read(delayDataSourceProvider.notifier).value = {};
@@ -145,12 +144,7 @@ class FrontendProjection {
         }
         await Future.wait([
           if (needGroups) c.read(proxiesActionProvider.notifier).updateGroups(),
-          if (needProviders)
-            c.read(providersProvider.notifier).syncProviders().then((ok) {
-              if (identical(_container, c)) {
-                _providersSyncPending = !ok;
-              }
-            }),
+          if (needProviders) c.read(providersProvider.notifier).syncProviders(),
         ]);
       }
     });

@@ -129,18 +129,24 @@ class Providers extends _$Providers with AutoDisposeNotifierMixin {
     return [];
   }
 
+  int _syncSeq = 0;
+  int _mutationSeq = 0;
+  bool _syncPending = false;
+
+  bool get needsSync => _syncPending;
+
   void setProvider(ExternalProvider? provider) {
     if (provider == null) return;
     final index = value.indexWhere((item) => item.name == provider.name);
     if (index == -1) return;
+    _mutationSeq++;
     final newState = List<ExternalProvider>.from(value)..[index] = provider;
     value = newState;
   }
 
-  int _syncSeq = 0;
-
   Future<bool> syncProviders() async {
     final seq = ++_syncSeq;
+    final mutationSeq = _mutationSeq;
     try {
       final providers = await ref
           .read(coreHandlerProvider)
@@ -148,9 +154,17 @@ class Providers extends _$Providers with AutoDisposeNotifierMixin {
       if (!ref.mounted || seq != _syncSeq) {
         return false;
       }
+      if (mutationSeq != _mutationSeq) {
+        _syncPending = true;
+        return false;
+      }
       value = providers;
+      _syncPending = false;
       return true;
     } catch (error) {
+      if (ref.mounted && seq == _syncSeq) {
+        _syncPending = true;
+      }
       commonPrint.log(
         'syncProviders error: $error',
         logLevel: coreFailureLogLevel(error),
