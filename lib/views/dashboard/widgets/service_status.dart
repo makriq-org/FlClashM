@@ -156,12 +156,24 @@ class _ServiceStatusCardState extends ConsumerState<ServiceStatusCard>
   late final ServiceStatus _services;
   Set<ServiceTarget> _shown = const {};
   Set<ServiceTarget> _watched = const {};
+  var _pageActive = true;
   var _syncScheduled = false;
 
   @override
   void initState() {
     super.initState();
     _services = ref.read(serviceStatusProvider.notifier);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final active =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_pageActive == active) return;
+    _pageActive = active;
+    _scheduleSync();
   }
 
   @override
@@ -175,19 +187,23 @@ class _ServiceStatusCardState extends ConsumerState<ServiceStatusCard>
   void _watchShown(Set<ServiceTarget> shown) {
     if (setEquals(shown, _shown)) return;
     _shown = shown;
+    _scheduleSync();
+  }
+
+  void _scheduleSync() {
     if (_syncScheduled) return;
     _syncScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _syncScheduled = false;
       if (!mounted) return;
-      final shown = _shown;
-      for (final target in shown.difference(_watched)) {
+      final desired = _pageActive ? _shown : const <ServiceTarget>{};
+      for (final target in desired.difference(_watched)) {
         _services.watch(target);
       }
-      for (final target in _watched.difference(shown)) {
+      for (final target in _watched.difference(desired)) {
         _services.unwatch(target);
       }
-      _watched = shown;
+      _watched = desired;
     });
   }
 

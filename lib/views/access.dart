@@ -27,6 +27,12 @@ class _AccessViewState extends ConsumerState<AccessView>
   bool _isInit = false;
   bool _installedAppsPermissionGranted = true;
 
+  List<Package>? _cachedRawPackages;
+  List<Package> _cachedFilteredPackages = const [];
+  List<String>? _cachedPinnedList;
+  AccessSortType? _cachedSortType;
+  List<Package> _cachedSortedPackages = const [];
+
   final _completer = Completer();
 
   @override
@@ -359,10 +365,16 @@ class _AccessViewState extends ConsumerState<AccessView>
     final isLoading = ref.watch(loadingProvider(LoadingTag.access));
     final declared = ref.watch(profileDeclaredAccessProvider);
     final query = SearchQuery(ref.watch(queryProvider(QueryTag.access)));
-    final packages = ref
-        .watch(packagesProvider)
-        .where((package) => !selfPackageNames.contains(package.packageName))
-        .toList();
+    final rawPackages = ref.watch(packagesProvider);
+    if (!identical(_cachedRawPackages, rawPackages)) {
+      _cachedRawPackages = rawPackages;
+      _cachedFilteredPackages = rawPackages
+          .where((package) => !selfPackageNames.contains(package.packageName))
+          .toList(growable: false);
+      _cachedSortedPackages = const [];
+      _cachedSortType = null;
+    }
+    final packages = _cachedFilteredPackages;
     final accessControl = ref.watch(accessControlViewProvider);
     final editor = ref.watch(accessControlStateProvider);
     final locked = ref.watch(settingLockedProvider(accessControlSettingKey));
@@ -373,30 +385,37 @@ class _AccessViewState extends ConsumerState<AccessView>
     final resolvingProfile = !owned && declared.isLoading && !declared.hasValue;
     final profileFailed = !owned && declared.hasError;
     final profileUnavailable = resolvingProfile || profileFailed;
-    final visibleNames = packages
-        .whereVisible(
-          isFilterSystemApp: accessControl.isFilterSystemApp,
-          isFilterNonInternetApp: accessControl.isFilterNonInternetApp,
-        )
-        .map((package) => package.packageName)
-        .toSet();
+    final pinnedList = _pinedList ?? accessControl.currentList;
+    if (_cachedSortType != accessControl.sort ||
+        !identical(_cachedPinnedList, pinnedList)) {
+      _cachedSortType = accessControl.sort;
+      _cachedPinnedList = pinnedList;
+      _cachedSortedPackages = packages.getViewList(
+        pinedList: pinnedList,
+        sortType: accessControl.sort,
+        isFilterNonInternetApp: false,
+        isFilterSystemApp: false,
+      );
+    }
     final selectedNames = accessControl.currentList.toSet();
-    final viewPackages = packages
-        .getViewList(
-          pinedList: _pinedList ?? accessControl.currentList,
-          sortType: accessControl.sort,
-          isFilterNonInternetApp: false,
-          isFilterSystemApp: false,
-        )
+    final filterSystem = accessControl.isFilterSystemApp;
+    final filterNonInternet = accessControl.isFilterNonInternetApp;
+    final viewPackages = _cachedSortedPackages
         .where(
           (package) =>
-              visibleNames.contains(package.packageName) ||
+              ((!filterSystem || !package.system) &&
+                  (!filterNonInternet || package.internet)) ||
               selectedNames.contains(package.packageName),
         )
         .whereMatches(query, (package) => [package.label, package.packageName])
         .toList();
     final viewPackageNameList = viewPackages.map((e) => e.packageName).toList();
-    final valueList = selectedNames.intersection(viewPackageNameList.toSet());
+    var selectedInViewCount = 0;
+    for (final packageName in viewPackageNameList) {
+      if (selectedNames.contains(packageName)) {
+        selectedInViewCount++;
+      }
+    }
     final needsInstalledAppsPermission =
         packages.isEmpty && !_installedAppsPermissionGranted;
     final selectAllAction =
@@ -405,7 +424,7 @@ class _AccessViewState extends ConsumerState<AccessView>
             !needsInstalledAppsPermission &&
             viewPackageNameList.isNotEmpty
         ? _buildSelectAllAction(
-            isSelectedAll: valueList.length == viewPackageNameList.length,
+            isSelectedAll: selectedInViewCount == viewPackageNameList.length,
             allValueList: viewPackageNameList,
           )
         : null;
@@ -469,7 +488,7 @@ class _AccessViewState extends ConsumerState<AccessView>
                 : FloatingFootBar(
                     bar: _AccessStatus(
                       accessControl: accessControl,
-                      selectedCount: valueList.length,
+                      selectedCount: selectedInViewCount,
                       onEnable: () => _handleEnable(true),
                     ),
                     body: Column(

@@ -43,6 +43,7 @@ String? exitCountryCode(IpInfo? info) {
 mixin ExitIpLookup<T extends ConsumerStatefulWidget> on ConsumerState<T> {
   late final OutboundIpProbe _exitProbe;
   var _following = false;
+  var _pageActive = true;
 
   @override
   void initState() {
@@ -51,13 +52,21 @@ mixin ExitIpLookup<T extends ConsumerStatefulWidget> on ConsumerState<T> {
     ref.listenManual(
       appSettingProvider.select((state) => state.hideIp),
       (_, _) => _sync(),
-      fireImmediately: true,
     );
     ref.listenManual(isStartProvider, (_, _) => _sync());
     ref.listenManual(
       profilesProvider.select((state) => state.isNotEmpty),
       (_, _) => _sync(),
     );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _pageActive =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    _sync();
   }
 
   @override
@@ -69,7 +78,8 @@ mixin ExitIpLookup<T extends ConsumerStatefulWidget> on ConsumerState<T> {
   /// A stopped core reports the host's own address, not an exit.
   void _sync() {
     _follow(
-      ref.read(isStartProvider) &&
+      _pageActive &&
+          ref.read(isStartProvider) &&
           !ref.read(appSettingProvider).hideIp &&
           ref.read(profilesProvider).isNotEmpty,
     );

@@ -55,6 +55,12 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
     }, fireImmediately: true);
     ref.listenManual(needUpdateGroupsProvider, (prev, next) {
       if (prev != next) {
+        if (prev != null &&
+            !next.isProxies &&
+            prev.sortNum == next.sortNum &&
+            prev.sortType == next.sortType) {
+          return;
+        }
         ref.read(proxiesActionProvider.notifier).updateGroupsDebounce();
       }
     });

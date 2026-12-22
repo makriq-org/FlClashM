@@ -80,10 +80,18 @@ ThemeData watchAppTheme(WidgetRef ref, Brightness brightness) {
   return theme;
 }
 
-class ThemeManager extends ConsumerWidget {
+class ThemeManager extends ConsumerStatefulWidget {
   final Widget child;
 
   const ThemeManager({super.key, required this.child});
+
+  @override
+  ConsumerState<ThemeManager> createState() => _ThemeManagerState();
+}
+
+class _ThemeManagerState extends ConsumerState<ThemeManager> {
+  ({double textScaleFactor, Locale? locale, TextTheme textTheme})? _measureKey;
+  Measure? _measure;
 
   Widget _buildSystemUi(Widget child) {
     if (!system.isAndroid) {
@@ -114,8 +122,8 @@ class ThemeManager extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, ref) {
-    final textScale = ref.read(
+  Widget build(BuildContext context) {
+    final textScale = ref.watch(
       themeSettingProvider.select((state) => state.textScale),
     );
     final double textScaleFactor = max(
@@ -126,7 +134,16 @@ class ThemeManager extends ConsumerWidget {
       minTextScale,
     );
 
-    final measure = Measure.of(context, textScaleFactor);
+    final nextMeasureKey = (
+      textScaleFactor: textScaleFactor,
+      locale: Localizations.maybeLocaleOf(context),
+      textTheme: Theme.of(context).textTheme,
+    );
+    if (_measure == null || _measureKey != nextMeasureKey) {
+      _measureKey = nextMeasureKey;
+      _measure = Measure.of(context, textScaleFactor);
+    }
+    final measure = _measure!;
     globalState.measure = measure;
     return MeasureScope(
       measure: measure,
@@ -141,7 +158,7 @@ class ThemeManager extends ConsumerWidget {
                     .updateViewSize(
                       Size(constraints.maxWidth, constraints.maxHeight),
                     );
-                return _PanelBackdrop(child: _buildSystemUi(child));
+                return _PanelBackdrop(child: _buildSystemUi(widget.child));
               },
             ),
           ),

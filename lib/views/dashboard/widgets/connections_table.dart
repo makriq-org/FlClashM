@@ -168,22 +168,41 @@ class _ThrottledCountState extends ConsumerState<ThrottledCount> {
   late var _latest = _count;
   Timer? _repaint;
   var _active = true;
+  var _pageActive = true;
 
   @override
   void initState() {
     super.initState();
     ref.listenManual(widget.provider, (_, next) {
       _latest = next;
-      if (!_active) {
+      if (!_active || !_pageActive) {
         return;
       }
       _repaint ??= Timer(renderThrottleDuration, _showLatest);
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final pageActive =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_pageActive == pageActive) return;
+    _pageActive = pageActive;
+    if (!pageActive) {
+      _repaint?.cancel();
+      _repaint = null;
+    } else if (_count != _latest) {
+      _count = _latest;
+    }
+  }
+
   void _showLatest() {
     _repaint = null;
-    setState(() => _count = _latest);
+    if (mounted && _active && _pageActive && _count != _latest) {
+      setState(() => _count = _latest);
+    }
   }
 
   // A card can stay deactivated across timer ticks; a repaint there throws.
@@ -230,6 +249,8 @@ class _ConnectionsTableCardState extends ConsumerState<ConnectionsTableCard>
   List<TrackerInfo> _requests = const [];
   List<DnsQuery> _queries = const [];
   Timer? _snapshot;
+  var _pageActive = true;
+  var _dirtySnapshot = false;
 
   @override
   bool get pollsConnections => _feed == DashboardFeed.connections;
@@ -249,6 +270,23 @@ class _ConnectionsTableCardState extends ConsumerState<ConnectionsTableCard>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final pageActive =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_pageActive == pageActive) return;
+    _pageActive = pageActive;
+    if (!pageActive) {
+      _snapshot?.cancel();
+      _snapshot = null;
+    } else if (_dirtySnapshot) {
+      _dirtySnapshot = false;
+      _takeSnapshot();
+    }
+  }
+
+  @override
   void dispose() {
     _snapshot?.cancel();
     super.dispose();
@@ -256,9 +294,15 @@ class _ConnectionsTableCardState extends ConsumerState<ConnectionsTableCard>
 
   void _scheduleSnapshot(DashboardFeed feed) {
     if (feed != _feed) return;
+    if (!_pageActive) {
+      _dirtySnapshot = true;
+      return;
+    }
     _snapshot ??= Timer(renderThrottleDuration, () {
       _snapshot = null;
-      if (mounted) updateWhenRouteSettled(() => setState(_takeSnapshot));
+      if (mounted && _pageActive) {
+        updateWhenRouteSettled(() => setState(_takeSnapshot));
+      }
     });
   }
 

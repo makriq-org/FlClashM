@@ -188,10 +188,21 @@ class _CorePulseState extends State<CorePulse> with TickerProviderStateMixin {
   late final AnimationController _motion = AnimationController(vsync: this);
   Timer? _beats;
   _Wave? _from;
+  bool? _wasActive;
+  bool? _wasDisabled;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final active =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    final disabled = context.disableAnimations;
+    if (_wasActive == active && _wasDisabled == disabled) {
+      return;
+    }
+    _wasActive = active;
+    _wasDisabled = disabled;
     _animate();
   }
 
@@ -200,8 +211,10 @@ class _CorePulseState extends State<CorePulse> with TickerProviderStateMixin {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.status != widget.status) {
       _from = _shown(oldWidget.status);
-      if (!context.disableAnimations) {
+      if (!context.disableAnimations && (_wasActive ?? true)) {
         _morph.forward(from: 0);
+      } else {
+        _morph.value = 1;
       }
       _animate();
     }
@@ -248,8 +261,13 @@ class _CorePulseState extends State<CorePulse> with TickerProviderStateMixin {
     _beats?.cancel();
     _beats = null;
     _motion.stop();
-    if (context.disableAnimations) {
+    final disabled = _wasDisabled ?? context.disableAnimations;
+    if (disabled) {
       _morph.value = 1;
+      _motion.value = 0;
+      return;
+    }
+    if (!(_wasActive ?? true)) {
       _motion.value = 0;
       return;
     }
@@ -257,7 +275,11 @@ class _CorePulseState extends State<CorePulse> with TickerProviderStateMixin {
       case CoreStatus.connected:
         _motion.duration = _beat;
         _motion.forward(from: 0);
-        _beats = Timer.periodic(_beatEvery, (_) => _motion.forward(from: 0));
+        _beats = Timer.periodic(_beatEvery, (_) {
+          if (mounted && (_wasActive ?? true)) {
+            _motion.forward(from: 0);
+          }
+        });
       case CoreStatus.connecting:
         _motion.duration = _sweep;
         _motion.repeat();

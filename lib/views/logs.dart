@@ -57,6 +57,8 @@ class _LogsViewState extends ConsumerState<LogsView>
   late final _physics = FollowEndScrollPhysics(
     isFollowing: () => _listController.value.autoScrollToEnd,
   );
+  var _pageActive = true;
+  var _pendingUpdate = false;
 
   @override
   void initState() {
@@ -71,6 +73,24 @@ class _LogsViewState extends ConsumerState<LogsView>
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final active =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_pageActive == active) return;
+    _pageActive = active;
+    if (!active) {
+      throttler.cancel((FunctionTag.logs, this));
+    } else if (_pendingUpdate) {
+      _pendingUpdate = false;
+      updateWhenRouteSettled(
+        () => _listController.setLogs(ref.read(logsProvider).list),
+      );
+    }
+  }
+
   List<IconButtonData> _buildActions() {
     return [
       IconButtonData(
@@ -83,6 +103,7 @@ class _LogsViewState extends ConsumerState<LogsView>
 
   @override
   void dispose() {
+    throttler.cancel((FunctionTag.logs, this));
     _listController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -103,8 +124,12 @@ class _LogsViewState extends ConsumerState<LogsView>
   }
 
   void updateLogsThrottler() {
-    throttler.call(FunctionTag.logs, () {
-      if (!mounted) {
+    if (!_pageActive) {
+      _pendingUpdate = true;
+      return;
+    }
+    throttler.call((FunctionTag.logs, this), () {
+      if (!mounted || !_pageActive) {
         return;
       }
       updateWhenRouteSettled(
@@ -154,7 +179,7 @@ class _LogsViewState extends ConsumerState<LogsView>
                   child: SuperListView.separated(
                     physics: _physics,
                     reverse: true,
-                    shrinkWrap: true,
+                    shrinkWrap: logs.length < 30,
                     controller: _scrollController,
                     padding: EdgeInsets.only(
                       top: context.contentTopPadding,
