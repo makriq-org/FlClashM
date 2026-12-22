@@ -49,13 +49,12 @@ object BackendHost {
             presentations.tryReceive()
             runCatching {
                 val view = command("presentation").getJSONObject("result")
-                val snapshot = command("snapshot").getJSONObject("result")
-                val runtime = snapshot.getJSONObject("runtime")
+                val runtime = view.optJSONObject("runtime")
+                    ?: command("snapshot").getJSONObject("result").getJSONObject("runtime")
                 projectRuntime(runtime)
-                val theme = snapshot.optJSONObject("catalog")?.optJSONObject("settings")?.optJSONObject("themeProps")
                 StateHub.projectTheme(
-                    BackendEvents.themeMode(theme?.optString("themeMode")),
-                    theme?.optBoolean("pureBlack") == true,
+                    BackendEvents.themeMode(view.optString("themeMode")),
+                    view.optBoolean("pureBlack"),
                 )
                 if (view.optLong("appliedGeneration") == runtime.optLong("appliedGeneration")) {
                     StateHub.projectPresentation(view)

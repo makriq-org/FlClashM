@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
+	"runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -262,9 +262,38 @@ func diagnosticAction(action *Action) (any, error, bool) {
 }
 
 func diagnosticMemory() MemoryStats {
-	var stats runtime.MemStats
-	runtime.ReadMemStats(&stats)
-	value := MemoryStats{HeapInuse: stats.HeapInuse, HeapIdle: stats.HeapIdle, StackInuse: stats.StackInuse, RuntimeOther: stats.Sys - stats.HeapSys - stats.StackSys}
+	// Read Go memory classes via runtime/metrics instead of runtime.ReadMemStats
+	// to avoid triggering a Stop-The-World pause every 2 seconds while polling.
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples)
+	uintVal := func(sample metrics.Sample) uint64 {
+		if sample.Value.Kind() == metrics.KindUint64 {
+			return sample.Value.Uint64()
+		}
+		return 0
+	}
+	heapInuse := uintVal(samples[0]) + uintVal(samples[1])
+	heapIdle := uintVal(samples[2]) + uintVal(samples[3])
+	stackInuse := uintVal(samples[4])
+	total := uintVal(samples[5])
+	accounted := heapInuse + heapIdle + stackInuse
+	var runtimeOther uint64
+	if total > accounted {
+		runtimeOther = total - accounted
+	}
+	value := MemoryStats{
+		HeapInuse:    heapInuse,
+		HeapIdle:     heapIdle,
+		StackInuse:   stackInuse,
+		RuntimeOther: runtimeOther,
+	}
 	if raw, err := os.ReadFile("/proc/self/statm"); err == nil {
 		fields := strings.Fields(string(raw))
 		if len(fields) > 1 {

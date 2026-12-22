@@ -68,6 +68,11 @@ type App struct {
 	presentationGroups                  []string
 	presentationSelected                map[string]string
 	presentationGlobalRule              bool
+	pinMu                               sync.Mutex
+	pinGeneration                       uint64
+	pinProfileID                        string
+	pinPreparedSelected                 map[string]any
+	pinDialers                          map[string]string
 	inspection                          backend.RuntimeInspection
 	directory                           string
 	transferMu                          sync.Mutex
@@ -386,6 +391,9 @@ func (a *App) captureProfileInput(profileID *string) (backend.Input, error) {
 	}
 	return nil, profiles.ErrConflict
 }
+func (a *App) RuntimeSnapshot() backend.Snapshot {
+	return a.runtime.Snapshot()
+}
 func (a *App) Snapshot() Snapshot {
 	a.eventMu.Lock()
 	defer a.eventMu.Unlock()
@@ -395,7 +403,7 @@ func (a *App) publish() {
 	a.eventMu.Lock()
 	defer a.eventMu.Unlock()
 	a.eventSequence++
-	event := Event{APIVersion: backend.APIVersion, Sequence: a.eventSequence, Runtime: a.runtime.Snapshot(), CatalogRevision: a.profiles.Snapshot().Revision}
+	event := Event{APIVersion: backend.APIVersion, Sequence: a.eventSequence, Runtime: a.runtime.Snapshot(), CatalogRevision: a.profiles.Revision()}
 	for _, channel := range a.subscribers {
 		select {
 		case channel <- event:

@@ -17,23 +17,45 @@ object PhysicalNetworkScope {
 
     data class Observation(val scope: String, val handle: Long?, val transport: String)
 
+    data class NetworkSnapshot(
+        val available: Boolean,
+        val validated: Boolean,
+        val dnsServers: List<String>,
+        val observation: Observation,
+    )
+
     fun read(context: Context): String = observe(context).scope
 
-    fun observe(context: Context): Observation {
+    fun observe(context: Context): Observation = observeSnapshot(context).observation
+
+    fun observeSnapshot(context: Context): NetworkSnapshot {
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val activeCapabilities = manager.activeNetwork?.let(manager::getNetworkCapabilities)
+        val activeNetwork = manager.activeNetwork
+        val activeCapabilities = activeNetwork?.let(manager::getNetworkCapabilities)
         val ordered = buildList {
-            manager.activeNetwork?.let(::add)
+            activeNetwork?.let(::add)
             manager.allNetworks.forEach { if (!contains(it)) add(it) }
         }
+        var available = false
+        var validated = false
         val candidates = ordered.mapNotNull { network ->
             val capabilities = manager.getNetworkCapabilities(network) ?: return@mapNotNull null
             if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
                 !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             ) return@mapNotNull null
+            available = true
+            if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                validated = true
+            }
             val links = manager.getLinkProperties(network) ?: return@mapNotNull null
             Triple(capabilities, links, network.networkHandle)
         }
+        val dnsServers = (
+            candidates.firstOrNull {
+                it.first.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                    it.second.dnsServers.isNotEmpty()
+            } ?: candidates.firstOrNull { it.second.dnsServers.isNotEmpty() }
+            )?.second?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
         // A VPN is the active network, but its capabilities also expose the
         // physical transport currently carrying it. Prefer that transport over
         // the unspecified order of allNetworks.
@@ -44,8 +66,18 @@ object PhysicalNetworkScope {
             it.first.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } ?: preferred.firstOrNull() ?: candidates.firstOrNull {
             it.first.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } ?: candidates.firstOrNull() ?: return Observation("network-offline", null, "none")
-        return Observation(fingerprint(selected.first, selected.second), selected.third, primaryTransport(selected.first))
+        } ?: candidates.firstOrNull()
+        val observation = if (selected == null) {
+            Observation("network-offline", null, "none")
+        } else {
+            Observation(fingerprint(selected.first, selected.second), selected.third, primaryTransport(selected.first))
+        }
+        return NetworkSnapshot(
+            available = available,
+            validated = validated,
+            dnsServers = dnsServers,
+            observation = observation,
+        )
     }
 
     private fun primaryTransport(capabilities: NetworkCapabilities): String = when {

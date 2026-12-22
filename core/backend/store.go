@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -58,9 +59,44 @@ type Document struct {
 
 func newDocument() Document { return Document{Version: StorageVersion} }
 func cloneDocument(d Document) Document {
-	raw, _ := json.Marshal(d)
-	var out Document
-	_ = json.Unmarshal(raw, &out)
+	out := Document{
+		Version:    d.Version,
+		Generation: d.Generation,
+		Sequence:   d.Sequence,
+		Desired: Desired{
+			Running: d.Desired.Running,
+			Input:   bytes.Clone(d.Desired.Input),
+		},
+	}
+	if d.Applied != nil {
+		out.Applied = &Applied{
+			Plan: PlanData{
+				Version:    d.Applied.Plan.Version,
+				Generation: d.Applied.Plan.Generation,
+				Digest:     d.Applied.Plan.Digest,
+				Payload:    bytes.Clone(d.Applied.Plan.Payload),
+			},
+			Input:   bytes.Clone(d.Applied.Input),
+			Running: d.Applied.Running,
+			Nodes:   maps.Clone(d.Applied.Nodes),
+		}
+	}
+	if d.Pending != nil {
+		p := *d.Pending
+		out.Pending = &p
+	}
+	if d.Receipts != nil {
+		out.Receipts = make([]Receipt, len(d.Receipts))
+		for i, r := range d.Receipts {
+			if r.ErrorDetails != nil {
+				raw, _ := json.Marshal(r.ErrorDetails)
+				var details map[string]any
+				_ = json.Unmarshal(raw, &details)
+				r.ErrorDetails = details
+			}
+			out.Receipts[i] = r
+		}
+	}
 	return out
 }
 func validateDocument(d Document) error {
@@ -97,8 +133,9 @@ type Store interface {
 // FileStore uses a single private document, so a plan, its generation and the
 // transaction journal can never come from independently updated files.
 type FileStore struct {
-	path string
-	mu   sync.Mutex
+	path     string
+	mu       sync.Mutex
+	lastInfo os.FileInfo
 }
 
 func NewFileStore(directory string) (*FileStore, error) {
@@ -140,7 +177,24 @@ func (s *FileStore) load() (Document, error) {
 		}
 		err = validateDocument(d)
 	}
+	if err == nil {
+		s.lastInfo = info
+	} else {
+		s.lastInfo = nil
+	}
 	return d, err
+}
+func (s *FileStore) unchangedOnDisk() bool {
+	if s.lastInfo == nil {
+		return false
+	}
+	info, err := os.Stat(s.path)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(s.lastInfo, info) &&
+		info.Size() == s.lastInfo.Size() &&
+		info.ModTime().Equal(s.lastInfo.ModTime())
 }
 func (s *FileStore) Save(d Document) error {
 	s.mu.Lock()
@@ -149,9 +203,12 @@ func (s *FileStore) Save(d Document) error {
 		return err
 	}
 	// Fail closed for a newer schema or corrupted file, even if a caller tries to
-	// save without first loading it. Recovery must never silently erase user data.
-	if _, err := s.load(); err != nil && !errors.Is(err, ErrNoState) {
-		return err
+	// save without first loading it. Skip re-reading the multi-MB file when our
+	// own last verified/written inode is still intact on disk.
+	if !s.unchangedOnDisk() {
+		if _, err := s.load(); err != nil && !errors.Is(err, ErrNoState) {
+			return err
+		}
 	}
 	raw, err := json.Marshal(d)
 	if err != nil {
@@ -180,6 +237,11 @@ func (s *FileStore) Save(d Document) error {
 	}
 	if err = os.Rename(f.Name(), s.path); err != nil {
 		return err
+	}
+	if info, statErr := os.Stat(s.path); statErr == nil {
+		s.lastInfo = info
+	} else {
+		s.lastInfo = nil
 	}
 	// After the rename every Load, including one after a process restart,
 	// observes the new document. Reporting a failed directory flush as a

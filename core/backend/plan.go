@@ -68,13 +68,11 @@ func (p *RuntimePlan) Payload() json.RawMessage { return bytes.Clone(p.data.Payl
 func (p *RuntimePlan) Data() PlanData           { d := p.data; d.Payload = p.Payload(); return d }
 
 func canonicalJSON(raw []byte) ([]byte, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var v any
-	if err := decoder.Decode(&v); err != nil {
-		return nil, err
-	}
-	if _, ok := v.(map[string]any); !ok {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		if !json.Valid(raw) {
+			return nil, errors.New("invalid JSON document")
+		}
 		return nil, errors.New("expected JSON object")
 	}
 	// json.Valid also rejects trailing values. Top-level members are sorted so
@@ -94,6 +92,7 @@ func canonicalJSON(raw []byte) ([]byte, error) {
 	}
 	sort.Strings(keys)
 	var out bytes.Buffer
+	out.Grow(len(trimmed))
 	out.WriteByte('{')
 	for i, key := range keys {
 		if i > 0 {

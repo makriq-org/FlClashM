@@ -56,6 +56,7 @@ type Repository struct {
 	validate      Validator
 	validated     map[string]string // source digests validated by this process
 	syncDirectory func(string) error
+	lastInfo      os.FileInfo
 }
 
 func Open(directory string, validate Validator) (*Repository, error) {
@@ -99,9 +100,84 @@ func Open(directory string, validate Validator) (*Repository, error) {
 			return nil, errors.New("inconsistent profile revision")
 		}
 	}
+	if info, statErr := os.Stat(r.path); statErr == nil {
+		r.lastInfo = info
+	}
 	return r, nil
 }
+func cloneObject(in Object) Object {
+	if in == nil {
+		return nil
+	}
+	out := make(Object, len(in))
+	for k, v := range in {
+		out[k] = bytes.Clone(v)
+	}
+	return out
+}
+func cloneAuthoring(in authoring.Collections) authoring.Collections {
+	if in == nil {
+		return nil
+	}
+	out := make(authoring.Collections, len(in))
+	for k, rows := range in {
+		if rows == nil {
+			continue
+		}
+		copied := make([]authoring.Object, len(rows))
+		for i, row := range rows {
+			if row != nil {
+				m := make(authoring.Object, len(row))
+				for rk, rv := range row {
+					m[rk] = bytes.Clone(rv)
+				}
+				copied[i] = m
+			}
+		}
+		out[k] = copied
+	}
+	return out
+}
+func cloneDocument(d Document) Document {
+	out := Document{
+		Version:  d.Version,
+		Revision: d.Revision,
+		Migrated: d.Migrated,
+		Settings: cloneObject(d.Settings),
+	}
+	if len(d.Authoring) > 0 {
+		out.Authoring = cloneAuthoring(d.Authoring)
+	}
+	if d.Profiles != nil {
+		out.Profiles = make([]Record, len(d.Profiles))
+		for i, p := range d.Profiles {
+			out.Profiles[i] = Record{
+				SourceMissing: p.SourceMissing,
+				Metadata:      cloneObject(p.Metadata),
+				Revision:      p.Revision,
+				Digest:        p.Digest,
+			}
+		}
+	}
+	return out
+}
 func clone[T any](v T) T {
+	switch typed := any(v).(type) {
+	case Document:
+		return any(cloneDocument(typed)).(T)
+	case Object:
+		return any(cloneObject(typed)).(T)
+	case Record:
+		return any(Record{
+			SourceMissing: typed.SourceMissing,
+			Metadata:      cloneObject(typed.Metadata),
+			Source:        typed.Source,
+			Revision:      typed.Revision,
+			Digest:        typed.Digest,
+		}).(T)
+	case authoring.Collections:
+		return any(cloneAuthoring(typed)).(T)
+	}
 	raw, _ := json.Marshal(v)
 	var out T
 	_ = json.Unmarshal(raw, &out)
@@ -132,10 +208,26 @@ func projectLegacyProfileType(p *Record) {
 	}
 }
 
+func (r *Repository) Revision() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state.Revision
+}
+
+func (r *Repository) Setting(key string) json.RawMessage {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return bytes.Clone(r.state.Settings[key])
+}
+
+func (r *Repository) Metadata(id string) (Record, error) {
+	return r.metadata(id)
+}
+
 func (r *Repository) Snapshot() Document {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := clone(r.state)
+	out := cloneDocument(r.state)
 	for i := range out.Profiles {
 		projectLegacyProfileType(&out.Profiles[i])
 	}
@@ -174,20 +266,45 @@ func cloneRecord(p Record) Record {
 	projectLegacyProfileType(&out)
 	return out
 }
+func (r *Repository) unchangedOnDisk() bool {
+	if r.lastInfo == nil {
+		return false
+	}
+	info, err := os.Stat(r.path)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(r.lastInfo, info) &&
+		info.Size() == r.lastInfo.Size() &&
+		info.ModTime().Equal(r.lastInfo.ModTime())
+}
+func sameProfileDigests(a, b []Record) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Digest != b[i].Digest {
+			return false
+		}
+	}
+	return true
+}
 func (r *Repository) persist(next Document) error {
-	existing, readErr := readStore(r.path)
-	if readErr == nil {
-		var header Document
-		decoder := json.NewDecoder(bytes.NewReader(existing))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&header) != nil || !json.Valid(existing) || header.Version != Version {
-			return errors.New("profile store schema changed")
+	if !r.unchangedOnDisk() {
+		existing, readErr := readStore(r.path)
+		if readErr == nil {
+			var header Document
+			decoder := json.NewDecoder(bytes.NewReader(existing))
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&header) != nil || !json.Valid(existing) || header.Version != Version {
+				return errors.New("profile store schema changed")
+			}
+			if header.Revision != r.state.Revision {
+				return ErrConflict
+			}
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return readErr
 		}
-		if header.Revision != r.state.Revision {
-			return ErrConflict
-		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return readErr
 	}
 
 	next.Version = Version
@@ -220,12 +337,20 @@ func (r *Repository) persist(next Document) error {
 	if err = os.Rename(f.Name(), r.path); err != nil {
 		return err
 	}
+	if info, statErr := os.Stat(r.path); statErr == nil {
+		r.lastInfo = info
+	} else {
+		r.lastInfo = nil
+	}
 	// Rename has committed the visible generation. A failed directory flush
 	// cannot reject that write: memory must match the revision already on disk,
 	// just as it does for the runtime and operation stores.
 	_ = r.syncDirectory(filepath.Dir(r.path))
-	r.state = clone(next)
-	r.pruneSources()
+	digestsChanged := !sameProfileDigests(r.state.Profiles, next.Profiles)
+	r.state = cloneDocument(next)
+	if digestsChanged {
+		r.pruneSources()
+	}
 	return nil
 }
 
