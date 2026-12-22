@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -177,5 +180,71 @@ func TestMissingDelayProxyKeepsRequestedURL(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("missing proxy did not complete")
+	}
+}
+
+func TestExternalProviderActionsUseLiveTunnelProviders(t *testing.T) {
+	home := t.TempDir()
+	previousHome := constant.Path.HomeDir()
+	constant.SetHomeDir(home)
+	t.Cleanup(func() { constant.SetHomeDir(previousHome) })
+	path := filepath.Join(home, "sub.yaml")
+	initial := "proxies:\n  - {name: node-a, type: socks5, server: 127.0.0.1, port: 1080}\n"
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Do not call p.Initial(): for a file provider that starts mihomo's
+	// fswatch goroutine, which races on Fetcher.hash when SideUpdate writes
+	// the file. handleUpdateExternalProvider loads the initial file directly.
+	p, err := provider.ParseProxyProvider("sub", map[string]any{
+		"type": "file",
+		"path": path,
+	}, tunnel.Tunnel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousProxies, previousProviders := tunnel.Proxies(), tunnel.Providers()
+	runLock.Lock()
+	previousCached := externalProviders
+	externalProviders = map[string]cp.Provider{}
+	runLock.Unlock()
+	t.Cleanup(func() {
+		tunnel.UpdateProxies(previousProxies, previousProviders)
+		runLock.Lock()
+		externalProviders = previousCached
+		runLock.Unlock()
+		if closer, ok := p.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	})
+	tunnel.UpdateProxies(previousProxies, map[string]cp.ProxyProvider{"sub": p})
+
+	updateDone := make(chan string, 1)
+	handleUpdateExternalProvider("sub", func(value string) { updateDone <- value })
+	select {
+	case msg := <-updateDone:
+		if msg != "" {
+			t.Fatalf("handleUpdateExternalProvider failed with empty cache: %q", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handleUpdateExternalProvider timed out")
+	}
+	if proxies := p.Proxies(); len(proxies) != 1 || proxies[0].Name() != "node-a" {
+		t.Fatalf("update did not load live provider: %+v", proxies)
+	}
+
+	sideloaded := "proxies:\n  - {name: node-b, type: socks5, server: 127.0.0.1, port: 1081}\n"
+	sideloadDone := make(chan string, 1)
+	handleSideLoadExternalProvider("sub", []byte(sideloaded), func(value string) { sideloadDone <- value })
+	select {
+	case msg := <-sideloadDone:
+		if msg != "" {
+			t.Fatalf("handleSideLoadExternalProvider failed with empty cache: %q", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handleSideLoadExternalProvider timed out")
+	}
+	if proxies := p.Proxies(); len(proxies) != 1 || proxies[0].Name() != "node-b" {
+		t.Fatalf("sideload did not update live provider: %+v", proxies)
 	}
 }
