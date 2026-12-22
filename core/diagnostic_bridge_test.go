@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,9 +194,17 @@ func TestExternalProviderActionsUseLiveTunnelProviders(t *testing.T) {
 	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// Use an HTTP provider with interval 0 instead of a File provider so
+	// mihomo's fswatch loop does not race with SideUpdate writing the same path.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(initial))
+	}))
+	t.Cleanup(srv.Close)
 	p, err := provider.ParseProxyProvider("sub", map[string]any{
-		"type": "file",
-		"path": path,
+		"type":     "http",
+		"url":      srv.URL,
+		"path":     path,
+		"interval": 0,
 	}, tunnel.Tunnel)
 	if err != nil {
 		t.Fatal(err)
