@@ -193,17 +193,22 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
     final historyText = _historySummary(data);
     final serverDescription =
         data['serverDescription'] as String? ?? widget.proxy.serverDescription;
-    final nodeState = node?['state'] as String? ?? nodeStatus?.state ?? '';
-    final selectionPending =
-        node?['selectionPending'] == true ||
-        nodeStatus?.selectionPending == true;
+    // Prefer live externalNodesProvider state over the one-shot _inspected
+    // snapshot so state/selection transitions update while the sheet is open.
+    final nodeState = nodeStatus != null && nodeStatus.state.isNotEmpty
+        ? nodeStatus.state
+        : node?['state'] as String? ?? '';
+    final selectionPending = nodeStatus != null
+        ? nodeStatus.selectionPending
+        : node?['selectionPending'] == true;
     final strategy = node?['strategy'] as String? ?? '';
-    final strategyVerified =
-        node?['strategyVerified'] == true ||
-        nodeStatus?.strategyVerified == true;
+    final strategyVerified = nodeStatus != null
+        ? nodeStatus.strategyVerified
+        : node?['strategyVerified'] == true;
     final strategyPartial = node?['strategyPartial'] == true;
     final networkScope = node?['networkScope'] as String? ?? '';
-    final canReselect = node?['canReselect'] == true;
+    final canReselect =
+        node?['canReselect'] == true && (nodeStatus?.awake ?? true);
     final alwaysOn = node?['alwaysOn'] == true;
     final metadata = node?['metadata'] is Map
         ? Map<String, dynamic>.from(node!['metadata'] as Map)
