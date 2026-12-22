@@ -49,6 +49,16 @@ class FrontendProjection {
     );
   }
 
+  /// Releases subscriptions and timers bound to the attached container.
+  void detach() {
+    _ticker?.cancel();
+    _ticker = null;
+    unawaited(_events?.cancel());
+    _events = null;
+    _hostVisibility.dispose();
+    _container = null;
+  }
+
   /// Called when the app returns to the foreground so runtime duration and
   /// traffic resume immediately without waiting for the next timer tick.
   void syncRuntime() => _runtime();
