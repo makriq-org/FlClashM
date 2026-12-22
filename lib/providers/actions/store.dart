@@ -7,8 +7,11 @@ class StoreAction extends _$StoreAction {
   @override
   void build() {
     ref.onDispose(() {
-      _saveTimer?.cancel();
-      _saveTimer = null;
+      if (_saveTimer != null) {
+        _saveTimer?.cancel();
+        _saveTimer = null;
+        frontendSettingsStore.clearPending();
+      }
     });
   }
 
@@ -17,13 +20,13 @@ class StoreAction extends _$StoreAction {
   }
 
   void savePreferencesDebounce() {
+    frontendSettingsStore.markPending();
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 150), () {
       _saveTimer = null;
+      final config = ref.read(configProvider);
       unawaited(
-        globalState.safeRun(
-          () => frontendSettingsStore.save(ref.read(configProvider)),
-        ),
+        globalState.safeRun(() => frontendSettingsStore.save(config)),
       );
     });
   }

@@ -83,13 +83,27 @@ class FrontendSettings {
   final BackendClient _client;
   bool projecting = false;
   int _pending = 0;
-  bool get pending => _pending > 0;
+  bool _deferred = false;
+  bool get pending => _pending > 0 || _deferred;
   Future<void> _tail = Future.value();
   Future<void> _latest = Future.value();
   Map<String, dynamic>? _presented;
   void Function()? onSettled;
   void project(Config config) {
     _presented = backendSettings(config);
+  }
+
+  /// Marks unsaved local changes before a debounced [save] runs so incoming
+  /// backend events cannot overwrite them during the debounce window.
+  void markPending() {
+    _deferred = true;
+  }
+
+  /// Clears a pending debounce marker when no save will follow (e.g. dispose).
+  void clearPending() {
+    if (!_deferred) return;
+    _deferred = false;
+    if (!pending) onSettled?.call();
   }
 
   Future<void> save(Config config) {
@@ -101,9 +115,15 @@ class FrontendSettings {
         );
     final patch = _diff(previous, next)..remove('currentProfileId');
     final select = previous['currentProfileId'] != next['currentProfileId'];
-    if (patch.isEmpty && !select) return flush();
+    if (patch.isEmpty && !select) {
+      final hadDeferred = _deferred;
+      _deferred = false;
+      if (hadDeferred && !pending) onSettled?.call();
+      return flush();
+    }
     _presented = next;
     _pending++;
+    _deferred = false;
     final run = _tail.then((_) async {
       try {
         if (patch.isNotEmpty) {

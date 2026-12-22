@@ -73,4 +73,67 @@ void main() {
       await store.flush();
     },
   );
+
+  test(
+    'markPending keeps pending true across debounce until save settles',
+    () async {
+      final client = BackendClient(
+        transport: (request) async {
+          final method = request['method'];
+          if (method == 'settings.patch') {
+            return {
+              'apiVersion': 1,
+              'result': {'status': 'succeeded'},
+            };
+          }
+          return {
+            'apiVersion': 1,
+            'result': method == 'snapshot'
+                ? {
+                    'seq': 1,
+                    'runtime': {'instanceId': 'settings'},
+                    'catalog': {'revision': 1, 'profiles': [], 'settings': {}},
+                  }
+                : {},
+          };
+        },
+        events: const Stream.empty(),
+      );
+      await client.attach();
+      addTearDown(client.detach);
+      var settled = 0;
+      final store = FrontendSettings(client: client)
+        ..onSettled = () => settled++;
+      final initial = Config.fromJson(frontendSettings(client.sourceSettings));
+      store.project(initial);
+
+      expect(store.pending, isFalse);
+      store.markPending();
+      expect(store.pending, isTrue);
+
+      // Empty diff still clears the deferred marker and triggers onSettled.
+      await store.save(initial);
+      expect(store.pending, isFalse);
+      expect(settled, 1);
+
+      // Non-empty diff stays pending throughout the async save.
+      store.markPending();
+      final saveFuture = store.save(
+        initial.copyWith(
+          appSettingProps: initial.appSettingProps.copyWith(hidden: true),
+        ),
+      );
+      expect(store.pending, isTrue);
+      await saveFuture;
+      expect(store.pending, isFalse);
+      expect(settled, 2);
+
+      // clearPending resets deferred state when a debounced timer is cancelled.
+      store.markPending();
+      expect(store.pending, isTrue);
+      store.clearPending();
+      expect(store.pending, isFalse);
+      expect(settled, 3);
+    },
+  );
 }

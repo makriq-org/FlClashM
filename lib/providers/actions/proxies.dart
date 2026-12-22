@@ -46,6 +46,10 @@ class ProxiesAction extends _$ProxiesAction {
 
   final Map<String, Timer> _uiMetaTimers = {};
 
+  final Map<String, Map<String, dynamic>> _pendingUiMetaPatches = {};
+
+  final Map<String, Future<void>> _uiMetaTails = {};
+
   final Map<(String?, String), String> _pendingSelectedRollback = {};
 
   @override
@@ -56,6 +60,7 @@ class ProxiesAction extends _$ProxiesAction {
         timer.cancel();
       }
       _uiMetaTimers.clear();
+      _pendingUiMetaPatches.clear();
     });
     ref.listen(externalNodesProvider, (previous, next) {
       if (previous == null) return;
@@ -240,28 +245,68 @@ class ProxiesAction extends _$ProxiesAction {
     }
   }
 
-  void _scheduleUiMetaPersist(
-    String key,
+  void _scheduleUiMetaPersist(String profileId, Map<String, dynamic> patch) {
+    (_pendingUiMetaPatches[profileId] ??= <String, dynamic>{}).addAll(patch);
+    _uiMetaTimers[profileId]?.cancel();
+    _uiMetaTimers[profileId] = Timer(const Duration(milliseconds: 350), () {
+      _uiMetaTimers.remove(profileId);
+      final merged = _pendingUiMetaPatches.remove(profileId);
+      if (merged == null || merged.isEmpty) return;
+      _enqueueUiMetaPersist(profileId, merged);
+    });
+  }
+
+  void _enqueueUiMetaPersist(String profileId, Map<String, dynamic> patch) {
+    final previous = _uiMetaTails[profileId] ?? Future<void>.value();
+    late final Future<void> next;
+    next = previous
+        .catchError((Object _) {})
+        .then((_) => _sendUiMetaPatch(profileId, patch))
+        .whenComplete(() {
+          if (identical(_uiMetaTails[profileId], next)) {
+            _uiMetaTails.remove(profileId);
+          }
+        });
+    _uiMetaTails[profileId] = next;
+    unawaited(next);
+  }
+
+  Future<void> _sendUiMetaPatch(
     String profileId,
     Map<String, dynamic> patch,
-  ) {
-    _uiMetaTimers[key]?.cancel();
-    _uiMetaTimers[key] = Timer(const Duration(milliseconds: 350), () {
-      _uiMetaTimers.remove(key);
-      unawaited(
-        backendClient
-            .command(BackendApiMethod.profilePut, {
-              'metadata': {'id': profileId, ...patch},
-            })
-            .catchError((Object error) {
-              commonPrint.log(
-                'profile ui metadata sync failed: $error',
-                logLevel: coreFailureLogLevel(error),
-              );
-              return const <String, dynamic>{};
-            }),
-      );
-    });
+  ) async {
+    const maxAttempts = 3;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      var expected = 0;
+      try {
+        await backendClient.runCatalogWrite(() async {
+          expected = backendClient.profileRevision(profileId);
+          if (expected == 0) return;
+          await backendClient.command(BackendApiMethod.profilePut, {
+            'metadata': {'id': profileId, ...patch},
+            'expectedRevision': expected,
+          });
+        });
+        return;
+      } on BackendException catch (error) {
+        if (!error.isRevisionConflict || attempt + 1 >= maxAttempts) {
+          commonPrint.log(
+            'profile ui metadata sync failed: $error',
+            logLevel: coreFailureLogLevel(error),
+          );
+          return;
+        }
+        if (backendClient.profileRevision(profileId) == expected) {
+          await backendClient.refresh();
+        }
+      } catch (error) {
+        commonPrint.log(
+          'profile ui metadata sync failed: $error',
+          logLevel: coreFailureLogLevel(error),
+        );
+        return;
+      }
+    }
   }
 
   void updateCurrentGroupName(String groupName) {
@@ -273,9 +318,7 @@ class ProxiesAction extends _$ProxiesAction {
           profile.id,
           (current) => current.copyWith(currentGroupName: groupName),
         );
-    _scheduleUiMetaPersist('group:${profile.id}', profile.id, {
-      'currentGroupName': groupName,
-    });
+    _scheduleUiMetaPersist(profile.id, {'currentGroupName': groupName});
   }
 
   void updateCurrentUnfoldSet(Set<String> value) {
@@ -291,9 +334,7 @@ class ProxiesAction extends _$ProxiesAction {
           currentProfile.id,
           (current) => current.copyWith(unfoldSet: value),
         );
-    _scheduleUiMetaPersist('unfold:${currentProfile.id}', currentProfile.id, {
-      'unfoldSet': value.toList(),
-    });
+    _scheduleUiMetaPersist(currentProfile.id, {'unfoldSet': value.toList()});
   }
 
   void setShownGroupsUnfolded(bool unfold) {
