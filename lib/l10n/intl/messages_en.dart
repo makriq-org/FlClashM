@@ -330,6 +330,7 @@ class MessageLookup extends MessageLookupByLibrary {
       "Scan QR code with phone",
     ),
     "addFromPhoneTitle": MessageLookupByLibrary.simpleMessage("Add from Phone"),
+    "addNetworkScenario": MessageLookupByLibrary.simpleMessage("Add scenario"),
     "addNodes": MessageLookupByLibrary.simpleMessage("Add nodes"),
     "addOverrideEntry": MessageLookupByLibrary.simpleMessage(
       "Add override entry",
@@ -558,6 +559,21 @@ class MessageLookup extends MessageLookupByLibrary {
     "backupFromNewerVersion": MessageLookupByLibrary.simpleMessage(
       "This backup comes from a newer version of the app. Update the app before restoring it",
     ),
+    "backupPasswordInvalid": MessageLookupByLibrary.simpleMessage(
+      "Incorrect backup password",
+    ),
+    "backupPasswordMismatch": MessageLookupByLibrary.simpleMessage(
+      "Passwords do not match",
+    ),
+    "backupPasswordOptional": MessageLookupByLibrary.simpleMessage(
+      "Backup password (optional)",
+    ),
+    "backupPasswordRepeat": MessageLookupByLibrary.simpleMessage(
+      "Repeat backup password",
+    ),
+    "backupPasswordRequired": MessageLookupByLibrary.simpleMessage(
+      "Enter backup password",
+    ),
     "backupSuccess": MessageLookupByLibrary.simpleMessage("Backup successful"),
     "basicConfig": MessageLookupByLibrary.simpleMessage("Basic configuration"),
     "basicConfigDesc": MessageLookupByLibrary.simpleMessage(
@@ -594,6 +610,7 @@ class MessageLookup extends MessageLookupByLibrary {
     ),
     "blockConnection": MessageLookupByLibrary.simpleMessage("Block connection"),
     "brightness": MessageLookupByLibrary.simpleMessage("Brightness"),
+    "builtinNodes": MessageLookupByLibrary.simpleMessage("Built-in nodes"),
     "buyPlan": MessageLookupByLibrary.simpleMessage("Renew subscription"),
     "buyTraffic": MessageLookupByLibrary.simpleMessage("Buy traffic"),
     "bypassDomain": MessageLookupByLibrary.simpleMessage("Bypass domains"),
@@ -1547,10 +1564,21 @@ class MessageLookup extends MessageLookupByLibrary {
     "navigationBarStyle": MessageLookupByLibrary.simpleMessage("Bottom bar"),
     "network": MessageLookupByLibrary.simpleMessage("Network"),
     "networkAccessDeniedError": m53,
+    "networkAction": MessageLookupByLibrary.simpleMessage("Action"),
+    "networkActionSelectProxy": MessageLookupByLibrary.simpleMessage(
+      "Select proxy",
+    ),
+    "networkActionSuspend": MessageLookupByLibrary.simpleMessage("Pause VPN"),
+    "networkActionSwitchProfile": MessageLookupByLibrary.simpleMessage(
+      "Switch profile",
+    ),
+    "networkAnyWifi": MessageLookupByLibrary.simpleMessage("Any Wi-Fi"),
     "networkBadResponseError": m54,
     "networkCancelledError": MessageLookupByLibrary.simpleMessage(
       "The request was cancelled",
     ),
+    "networkCellular": MessageLookupByLibrary.simpleMessage("Mobile data"),
+    "networkCondition": MessageLookupByLibrary.simpleMessage("Network"),
     "networkConnectionError": MessageLookupByLibrary.simpleMessage(
       "Couldn\'t connect to the server. Check your network connection or proxy settings",
     ),
@@ -1567,8 +1595,20 @@ class MessageLookup extends MessageLookupByLibrary {
       "Too many requests (HTTP 429). Wait a moment and try again",
     ),
     "networkRequestFailed": m56,
+    "networkScenarios": MessageLookupByLibrary.simpleMessage(
+      "Network scenarios",
+    ),
+    "networkScenariosDesc": MessageLookupByLibrary.simpleMessage(
+      "Automatically pause VPN, switch profile, or select a proxy when moving between mobile data and Wi-Fi.",
+    ),
+    "networkScenariosEmpty": MessageLookupByLibrary.simpleMessage(
+      "No network scenarios",
+    ),
     "networkSecret": MessageLookupByLibrary.simpleMessage("Network secret"),
     "networkServerError": m57,
+    "networkSpecificWifi": MessageLookupByLibrary.simpleMessage(
+      "Specific Wi-Fi (SSID)",
+    ),
     "networkSpeed": MessageLookupByLibrary.simpleMessage("Network speed"),
     "networkTakeover": MessageLookupByLibrary.simpleMessage("Traffic takeover"),
     "networkTimeoutError": MessageLookupByLibrary.simpleMessage(
@@ -2378,6 +2418,7 @@ class MessageLookup extends MessageLookupByLibrary {
     "standardModeDesc": MessageLookupByLibrary.simpleMessage(
       "Standard mode: adds rules on top of the profile",
     ),
+    "standardProxies": MessageLookupByLibrary.simpleMessage("Standard proxies"),
     "start": MessageLookupByLibrary.simpleMessage("Start"),
     "startFromScratch": MessageLookupByLibrary.simpleMessage(
       "Start from scratch",

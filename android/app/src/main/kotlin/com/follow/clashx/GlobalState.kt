@@ -59,6 +59,7 @@ object GlobalState {
             currentMode.value = snapshot.mode
             globalModeEnabled.value = snapshot.globalModeEnabled
             runCatching { com.follow.clashx.services.FlClashMTileService.requestUpdate(CommonGlobalState.application) }
+            runCatching { com.follow.clashx.services.FlClashMModeTileService.requestUpdate(CommonGlobalState.application) }
         }
     }
     fun getCurrentAppPlugin(): AppPlugin? = flutterEngine?.plugins?.get(AppPlugin::class.java) as? AppPlugin

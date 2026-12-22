@@ -16,6 +16,8 @@ type PlatformEvent struct {
 	Kind          string   `json:"kind"`
 	DNS           []string `json:"dns,omitempty"`
 	Scope         string   `json:"scope,omitempty"`
+	SSID          string   `json:"ssid,omitempty"`
+	Transport     string   `json:"transport,omitempty"`
 	NetworkHandle int64    `json:"networkHandle,omitempty"`
 	Available     bool     `json:"available"`
 	Validated     bool     `json:"validated"`
@@ -62,7 +64,7 @@ func (b *Backend) NotifyPlatform(event PlatformEvent) error {
 	if event.Kind != "network" && event.Kind != "screen" && event.Kind != "service" && event.Kind != "revoked" {
 		return errors.New("unsupported platform event")
 	}
-	if event.Sequence == 0 || len(event.DNS) > 16 || len(event.Scope) > 128 {
+	if event.Sequence == 0 || len(event.DNS) > 16 || len(event.Scope) > 128 || len(event.SSID) > 128 || len(event.Transport) > 32 {
 		return errors.New("invalid platform event")
 	}
 	event.DNS = append([]string(nil), event.DNS...)
@@ -201,6 +203,9 @@ func (c *runtimeCoordinator) platformLoop(ctx context.Context) {
 				err = c.platformLost(ctx, b, id, event.Kind == "revoked")
 			} else {
 				err = b.runSystemCommand(ctx, id, EngineCommand{Method: method, Params: input})
+				if err == nil && event != nil && event.Kind == "network" {
+					err = c.reconcileSuspend(ctx, b)
+				}
 			}
 			if ctx.Err() != nil {
 				return
@@ -259,9 +264,9 @@ func (c *runtimeCoordinator) platformLoop(ctx context.Context) {
 
 func (c *runtimeCoordinator) platformLost(ctx context.Context, b *Backend, id string, revoked bool) error {
 	c.mu.Lock()
-	generation, wanted := c.epoch, c.document.Desired.Running
+	generation, wanted, suspended := c.epoch, c.document.Desired.Running, c.suspended
 	c.mu.Unlock()
-	if !wanted {
+	if !wanted || (suspended && !revoked) {
 		return nil
 	}
 	method := "recover"
@@ -434,7 +439,11 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p.releaseAt, p.nextProbe, p.missed = releaseAt, nextProbe, missed
+	publishNetworkMeta := false
 	if event.Kind == "network" {
+		if p.network.SSID != event.SSID || p.network.Transport != event.Transport {
+			publishNetworkMeta = true
+		}
 		p.network = event
 	}
 	if event.Kind == "screen" {
@@ -448,5 +457,96 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 		p.missed = false
 		p.nextProbe = now.Add(15 * time.Minute)
 	}
+	if publishNetworkMeta {
+		c.publishLocked()
+	}
 	return nil
+}
+
+// errSuspendDeferred defers the On-Demand check while a command runs; that
+// command may fail without applying the network that the check observed.
+var errSuspendDeferred = errors.New("on-demand check deferred by an active command")
+
+// reconcileSuspend aligns the committed plan with the latest network. Any error
+// keeps the network event pending, so the platform loop retries the check.
+func (c *runtimeCoordinator) reconcileSuspend(ctx context.Context, b *Backend) error {
+	generation, need, err := c.needsSuspendReconcile()
+	if err != nil || !need {
+		return err
+	}
+	id := "system-" + rand.Text()
+	if _, err := b.SubmitAtGeneration(Request{APIVersion: APIVersion, OperationID: id, Method: "recover"}, generation); err != nil {
+		return err
+	}
+	_, err = b.Await(ctx, id)
+	return err
+}
+
+func (c *runtimeCoordinator) planExcluded(plan *RuntimePlan) bool {
+	if plan == nil {
+		return false
+	}
+	c.mu.Lock()
+	var ssid, transport string
+	if c.policy != nil {
+		ssid = c.policy.network.SSID
+		transport = c.policy.network.Transport
+	}
+	c.mu.Unlock()
+	return planExcludedRaw(plan.Payload(), ssid, transport)
+}
+
+func planExcludedRaw(payload []byte, ssid, transport string) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	var parsed struct {
+		ExcludeSSIDs []string `json:"excludeSSIDs"`
+		SuspendRules []struct {
+			Transport string `json:"transport"`
+			SSID      string `json:"ssid"`
+		} `json:"suspendRules"`
+	}
+	if json.Unmarshal(payload, &parsed) != nil {
+		return false
+	}
+	if ssid != "" {
+		for _, entry := range parsed.ExcludeSSIDs {
+			if entry == ssid {
+				return true
+			}
+		}
+	}
+	for _, rule := range parsed.SuspendRules {
+		if rule.Transport != "" && rule.Transport != "any" && rule.Transport != transport {
+			continue
+		}
+		if rule.SSID != "" && rule.SSID != ssid {
+			continue
+		}
+		if rule.Transport == "any" && rule.SSID == "" && (transport == "" || transport == "none") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (c *runtimeCoordinator) needsSuspendReconcile() (uint64, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.policy == nil {
+		return 0, false, nil
+	}
+	if c.active != nil {
+		return 0, false, errSuspendDeferred
+	}
+	if !c.document.Desired.Running || c.document.Applied == nil {
+		return 0, false, nil
+	}
+	shouldSuspend := planExcludedRaw(c.document.Applied.Plan.Payload, c.policy.network.SSID, c.policy.network.Transport)
+	if c.document.Applied.Running == !shouldSuspend && c.suspended == shouldSuspend {
+		return 0, false, nil
+	}
+	return c.epoch, true, nil
 }

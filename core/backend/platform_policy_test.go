@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
@@ -301,5 +302,119 @@ func TestFailingSystemPlatformEffectsKeepUserReceipts(t *testing.T) {
 	}
 	if receipt, err := b.Operation("user"); err != nil || receipt.Status != "succeeded" {
 		t.Fatalf("system effects evicted a user receipt: %+v %v", receipt, err)
+	}
+}
+
+func TestOnDemandExcludeSSIDsSuspendsAndResumesInBackend(t *testing.T) {
+	h := newHost()
+	b, err := Open(newStore(t), h, policyHostEngine{commandHostEngine{hostEngine{h}}}, hostTransports{h}, hostPlatform{h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	waitFor := func(desc string, cond func(Snapshot) bool) Snapshot {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := b.Snapshot()
+			if cond(snap) {
+				return snap
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s; snapshot=%+v", desc, b.Snapshot())
+		return Snapshot{}
+	}
+
+	const planJSON = `{"config":{"mode":"rule"},"patch":{"mode":"rule"},"excludeSSIDs":["HomeWiFi"],"nodes":[]}`
+	// 1. Start VPN on mobile network -> running, not suspended.
+	if err := b.NotifyPlatform(PlatformEvent{Sequence: 1, Kind: "network", Available: true, Validated: true, Scope: "cell-1", Transport: "cellular"}); err != nil {
+		t.Fatal(err)
+	}
+	run(t, b, "connect-cell", "connect", planJSON)
+	if snap := b.Snapshot(); !snap.DesiredRunning || !snap.AppliedRunning || snap.Suspended || snap.Observed.State != "running" {
+		t.Fatalf("expected running on cellular, got %+v", snap)
+	}
+
+	// 2. Join excluded Wi-Fi -> auto-suspends without losing DesiredRunning.
+	if err := b.NotifyPlatform(PlatformEvent{Sequence: 2, Kind: "network", Available: true, Validated: true, Scope: "wifi-home", Transport: "wifi", SSID: "HomeWiFi"}); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitFor("auto-suspend on HomeWiFi", func(s Snapshot) bool {
+		return s.DesiredRunning && !s.AppliedRunning && s.Suspended && s.Observed.State == "stopped" && s.NetworkSSID == "HomeWiFi" && s.NetworkTransport == "wifi"
+	})
+	if snap.NetworkSSID != "HomeWiFi" {
+		t.Fatalf("expected SSID HomeWiFi, got %+v", snap)
+	}
+
+	// 3. A service-lost notification while intentionally suspended must not restart VPN.
+	if err := b.NotifyPlatform(PlatformEvent{Sequence: 3, Kind: "service"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if snap := b.Snapshot(); !snap.DesiredRunning || snap.AppliedRunning || !snap.Suspended {
+		t.Fatalf("service event falsely resumed suspended VPN: %+v", snap)
+	}
+
+	// 4. Leave excluded Wi-Fi -> auto-resumes VPN.
+	if err := b.NotifyPlatform(PlatformEvent{Sequence: 4, Kind: "network", Available: true, Validated: true, Scope: "cell-2", Transport: "cellular", SSID: ""}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("auto-resume after leaving HomeWiFi", func(s Snapshot) bool {
+		return s.DesiredRunning && s.AppliedRunning && !s.Suspended && s.Observed.State == "running" && s.NetworkSSID == ""
+	})
+
+	// 5. Explicitly stop while on excluded Wi-Fi -> leaving Wi-Fi must NOT auto-start.
+	if err := b.NotifyPlatform(PlatformEvent{Sequence: 5, Kind: "network", Available: true, Validated: true, Scope: "wifi-home", Transport: "wifi", SSID: "HomeWiFi"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("re-suspend on HomeWiFi", func(s Snapshot) bool { return s.Suspended && !s.AppliedRunning })
+	run(t, b, "user-stop", "stop", "")
+	if snap := b.Snapshot(); snap.DesiredRunning || snap.AppliedRunning || snap.Suspended {
+		t.Fatalf("expected clean stop, got %+v", snap)
+	}
+	if err := b.NotifyPlatform(PlatformEvent{Sequence: 6, Kind: "network", Available: true, Validated: true, Scope: "cell-3", Transport: "cellular"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if snap := b.Snapshot(); snap.DesiredRunning || snap.AppliedRunning || snap.Suspended {
+		t.Fatalf("stopped VPN unexpectedly resumed after leaving excluded SSID: %+v", snap)
+	}
+}
+
+func TestOnDemandCheckIsDeferredWhileCommandRuns(t *testing.T) {
+	h := newHost()
+	b, err := Open(newStore(t), h, policyHostEngine{commandHostEngine{hostEngine{h}}}, hostTransports{h}, hostPlatform{h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	const planJSON = `{"config":{"mode":"rule"},"patch":{"mode":"rule"},"excludeSSIDs":["HomeWiFi"],"nodes":[]}`
+	run(t, b, "connect", "connect", planJSON)
+
+	h.mu.Lock()
+	h.block = "compile"
+	h.entered = make(chan struct{})
+	h.release = make(chan struct{})
+	h.mu.Unlock()
+	if _, err := b.Submit(Request{APIVersion: APIVersion, OperationID: "slow", Method: "apply", Input: Input(planJSON)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("apply did not start")
+	}
+	// The active command may fail without applying the latest network, so the
+	// platform loop must keep the event and retry instead of dropping it.
+	if err := b.coordinator.reconcileSuspend(context.Background(), b); !errors.Is(err, errSuspendDeferred) {
+		t.Fatalf("On-Demand check during an active command returned %v", err)
+	}
+	close(h.release)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := b.Await(ctx, "slow"); err != nil {
+		t.Fatal(err)
 	}
 }

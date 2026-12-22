@@ -1,11 +1,10 @@
-import 'dart:async';
-
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/core/controller.dart';
 import 'package:flclashx/core/method.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/features/features.dart';
 import 'package:flclashx/models/models.dart';
+import 'package:flclashx/product/backend/backend_errors.dart';
 import 'package:flclashx/providers/providers.dart';
 import 'package:flclashx/ui/icons/icons.dart';
 import 'package:flclashx/widgets/widgets.dart';
@@ -55,10 +54,7 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
       IconButtonData(
         glyph: AppGlyphs.clearAll,
         tooltip: context.appLocalizations.closeConnections,
-        onPressed: () async {
-          unawaited(_core.closeConnections());
-          await _refreshConnections();
-        },
+        onPressed: () => _closeConnections(_core.closeConnections),
       ),
     ];
   }
@@ -69,15 +65,7 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     if (!isCurrent()) {
       return;
     }
-    _showConnections(trackerInfos);
-  }
-
-  Future<void> _refreshConnections() async {
-    final trackerInfos = await _readConnections();
-    if (!mounted) {
-      return;
-    }
-    _showConnections(trackerInfos);
+    _showConnections(trackerInfos, isCurrent);
   }
 
   Future<List<TrackerInfo>?> _readConnections() async {
@@ -95,14 +83,16 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     }
   }
 
-  void _showConnections(List<TrackerInfo>? trackerInfos) {
+  void _showConnections(List<TrackerInfo>? trackerInfos, PollGuard isCurrent) {
     final readAt = DateTime.now();
     if (!_loaded) {
       setState(() => _loaded = true);
       _applyConnections(trackerInfos, readAt);
       return;
     }
-    updateWhenRouteSettled(() => _applyConnections(trackerInfos, readAt));
+    updateWhenRouteSettled(() {
+      if (isCurrent()) _applyConnections(trackerInfos, readAt);
+    });
   }
 
   void _applyConnections(List<TrackerInfo>? trackerInfos, DateTime readAt) {
@@ -112,9 +102,17 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     _listController.setTrackerInfos(_speedRanker.rank(trackerInfos, readAt));
   }
 
-  Future<void> _handleBlockConnection(String id) async {
-    await _core.closeConnection(id);
-    await _refreshConnections();
+  Future<void> _closeConnections(Future<void> Function() close) async {
+    try {
+      await close();
+      if (mounted) restartPolling();
+    } catch (error) {
+      if (!mounted) return;
+      context.showNotifier(
+        describeBackendError(error, reportSuperseded: true),
+        level: MessageLevel.error,
+      );
+    }
   }
 
   @override
@@ -141,9 +139,9 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
           final connections = state.list;
           Widget buildAction(TrackerInfo trackerInfo) {
             return _BlockConnectionButton(
-              onPressed: () {
-                _handleBlockConnection(trackerInfo.id);
-              },
+              onPressed: () => _closeConnections(
+                () => _core.closeConnection(trackerInfo.id),
+              ),
             );
           }
 

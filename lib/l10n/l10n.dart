@@ -10948,6 +10948,191 @@ class AppLocalizations {
     );
   }
 
+  /// `Backup password (optional)`
+  String get backupPasswordOptional {
+    return Intl.message(
+      'Backup password (optional)',
+      name: 'backupPasswordOptional',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Enter backup password`
+  String get backupPasswordRequired {
+    return Intl.message(
+      'Enter backup password',
+      name: 'backupPasswordRequired',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Incorrect backup password`
+  String get backupPasswordInvalid {
+    return Intl.message(
+      'Incorrect backup password',
+      name: 'backupPasswordInvalid',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Repeat backup password`
+  String get backupPasswordRepeat {
+    return Intl.message(
+      'Repeat backup password',
+      name: 'backupPasswordRepeat',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Passwords do not match`
+  String get backupPasswordMismatch {
+    return Intl.message(
+      'Passwords do not match',
+      name: 'backupPasswordMismatch',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Network scenarios`
+  String get networkScenarios {
+    return Intl.message(
+      'Network scenarios',
+      name: 'networkScenarios',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Automatically pause VPN, switch profile, or select a proxy when moving between mobile data and Wi-Fi.`
+  String get networkScenariosDesc {
+    return Intl.message(
+      'Automatically pause VPN, switch profile, or select a proxy when moving between mobile data and Wi-Fi.',
+      name: 'networkScenariosDesc',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `No network scenarios`
+  String get networkScenariosEmpty {
+    return Intl.message(
+      'No network scenarios',
+      name: 'networkScenariosEmpty',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Add scenario`
+  String get addNetworkScenario {
+    return Intl.message(
+      'Add scenario',
+      name: 'addNetworkScenario',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Network`
+  String get networkCondition {
+    return Intl.message(
+      'Network',
+      name: 'networkCondition',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Mobile data`
+  String get networkCellular {
+    return Intl.message(
+      'Mobile data',
+      name: 'networkCellular',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Any Wi-Fi`
+  String get networkAnyWifi {
+    return Intl.message(
+      'Any Wi-Fi',
+      name: 'networkAnyWifi',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Specific Wi-Fi (SSID)`
+  String get networkSpecificWifi {
+    return Intl.message(
+      'Specific Wi-Fi (SSID)',
+      name: 'networkSpecificWifi',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Action`
+  String get networkAction {
+    return Intl.message('Action', name: 'networkAction', desc: '', args: []);
+  }
+
+  /// `Pause VPN`
+  String get networkActionSuspend {
+    return Intl.message(
+      'Pause VPN',
+      name: 'networkActionSuspend',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Switch profile`
+  String get networkActionSwitchProfile {
+    return Intl.message(
+      'Switch profile',
+      name: 'networkActionSwitchProfile',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Select proxy`
+  String get networkActionSelectProxy {
+    return Intl.message(
+      'Select proxy',
+      name: 'networkActionSelectProxy',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Built-in nodes`
+  String get builtinNodes {
+    return Intl.message(
+      'Built-in nodes',
+      name: 'builtinNodes',
+      desc: '',
+      args: [],
+    );
+  }
+
+  /// `Standard proxies`
+  String get standardProxies {
+    return Intl.message(
+      'Standard proxies',
+      name: 'standardProxies',
+      desc: '',
+      args: [],
+    );
+  }
+
   /// `Starting…`
   String get externalNodeStarting {
     return Intl.message(

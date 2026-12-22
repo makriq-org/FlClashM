@@ -209,17 +209,6 @@ class RunTime extends _$RunTime with AutoDisposeNotifierMixin {
   }
 }
 
-/// What the running Android service was started with: it builds the tunnel
-/// once, so a later change waits for a restart.
-@Riverpod(keepAlive: true)
-class RunningVpnOptions extends _$RunningVpnOptions
-    with AutoDisposeNotifierMixin {
-  @override
-  VpnOptions? build() {
-    return null;
-  }
-}
-
 /// False while the window is hidden or the Android activity is in the
 /// background; work that only feeds the UI waits for it to come back.
 @Riverpod(keepAlive: true)

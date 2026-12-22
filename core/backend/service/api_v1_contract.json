@@ -21,6 +21,7 @@
     "linkSession.get",
     "linkSession.stop",
     "ipQuality.get",
+    "platform.refreshNetwork",
     "blob.create",
     "blob.append",
     "blob.read",

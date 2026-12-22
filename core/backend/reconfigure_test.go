@@ -213,3 +213,54 @@ func TestPlanDigestSortsTopLevelAndKeepsNestedOrder(t *testing.T) {
 		t.Fatal("null payload accepted")
 	}
 }
+
+type selectionCommandHostEngine struct {
+	selectionHostEngine
+}
+
+func (h selectionCommandHostEngine) Command(ctx context.Context, command EngineCommand) error {
+	return h.step(ctx, "command."+command.Method)
+}
+
+func TestSelectionAppliesCloseOrResetConnectionsPolicy(t *testing.T) {
+	for _, closeOnSelect := range []bool{true, false} {
+		name := "reset"
+		expectedCmd := "command.connections.reset"
+		if closeOnSelect {
+			name = "close"
+			expectedCmd = "command.connections.close"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newHost()
+			b, err := Open(newStore(t), h, selectionCommandHostEngine{selectionHostEngine{hostEngine{h}}}, hostTransports{h}, hostPlatform{h})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			base := map[string]any{
+				"config":                   map[string]any{"mode": "rule"},
+				"patch":                    map[string]any{"mode": "rule"},
+				"selected-map":             map[string]string{"Proxy": "A"},
+				"closeConnectionsOnSelect": closeOnSelect,
+				"nodes":                    []any{},
+			}
+			raw1, _ := json.Marshal(base)
+			run(t, b, "connect", "connect", string(raw1))
+			base["selected-map"] = map[string]string{"Proxy": "B"}
+			raw2, _ := json.Marshal(base)
+			run(t, b, "select", "apply", string(raw2))
+			h.mu.Lock()
+			calls := append([]string(nil), h.calls...)
+			h.mu.Unlock()
+			found := false
+			for _, call := range calls {
+				if call == expectedCmd {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected %s in %v", expectedCmd, calls)
+			}
+		})
+	}
+}

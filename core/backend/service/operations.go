@@ -172,10 +172,14 @@ func requestFingerprint(method string, params json.RawMessage) (string, error) {
 	if !json.Valid(params) || decoder.Decode(&value) != nil {
 		return "", errors.New("invalid command parameters")
 	}
-	if _, ok := value.(map[string]any); !ok {
+	object, ok := value.(map[string]any)
+	if !ok {
 		return "", errors.New("command parameters must be an object")
 	}
-	canonical, _ := json.Marshal([]any{method, value})
+	// Receipts persist the fingerprint and return it to clients: an unsalted
+	// hash of a backup password would allow guessing it offline past argon2.
+	delete(object, "password")
+	canonical, _ := json.Marshal([]any{method, object})
 	hash := sha256.Sum256(canonical)
 	return hex.EncodeToString(hash[:]), nil
 }

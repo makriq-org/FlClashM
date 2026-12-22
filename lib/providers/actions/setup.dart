@@ -32,9 +32,6 @@ class SetupAction extends _$SetupAction {
     return true;
   }
 
-  void syncSuspend() {
-    /* Android host reports SSID and network capabilities to Go. */
-  }
   Future<void> restartVpn() async {
     await backendClient.command('runtime.restart');
   }

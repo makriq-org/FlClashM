@@ -28,6 +28,7 @@ abstract final class BackendApiMethod {
   static const String linkSessionGet = 'linkSession.get';
   static const String linkSessionStop = 'linkSession.stop';
   static const String ipQualityGet = 'ipQuality.get';
+  static const String platformRefreshNetwork = 'platform.refreshNetwork';
   static const String blobCreate = 'blob.create';
   static const String blobAppend = 'blob.append';
   static const String blobRead = 'blob.read';
@@ -96,6 +97,7 @@ abstract final class BackendApiMethod {
     linkSessionGet,
     linkSessionStop,
     ipQualityGet,
+    platformRefreshNetwork,
     blobCreate,
     blobAppend,
     blobRead,
@@ -281,6 +283,9 @@ final class BackendRuntimeSnapshot {
     required this.appliedGeneration,
     required this.desiredRunning,
     required this.appliedRunning,
+    this.suspended = false,
+    this.networkSsid,
+    this.networkTransport,
     required this.observed,
     this.operationId,
     this.startedAt,
@@ -295,6 +300,9 @@ final class BackendRuntimeSnapshot {
         appliedGeneration: (json['appliedGeneration'] as num?)?.toInt() ?? 0,
         desiredRunning: json['desiredRunning'] == true,
         appliedRunning: json['appliedRunning'] == true,
+        suspended: json['suspended'] == true,
+        networkSsid: json['networkSsid'] as String?,
+        networkTransport: json['networkTransport'] as String?,
         observed: BackendRuntimeObservation.fromJson(
           json['observed'] is Map
               ? Map<String, dynamic>.from(json['observed'] as Map)
@@ -311,6 +319,9 @@ final class BackendRuntimeSnapshot {
   final int appliedGeneration;
   final bool desiredRunning;
   final bool appliedRunning;
+  final bool suspended;
+  final String? networkSsid;
+  final String? networkTransport;
   final BackendRuntimeObservation observed;
   final String? operationId;
   final int? startedAt;

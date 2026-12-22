@@ -30,6 +30,8 @@ class BackendErrorLabels {
       'subscription_http_error':
           AppLocalizations.current.backendSubscriptionHttpError,
       'conflict': AppLocalizations.current.backendRevisionConflict,
+      'password_required': AppLocalizations.current.backupPasswordRequired,
+      'invalid_password': AppLocalizations.current.backupPasswordInvalid,
     },
     detailsHint: AppLocalizations.current.backendErrorDetailsHint,
   );

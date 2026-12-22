@@ -152,9 +152,6 @@ class CoreController {
         if (method == CoreMethod.getProxies && result is Map) {
           result = legacyProxyEnvelope(result);
         }
-        if (method == CoreMethod.getConnections && result is Map) {
-          result = result['connections'];
-        }
         return result as T?;
       },
       onEnd: (_, elapsedMilliseconds) {
@@ -323,7 +320,7 @@ class CoreController {
     final data = await _invokeDiagnostic<Object>(
       method: CoreMethod.getConnections,
     );
-    return data is List<TrackerInfo> ? data : trackerInfosOf(data);
+    return trackerInfosOf(data);
   }
 
   Future<int> getConnectionCount() async {

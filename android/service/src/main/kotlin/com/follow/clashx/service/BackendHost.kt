@@ -179,6 +179,7 @@ object BackendHost {
                     "network.available" -> physicalNetwork() != null
                     "network.dns" -> JSONArray(SystemDnsReader.read())
                     "network.scope" -> networkScope()
+                    "network.refresh" -> { BackendOSObserver.refreshNetwork(); true }
                     "packages.list" -> {
                         InstalledAppsPermission.ensure(application)
                         JSONArray(application.packageManager.getInstalledApplications(0).map { it.packageName })
@@ -244,8 +245,10 @@ object BackendHost {
     private fun projectRuntime(runtime: JSONObject) {
         val observed = runtime.optJSONObject("observed")?.optString("state") ?: "unknown"
         val desired = runtime.optBoolean("desiredRunning")
+        val suspended = runtime.optBoolean("suspended")
         val state = when {
             observed == "running" -> StateHub.RUNNING
+            suspended && observed == "stopped" -> StateHub.STOPPED
             desired -> StateHub.STARTING
             observed == "stopped" -> StateHub.STOPPED
             else -> StateHub.STOPPING
