@@ -386,7 +386,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-e2e-apks
-          path: .
+          path: build/app/outputs
+
+      - name: Verify downloaded E2E APKs
+        run: |
+          test -f build/app/outputs/flutter-apk/app-debug.apk
+          test -f build/app/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
       - name: Enable KVM
         run: |
