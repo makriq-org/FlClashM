@@ -6,7 +6,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -194,22 +193,14 @@ func TestExternalProviderActionsUseLiveTunnelProviders(t *testing.T) {
 	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// Use an HTTP provider with interval 0 instead of a File provider so
-	// mihomo's fswatch loop does not race with SideUpdate writing the same path.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(initial))
-	}))
-	t.Cleanup(srv.Close)
+	// Do not call p.Initial(): for a file provider that starts mihomo's
+	// fswatch goroutine, which races on Fetcher.hash when SideUpdate writes
+	// the file. handleUpdateExternalProvider loads the initial file directly.
 	p, err := provider.ParseProxyProvider("sub", map[string]any{
-		"type":     "http",
-		"url":      srv.URL,
-		"path":     path,
-		"interval": 0,
+		"type": "file",
+		"path": path,
 	}, tunnel.Tunnel)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Initial(); err != nil {
 		t.Fatal(err)
 	}
 	previousProxies, previousProviders := tunnel.Proxies(), tunnel.Providers()
@@ -237,6 +228,9 @@ func TestExternalProviderActionsUseLiveTunnelProviders(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("handleUpdateExternalProvider timed out")
+	}
+	if proxies := p.Proxies(); len(proxies) != 1 || proxies[0].Name() != "node-a" {
+		t.Fatalf("update did not load live provider: %+v", proxies)
 	}
 
 	sideloaded := "proxies:\n  - {name: node-b, type: socks5, server: 127.0.0.1, port: 1081}\n"
