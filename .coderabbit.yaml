@@ -3,12 +3,37 @@ language: ru-RU
 tone_instructions: >-
   Пиши кратко и по существу. Для замечания укажи конкретный сценарий ошибки,
   последствия и минимальное исправление. Соблюдай AGENTS.md; избегай
-  косметических правок и необязательных рефакторингов.
+  косметических правок, необязательных рефакторингов и предложений писать
+  хрупкие тесты на текст исходников.
 
 reviews:
   profile: chill
   poem: false
   request_changes_workflow: false
+  path_filters:
+    - "!**/*.g.dart"
+    - "!**/*.freezed.dart"
+    - "!**/frb_generated.*"
+    - "!lib/l10n/**"
+    - "!i18n/en/**"
+    - "!i18n/zh/**"
+    - "!i18n/fa/**"
+    - "!**/Cargo.lock"
+    - "!pubspec.lock"
+    - "!flake.lock"
+  path_instructions:
+    - path: "core/backend/**"
+      instructions: >-
+        Проверяй потокобезопасность, атомарность записи состояния, отмену
+        контекстов, границы SecurityPolicy и отсутствие утечек горутин/процессов.
+    - path: "android/**"
+      instructions: >-
+        Проверяй жизненный цикл :remote и VPN/TUN, изоляцию процессов,
+        совместимость с Android 10+ и отсутствие возврата бизнес-координации в Kotlin.
+    - path: ".github/**"
+      instructions: >-
+        Проверяй пиннинг экшенов по полному SHA, минимальные permissions,
+        отсутствие shell-инъекций из inputs и корректность кэширования.
   auto_review:
     enabled: true
     auto_incremental_review: true

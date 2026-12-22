@@ -21,16 +21,16 @@
   prConcurrentLimit: 4,
   prHourlyLimit: 2,
   minimumReleaseAge: '7 days',
-  labels: ['1 · Обслуживание'],
+  labels: ['1 · Сборка'],
 
-  commitMessagePrefix: 'chore:',
+  commitMessagePrefix: 'build:',
   commitMessageAction: 'обновлён пакет',
   commitMessageTopic: '{{depName}}',
   commitMessageExtra: 'до {{#if newValue}}{{{newValue}}}{{else}}{{{newDigestShort}}}{{/if}}',
   commitMessageLowerCase: 'never',
 
   prHeader: '## Зачем\n\nПоддержать зависимости проекта в актуальном состоянии.',
-  prBodyTemplate: '{{{header}}}\n\n## Что сделано\n\n{{{table}}}{{{warnings}}}{{{notes}}}{{{changelogs}}}\n\n## Как проверено\n\n- автоматические проверки запускаются в CI\n\n## Влияние на пользователя\n\nCHANGELOG не требуется · наличие BREAKING проверяется вручную\n\n{{{controls}}}{{{footer}}}',
+  prBodyTemplate: '{{{header}}}\n\n## Что сделано\n\n{{{table}}}{{{warnings}}}{{{notes}}}{{{changelogs}}}\n\n## Влияние на пользователя\n\nCHANGELOG не требуется · BREAKING: проверяется вручную\n\n{{{controls}}}{{{footer}}}',
   prBodyHeadingDefinitions: {
     Package: 'Зависимость',
     Type: 'Тип',
@@ -61,19 +61,6 @@
       description: 'dev.flutter.flutter-plugin-loader подключается локально через includeBuild из Flutter SDK, а не из Maven Central',
       matchManagers: ['gradle'],
       matchPackageNames: ['dev.flutter.flutter-plugin-loader'],
-      enabled: false,
-    },
-    {
-      description: 'Desktop-зависимости в plugins/rust_api/rust/Cargo.toml не участвуют в Android-сборках',
-      matchManagers: ['cargo'],
-      matchPackageNames: [
-        'dispatch2',
-        'global-hotkey',
-        'interprocess',
-        'libc',
-        'tokio',
-        'windows-sys',
-      ],
       enabled: false,
     },
 
