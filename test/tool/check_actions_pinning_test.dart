@@ -46,21 +46,46 @@ steps:
     expect(failures, isEmpty);
   });
 
-  test('repository workflows pin all remote actions', () {
-    final failures = <String>[];
-    final workflowFiles =
-        Directory(workflowsPath).listSync().whereType<File>().where(
-              (file) =>
-                  file.path.endsWith('.yaml') || file.path.endsWith('.yml'),
-            );
+  test('enforces ubuntu-latest runners and safe sdkmanager piping', () {
+    expect(
+      findRunnerPolicyViolations(
+        'jobs:\n  a:\n    runs-on: blacksmith-4vcpu\n',
+        sourcePath: 'w.yaml',
+      ),
+      hasLength(2),
+    );
+    expect(
+      findShellPolicyViolations(
+        'run: yes | sdkmanager "ndk;28.0"\n',
+        sourcePath: 'w.yaml',
+      ),
+      hasLength(1),
+    );
+  });
 
-    for (final workflow in workflowFiles) {
-      failures.addAll(
-        findUnpinnedActions(
-          workflow.readAsStringSync(),
-          sourcePath: workflow.path,
-        ),
-      );
+  test('repository workflows and composite actions satisfy all CI guards', () {
+    final failures = <String>[];
+    final workflows = Directory(workflowsPath)
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.yaml') || f.path.endsWith('.yml'));
+    for (final file in workflows) {
+      final content = file.readAsStringSync();
+      failures
+        ..addAll(findUnpinnedActions(content, sourcePath: file.path))
+        ..addAll(findRunnerPolicyViolations(content, sourcePath: file.path))
+        ..addAll(findShellPolicyViolations(content, sourcePath: file.path));
+    }
+
+    final actions = Directory(actionsPath)
+        .listSync(recursive: true)
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.yaml') || f.path.endsWith('.yml'));
+    for (final file in actions) {
+      final content = file.readAsStringSync();
+      failures
+        ..addAll(findUnpinnedActions(content, sourcePath: file.path))
+        ..addAll(findShellPolicyViolations(content, sourcePath: file.path));
     }
 
     expect(failures, isEmpty);
