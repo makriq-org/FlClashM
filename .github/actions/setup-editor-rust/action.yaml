@@ -5,10 +5,6 @@ inputs:
     description: Rust Android targets needed by this job
     required: false
     default: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-  install-host-deps:
-    description: Install Linux desktop editor build dependencies
-    required: false
-    default: 'true'
 runs:
   using: composite
   steps:
@@ -29,9 +25,3 @@ runs:
         read -r -a targets <<< "$RUST_TARGETS"
         rustup target add --toolchain 1.99.1 "${targets[@]}"
         echo 'RUSTUP_TOOLCHAIN=1.99.1' >> "$GITHUB_ENV"
-    - name: Install editor host build dependencies
-      if: runner.os == 'Linux' && inputs.install-host-deps == 'true'
-      shell: bash
-      run: |
-        sudo apt-get update
-        sudo apt-get install --no-install-recommends -y libx11-dev libxkbcommon-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
