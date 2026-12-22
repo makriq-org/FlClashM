@@ -146,31 +146,38 @@ class Providers extends _$Providers with AutoDisposeNotifierMixin {
 
   Future<bool> syncProviders() async {
     final seq = ++_syncSeq;
-    final mutationSeq = _mutationSeq;
-    try {
-      final providers = await ref
-          .read(coreHandlerProvider)
-          .getExternalProviders();
-      if (!ref.mounted || seq != _syncSeq) {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final mutationSeq = _mutationSeq;
+      try {
+        final providers = await ref
+            .read(coreHandlerProvider)
+            .getExternalProviders();
+        if (!ref.mounted || seq != _syncSeq) {
+          return false;
+        }
+        if (mutationSeq != _mutationSeq) {
+          // A point update landed via setProvider() while reading; retry
+          // immediately so neither the point update nor new providers are lost.
+          continue;
+        }
+        value = providers;
+        _syncPending = false;
+        return true;
+      } catch (error) {
+        if (ref.mounted && seq == _syncSeq) {
+          _syncPending = true;
+        }
+        commonPrint.log(
+          'syncProviders error: $error',
+          logLevel: coreFailureLogLevel(error),
+        );
         return false;
       }
-      if (mutationSeq != _mutationSeq) {
-        _syncPending = true;
-        return false;
-      }
-      value = providers;
-      _syncPending = false;
-      return true;
-    } catch (error) {
-      if (ref.mounted && seq == _syncSeq) {
-        _syncPending = true;
-      }
-      commonPrint.log(
-        'syncProviders error: $error',
-        logLevel: coreFailureLogLevel(error),
-      );
-      return false;
     }
+    if (ref.mounted && seq == _syncSeq) {
+      _syncPending = true;
+    }
+    return false;
   }
 }
 

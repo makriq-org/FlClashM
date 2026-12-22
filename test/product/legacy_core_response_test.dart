@@ -241,59 +241,101 @@ void main() {
     expect(container.read(providersProvider.notifier).needsSync, isFalse);
   });
 
-  test('providers sync does not overwrite newer setProvider update', () async {
-    final inFlight = Completer<String>();
-    final core = CoreController.scoped(
-      legacyInvoke: (method, data) {
-        expect(method, 'getExternalProviders');
-        return inFlight.future;
-      },
-    );
-    final container = ProviderContainer(
-      overrides: [coreHandlerProvider.overrideWithValue(core)],
-    );
-    addTearDown(container.dispose);
-
-    final notifier = container.read(providersProvider.notifier);
-    notifier.value = [
-      ExternalProvider(
-        name: 'sub-a',
-        type: 'Proxy',
-        vehicleType: 'HTTP',
-        count: 5,
-        path: '/providers/sub-a',
-        updateAt: DateTime.utc(2026, 12, 19, 10),
-      ),
-    ];
-
-    final pendingSync = notifier.syncProviders();
-    notifier.setProvider(
-      ExternalProvider(
-        name: 'sub-a',
-        type: 'Proxy',
-        vehicleType: 'HTTP',
-        count: 9,
-        path: '/providers/sub-a',
-        updateAt: DateTime.utc(2026, 12, 19, 11),
-      ),
-    );
-
-    inFlight.complete(
-      jsonEncode([
-        {
-          'name': 'sub-a',
-          'type': 'Proxy',
-          'vehicle-type': 'HTTP',
-          'count': 5,
-          'path': '/providers/sub-a',
-          'update-at': '2026-12-19T10:00:00Z',
+  test(
+    'providers sync retries automatically when setProvider runs in flight',
+    () async {
+      final first = Completer<String>();
+      final second = Completer<String>();
+      var calls = 0;
+      final core = CoreController.scoped(
+        legacyInvoke: (method, data) {
+          expect(method, 'getExternalProviders');
+          return ++calls == 1 ? first.future : second.future;
         },
-      ]),
-    );
-    expect(await pendingSync, isFalse);
-    expect(container.read(providersProvider).single.count, 9);
-    expect(notifier.needsSync, isTrue);
-  });
+      );
+      final container = ProviderContainer(
+        overrides: [coreHandlerProvider.overrideWithValue(core)],
+      );
+      addTearDown(container.dispose);
+
+      final notifier = container.read(providersProvider.notifier);
+      notifier.value = [
+        ExternalProvider(
+          name: 'sub-a',
+          type: 'Proxy',
+          vehicleType: 'HTTP',
+          count: 5,
+          path: '/providers/sub-a',
+          updateAt: DateTime.utc(2026, 12, 19, 10),
+        ),
+      ];
+
+      final pendingSync = notifier.syncProviders();
+      notifier.setProvider(
+        ExternalProvider(
+          name: 'sub-a',
+          type: 'Proxy',
+          vehicleType: 'HTTP',
+          count: 9,
+          path: '/providers/sub-a',
+          updateAt: DateTime.utc(2026, 12, 19, 11),
+        ),
+      );
+
+      // Stale full response (count=5, plus a newly added sub-b) must not
+      // overwrite count=9 and must immediately trigger a fresh read.
+      first.complete(
+        jsonEncode([
+          {
+            'name': 'sub-a',
+            'type': 'Proxy',
+            'vehicle-type': 'HTTP',
+            'count': 5,
+            'path': '/providers/sub-a',
+            'update-at': '2026-12-19T10:00:00Z',
+          },
+          {
+            'name': 'sub-b',
+            'type': 'Proxy',
+            'vehicle-type': 'HTTP',
+            'count': 3,
+            'path': '/providers/sub-b',
+            'update-at': '2026-12-19T10:00:00Z',
+          },
+        ]),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, 2);
+      expect(container.read(providersProvider).single.count, 9);
+
+      second.complete(
+        jsonEncode([
+          {
+            'name': 'sub-a',
+            'type': 'Proxy',
+            'vehicle-type': 'HTTP',
+            'count': 9,
+            'path': '/providers/sub-a',
+            'update-at': '2026-12-19T11:00:00Z',
+          },
+          {
+            'name': 'sub-b',
+            'type': 'Proxy',
+            'vehicle-type': 'HTTP',
+            'count': 3,
+            'path': '/providers/sub-b',
+            'update-at': '2026-12-19T10:00:00Z',
+          },
+        ]),
+      );
+      expect(await pendingSync, isTrue);
+      expect(
+        container.read(providersProvider).map((p) => (p.name, p.count)),
+        [('sub-a', 9), ('sub-b', 3)],
+      );
+      expect(notifier.needsSync, isFalse);
+    },
+  );
 
   test('providers sync drops stale out-of-order responses', () async {
     final first = Completer<String>();
