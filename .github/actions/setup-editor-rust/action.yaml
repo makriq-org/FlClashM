@@ -1,10 +1,14 @@
 name: Setup editor Rust
-description: Install the pinned editor toolchain and Android standard libraries
+description: Install the pinned editor Rust toolchain, targets, and Cargo build cache
 inputs:
   targets:
-    description: Rust Android targets needed by this job
+    description: Space-separated Rust targets to add (empty for host-only)
     required: false
     default: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+  cache-key:
+    description: Cache scope key (e.g. host, arm64, arm, amd64, all)
+    required: false
+    default: default
 runs:
   using: composite
   steps:
@@ -22,6 +26,20 @@ runs:
         RUST_TARGETS: ${{ inputs.targets }}
       run: |
         rustup toolchain install 1.99.1 --profile minimal
-        read -r -a targets <<< "$RUST_TARGETS"
-        rustup target add --toolchain 1.99.1 "${targets[@]}"
+        if [ -n "$RUST_TARGETS" ]; then
+          read -r -a targets <<< "$RUST_TARGETS"
+          rustup target add --toolchain 1.99.1 "${targets[@]}"
+        fi
         echo 'RUSTUP_TOOLCHAIN=1.99.1' >> "$GITHUB_ENV"
+    - name: Cache Rust crates and native hook build artifacts
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          .dart_tool/hooks_runner/shared/rust_api/build
+        key: rust-editor-v1-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ inputs.cache-key }}-${{ hashFiles('plugins/rust_api/rust/Cargo.lock', 'plugins/rust_api/rust/Cargo.toml', 'plugins/rust_api/rust/src/**', 'plugins/rust_api/hook/build.dart') }}
+        restore-keys: |
+          rust-editor-v1-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ inputs.cache-key }}-
+          rust-editor-v1-${{ runner.os }}-${{ runner.arch }}-1.99.1-
