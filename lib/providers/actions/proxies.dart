@@ -44,11 +44,24 @@ class ProxiesAction extends _$ProxiesAction {
 
   Timer? _delayFlushTimer;
 
+  final Map<String, Timer> _uiMetaTimers = {};
+
+  final Map<String, Map<String, dynamic>> _pendingUiMetaPatches = {};
+
+  final Map<String, Future<void>> _uiMetaTails = {};
+
   final Map<(String?, String), String> _pendingSelectedRollback = {};
 
   @override
   void build() {
-    ref.onDispose(() => _delayFlushTimer?.cancel());
+    ref.onDispose(() {
+      _delayFlushTimer?.cancel();
+      for (final timer in _uiMetaTimers.values) {
+        timer.cancel();
+      }
+      _uiMetaTimers.clear();
+      _pendingUiMetaPatches.clear();
+    });
     ref.listen(externalNodesProvider, (previous, next) {
       if (previous == null) return;
       if (previous.scope != next.scope) cancelDelayTests();
@@ -232,20 +245,96 @@ class ProxiesAction extends _$ProxiesAction {
     }
   }
 
+  void _scheduleUiMetaPersist(String profileId, Map<String, dynamic> patch) {
+    (_pendingUiMetaPatches[profileId] ??= <String, dynamic>{}).addAll(patch);
+    _uiMetaTimers[profileId]?.cancel();
+    _uiMetaTimers[profileId] = Timer(const Duration(milliseconds: 350), () {
+      _uiMetaTimers.remove(profileId);
+      final merged = _pendingUiMetaPatches.remove(profileId);
+      if (merged == null || merged.isEmpty) return;
+      _enqueueUiMetaPersist(profileId, merged);
+    });
+  }
+
+  void _enqueueUiMetaPersist(String profileId, Map<String, dynamic> patch) {
+    final previous = _uiMetaTails[profileId] ?? Future<void>.value();
+    late final Future<void> next;
+    next = previous
+        .catchError((Object _) {})
+        .then((_) => _sendUiMetaPatch(profileId, patch))
+        .whenComplete(() {
+          if (identical(_uiMetaTails[profileId], next)) {
+            _uiMetaTails.remove(profileId);
+          }
+        });
+    _uiMetaTails[profileId] = next;
+    unawaited(next);
+  }
+
+  Future<void> _sendUiMetaPatch(
+    String profileId,
+    Map<String, dynamic> patch,
+  ) async {
+    const maxAttempts = 3;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      var expected = 0;
+      try {
+        await backendClient.runCatalogWrite(() async {
+          expected = backendClient.profileRevision(profileId);
+          if (expected == 0) return;
+          await backendClient.command(BackendApiMethod.profilePut, {
+            'metadata': {'id': profileId, ...patch},
+            'expectedRevision': expected,
+          });
+        });
+        return;
+      } on BackendException catch (error) {
+        if (!error.isRevisionConflict || attempt + 1 >= maxAttempts) {
+          commonPrint.log(
+            'profile ui metadata sync failed: $error',
+            logLevel: coreFailureLogLevel(error),
+          );
+          return;
+        }
+        if (backendClient.profileRevision(profileId) == expected) {
+          await backendClient.refresh();
+        }
+      } catch (error) {
+        commonPrint.log(
+          'profile ui metadata sync failed: $error',
+          logLevel: coreFailureLogLevel(error),
+        );
+        return;
+      }
+    }
+  }
+
   void updateCurrentGroupName(String groupName) {
     final profile = ref.read(currentProfileProvider);
     if (profile == null || profile.currentGroupName == groupName) return;
     ref
         .read(profilesProvider.notifier)
-        .put(profile.copyWith(currentGroupName: groupName));
+        .updateLocal(
+          profile.id,
+          (current) => current.copyWith(currentGroupName: groupName),
+        );
+    _scheduleUiMetaPersist(profile.id, {'currentGroupName': groupName});
   }
 
   void updateCurrentUnfoldSet(Set<String> value) {
     final currentProfile = ref.read(currentProfileProvider);
-    if (currentProfile == null) return;
+    if (currentProfile == null ||
+        (currentProfile.unfoldSet.length == value.length &&
+            currentProfile.unfoldSet.containsAll(value))) {
+      return;
+    }
     ref
         .read(profilesProvider.notifier)
-        .put(currentProfile.copyWith(unfoldSet: value));
+        .updateLocal(
+          currentProfile.id,
+          (current) => current.copyWith(unfoldSet: value),
+        );
+    _scheduleUiMetaPersist(currentProfile.id, {'unfoldSet': value.toList()});
   }
 
   void setShownGroupsUnfolded(bool unfold) {
