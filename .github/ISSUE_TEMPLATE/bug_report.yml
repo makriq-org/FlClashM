@@ -1,48 +1,42 @@
 name: Багрепорт / Bug report
 title: "[BUG] "
-description: Сообщите о возникшей проблем / Report the issue you are experiencing
+description: Сообщите о возникшей проблеме / Report a bug
+labels:
+  - "1 · Ошибка"
 
 body:
   - type: markdown
     attributes:
       value: |
-        ## Прежде чем создать проблему, пожалуйста, убедитесь, что:
-        1. Вы указали четкий и краткий заголовок проблемы, чтобы другие могли быстро её найти.
-        2. Вы проверили, что похожей проблемы нет среди [существующих](https://github.com/makriq-org/FlClashM/issues?q=is%3Aissue), в противном случае, обсуждайте её там.
-        3. Вы подробно описали проблему, следуя требованиям шаблона, иначе проблема будет закрыта без рассмотрения.
-        ## Before submitting the issue, please make sure of the following checklist:
-        1. Please be sure to fill in a concise and clear title for the issue so that others can quickly search
-        2. Please make sure there is no similar issue in the [existing issues](https://github.com/makriq-org/FlClashM/issues?q=is%3Aissue), otherwise please discuss under the existing issue
-        3. Please describe the problem in detail according to the template specification, otherwise issue will be closed directly.
+        ## Перед созданием багрепорта убедитесь, что:
+        1. Похожей проблемы ещё нет среди [существующих](https://github.com/makriq-org/FlClashM/issues?q=is%3Aissue).
+        2. Заголовок краткий и понятный.
+        3. Заполнены все поля ниже (поддерживается только Android).
   - type: textarea
     id: description
     attributes:
       label: Описание проблемы / Describe the bug
-      description: Подробно и ясно опишите возникшую у вас проблему, при возможности приложите скриншоты / Describe the problem you encountered in detail and clearly, and provide screenshots
+      description: Подробно опишите проблему, при возможности приложите скриншоты.
     validations:
       required: true
-  - type: textarea
+  - type: input
+    id: version
     attributes:
-      label: Версия / Version
-      description: Пожалуйста, укажите конкретную версию FlClashM / Please provide the specific version of FlClashM.
+      label: Версия FlClashM и Android / App & Android version
+      placeholder: "Например: 1.0.0-pre3, Android 15"
     validations:
       required: true
   - type: textarea
+    id: reproduce
     attributes:
       label: Как воспроизвести / To Reproduce
-      description: Опишите шаги для воспроизведения ошибки / Steps to reproduce the behavior
-    validations:
-      required: true
-  - type: dropdown
-    attributes:
-      label: Операционная система / OS
-      options:
-        - Android
+      description: Шаги для воспроизведения проблемы.
     validations:
       required: true
   - type: textarea
+    id: logs
     attributes:
-      label: Логи (не прикрепляйте файл, вставьте содержимое логов напрямую) / Log (Do not upload the log file, paste the log content directly)
-      description: Пожалуйста, предоставьте полный или соответствующий отладочный лог (для этого установите уровень логирования в меню слева ПО-> Настройки-> Уровень логирования-> Debug) / Please provide a complete or relevant Debug log (please adjust it to debug in the left menu of software-> Settings-> Log Level)
+      label: Логи / Logs
+      description: Вставьте фрагмент логов или приложите диагностический архив из экрана «Логи».
     validations:
       required: true
