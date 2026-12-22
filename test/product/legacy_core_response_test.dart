@@ -258,17 +258,17 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      final notifier = container.read(providersProvider.notifier);
-      notifier.value = [
-        ExternalProvider(
-          name: 'sub-a',
-          type: 'Proxy',
-          vehicleType: 'HTTP',
-          count: 5,
-          path: '/providers/sub-a',
-          updateAt: DateTime.utc(2026, 12, 19, 10),
-        ),
-      ];
+      final notifier = container.read(providersProvider.notifier)
+        ..value = [
+          ExternalProvider(
+            name: 'sub-a',
+            type: 'Proxy',
+            vehicleType: 'HTTP',
+            count: 5,
+            path: '/providers/sub-a',
+            updateAt: DateTime.utc(2026, 12, 19, 10),
+          ),
+        ];
 
       final pendingSync = notifier.syncProviders();
       notifier.setProvider(
