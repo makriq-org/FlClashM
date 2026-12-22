@@ -575,8 +575,9 @@ func handleValidateConfig(bytes []byte) string {
 }
 
 func handleGetProxies() interface{} {
-	runLock.RLock()
-	defer runLock.RUnlock()
+	// Exclusive lock required: Fallback.MarshalJSON() calls Now(), which may clear selected.
+	runLock.Lock()
+	defer runLock.Unlock()
 	return proxiesWithDescriptions()
 }
 

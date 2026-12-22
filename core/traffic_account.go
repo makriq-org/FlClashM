@@ -137,7 +137,7 @@ const (
 // The tracker that knows the chain is registered once the dial succeeds;
 // bytes seen before then wait in the account until it is.
 const (
-	routeLookupBurst = 4
+	routeLookupBurst = 64
 	routeLookupGap   = 100 * time.Millisecond
 )
 

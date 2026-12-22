@@ -705,14 +705,15 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 	if err := ctx.Err(); err != nil {
 		return backend.RoutingGraph{}, err
 	}
-	for !runLock.TryRLock() {
+	// Exclusive lock required: mihomo Fallback.Now() clears selected without internal sync.
+	for !runLock.TryLock() {
 		select {
 		case <-ctx.Done():
 			return backend.RoutingGraph{}, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	defer runLock.RUnlock()
+	defer runLock.Unlock()
 
 	mode := strings.ToLower(tunnel.Mode().String())
 	graph := backend.RoutingGraph{
@@ -858,14 +859,15 @@ func (backendInspection) GroupSelections(ctx context.Context, names []string) (m
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for !runLock.TryRLock() {
+	// Exclusive lock required: mihomo Fallback.Now() clears selected without internal sync.
+	for !runLock.TryLock() {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	defer runLock.RUnlock()
+	defer runLock.Unlock()
 	proxies := tunnel.Proxies()
 	out := make(map[string]string, len(names))
 	for _, name := range names {
@@ -1064,8 +1066,9 @@ func readBackendProxyPins(ctx context.Context) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	runLock.RLock()
-	defer runLock.RUnlock()
+	// Exclusive lock required: Fallback.MarshalJSON() calls Now(), which may clear selected.
+	runLock.Lock()
+	defer runLock.Unlock()
 	result := map[string]string{}
 	for name, proxy := range tunnel.Proxies() {
 		if proxy.Type() != constant.Fallback {
