@@ -538,6 +538,15 @@ class CoreController {
     unawaited(_invokeUnobserved(CoreMethod.startLog));
   }
 
+  Future<void> syncStartLog() async {
+    final acknowledged = await _invokeDiagnostic<bool>(
+      method: CoreMethod.startLog,
+    );
+    if (acknowledged != true) {
+      throw StateError('Log stream start was not acknowledged');
+    }
+  }
+
   void stopLog() {
     unawaited(_invokeUnobserved(CoreMethod.stopLog));
   }

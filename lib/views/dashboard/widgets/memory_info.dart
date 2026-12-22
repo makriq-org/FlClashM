@@ -379,7 +379,11 @@ class _MemoryDetailSheetState extends ConsumerState<MemoryDetailSheet>
     if (core == null) {
       return [ListItem(title: Text(appLocalizations.memoryCoreNotRunning))];
     }
-    final total = snapshot.coreTotal;
+    // Go's heapIdle includes spans already returned to the OS (HeapReleased),
+    // which are not part of RSS. Using max(coreTotal, runtimeTotal) keeps every
+    // row in [0%, 100%] and the breakdown summing to 100% whether RSS exceeds
+    // runtimeTotal (with coreOther shown) or runtimeTotal exceeds RSS.
+    final total = max(snapshot.coreTotal, core.runtimeTotal);
     return [
       _MemoryRow(
         label: appLocalizations.memoryCoreHeapInuse,

@@ -137,20 +137,25 @@ class Providers extends _$Providers with AutoDisposeNotifierMixin {
     value = newState;
   }
 
-  Future<void> syncProviders() async {
+  int _syncSeq = 0;
+
+  Future<bool> syncProviders() async {
+    final seq = ++_syncSeq;
     try {
       final providers = await ref
           .read(coreHandlerProvider)
           .getExternalProviders();
-      if (!ref.mounted) {
-        return;
+      if (!ref.mounted || seq != _syncSeq) {
+        return false;
       }
       value = providers;
+      return true;
     } catch (error) {
       commonPrint.log(
         'syncProviders error: $error',
         logLevel: coreFailureLogLevel(error),
       );
+      return false;
     }
   }
 }

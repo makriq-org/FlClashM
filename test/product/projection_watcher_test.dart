@@ -174,4 +174,45 @@ void main() {
     expect(observe('b', null, 3), ProjectionChange.none);
     expect(observe('b', 'b', 3), ProjectionChange.none);
   });
+
+  testWidgets('host restoration retries when startLog is not acknowledged', (
+    tester,
+  ) async {
+    var startLogAttempts = 0;
+    final calls = <String>[];
+    final core = CoreController.scoped(
+      legacyInvoke: (method, data) async {
+        calls.add(method);
+        if (method == 'setHostActive') {
+          return true;
+        }
+        if (method == 'startLog') {
+          return ++startLogAttempts >= 2;
+        }
+        return null;
+      },
+    );
+    final errors = <Object>[];
+    final visibility = HostVisibilityProjection(onError: errors.add);
+    Future<void> restore() async {
+      await core.syncHostActive(true);
+      await core.syncStartLog();
+    }
+
+    visibility.synchronize('replacement', restore);
+    await tester.pump();
+    await tester.pump();
+    expect(calls, ['setHostActive', 'startLog']);
+    expect(errors, hasLength(1));
+
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(calls, ['setHostActive', 'startLog', 'setHostActive', 'startLog']);
+
+    // Already synchronized for this instance: no duplicate startLog.
+    visibility.synchronize('replacement', restore);
+    await tester.pump();
+    expect(calls, ['setHostActive', 'startLog', 'setHostActive', 'startLog']);
+    visibility.dispose();
+  });
 }

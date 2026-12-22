@@ -18,8 +18,10 @@ class FrontendProjection {
   Timer? _ticker;
   var _hostVisibility = HostVisibilityProjection();
   final _watcher = ProjectionWatcher();
+  var _providersSyncPending = false;
   void attach(ProviderContainer container) {
     _container = container;
+    _providersSyncPending = false;
     _hostVisibility.dispose();
     _hostVisibility = HostVisibilityProjection(
       onError: (error) => commonPrint.log('Backend visibility: $error'),
@@ -117,7 +119,7 @@ class FrontendProjection {
         final core = c.read(coreHandlerProvider);
         await core.syncHostActive(c.read(appVisibleProvider));
         if (c.read(appSettingProvider).openLogs) {
-          core.startLog();
+          await core.syncStartLog();
         }
       });
       final changed = _watcher.observe(
@@ -125,7 +127,10 @@ class FrontendProjection {
         appliedProfileId: backendClient.runtimeView['profileId'] as String?,
         generation: (runtime['appliedGeneration'] as num?)?.toInt(),
       );
-      if (changed != ProjectionChange.none || c.read(groupsProvider).isEmpty) {
+      final needGroups =
+          changed != ProjectionChange.none || c.read(groupsProvider).isEmpty;
+      final needProviders = needGroups || _providersSyncPending;
+      if (needGroups || needProviders) {
         if (changed == ProjectionChange.profile) {
           c.read(delayDataSourceProvider.notifier).value = {};
           c.read(requestsProvider.notifier).value = FixedList(
@@ -139,8 +144,13 @@ class FrontendProjection {
           c.read(logsProvider.notifier).value = FixedList(maxLogsLength);
         }
         await Future.wait([
-          c.read(proxiesActionProvider.notifier).updateGroups(),
-          c.read(providersProvider.notifier).syncProviders(),
+          if (needGroups) c.read(proxiesActionProvider.notifier).updateGroups(),
+          if (needProviders)
+            c.read(providersProvider.notifier).syncProviders().then((ok) {
+              if (identical(_container, c)) {
+                _providersSyncPending = !ok;
+              }
+            }),
         ]);
       }
     });

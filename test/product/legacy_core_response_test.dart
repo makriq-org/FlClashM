@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flclashx/common/common.dart';
@@ -225,13 +226,63 @@ void main() {
     );
     addTearDown(container.dispose);
 
-    await container.read(providersProvider.notifier).syncProviders();
+    expect(await container.read(providersProvider.notifier).syncProviders(), isTrue);
     expect(container.read(providersProvider).map((p) => p.name), ['sub-a']);
     expect(container.read(providersProvider).single.count, 12);
 
     shouldFail = true;
-    await container.read(providersProvider.notifier).syncProviders();
+    expect(await container.read(providersProvider.notifier).syncProviders(), isFalse);
     expect(container.read(providersProvider).map((p) => p.name), ['sub-a']);
+  });
+
+  test('providers sync drops stale out-of-order responses', () async {
+    final first = Completer<String>();
+    final second = Completer<String>();
+    var calls = 0;
+    final core = CoreController.scoped(
+      legacyInvoke: (method, data) {
+        expect(method, 'getExternalProviders');
+        return ++calls == 1 ? first.future : second.future;
+      },
+    );
+    final container = ProviderContainer(
+      overrides: [coreHandlerProvider.overrideWithValue(core)],
+    );
+    addTearDown(container.dispose);
+
+    final notifier = container.read(providersProvider.notifier);
+    final oldSync = notifier.syncProviders();
+    final newSync = notifier.syncProviders();
+
+    second.complete(
+      jsonEncode([
+        {
+          'name': 'profile-b',
+          'type': 'Proxy',
+          'vehicle-type': 'HTTP',
+          'count': 2,
+          'path': '/providers/profile-b',
+          'update-at': '2026-12-19T10:00:00Z',
+        },
+      ]),
+    );
+    expect(await newSync, isTrue);
+    expect(container.read(providersProvider).map((p) => p.name), ['profile-b']);
+
+    first.complete(
+      jsonEncode([
+        {
+          'name': 'profile-a',
+          'type': 'Proxy',
+          'vehicle-type': 'HTTP',
+          'count': 1,
+          'path': '/providers/profile-a',
+          'update-at': '2026-12-19T09:00:00Z',
+        },
+      ]),
+    );
+    expect(await oldSync, isFalse);
+    expect(container.read(providersProvider).map((p) => p.name), ['profile-b']);
   });
 
   testWidgets('CoreManager handles loaded("all") and single-provider loaded events', (
@@ -365,4 +416,49 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'MemoryDetailSheet keeps core breakdown percentages within 100% when heapIdle exceeds RSS',
+    (tester) async {
+      const coreRss = 4 * 1024 * 1024;
+      const coreHeap = 2 * 1024 * 1024;
+      const coreIdle = 64 * 1024 * 1024;
+      const coreStack = 1 * 1024 * 1024;
+      const coreOther = 1 * 1024 * 1024;
+      const snapshot = MemorySnapshot(
+        app: 20 * 1024 * 1024,
+        coreTotal: coreRss,
+        core: CoreMemoryStats(
+          rss: coreRss,
+          heapInuse: coreHeap,
+          heapIdle: coreIdle,
+          stackInuse: coreStack,
+          runtimeOther: coreOther,
+        ),
+      );
+      await tester.pumpWidget(
+        TestApp(
+          wrapInProviderScope: true,
+          child: MemoryDetailSheet(
+            initial: snapshot,
+            memoryReader: () async => snapshot,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Core section header keeps RSS, while heapIdle share uses runtimeTotal
+      // (64 / 68 = 94.1%) instead of exceeding 100% against RSS.
+      expect(find.text(coreRss.traffic.show), findsOneWidget);
+      expect(find.text('94.1%'), findsOneWidget);
+      for (final widget in tester.widgetList<Text>(find.byType(Text))) {
+        final text = widget.data;
+        if (text != null && text.endsWith('%')) {
+          final value = double.parse(text.substring(0, text.length - 1));
+          expect(value, lessThanOrEqualTo(100.0));
+        }
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }
