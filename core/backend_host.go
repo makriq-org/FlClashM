@@ -242,6 +242,7 @@ func openApplicationBackend(options backendHostOptions) error {
 	app, err := application.Open(application.Options{
 		ReadProviderResource: readBackendProviderResource,
 		ReadProxyDefinition:  readBackendProxyDefinition,
+		InspectProxy:         inspectBackendProxy,
 		ReadProxyPins:        readBackendProxyPins,
 		RefreshNetwork: func(ctx context.Context) error {
 			var ok bool

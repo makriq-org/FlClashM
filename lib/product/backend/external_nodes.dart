@@ -7,21 +7,46 @@ typedef ExternalNodeScope = ({
   String? profile,
   bool running,
 });
-typedef ExternalNodeStamp = (ExternalNodeScope?, ExternalNodeStatus?);
+typedef ExternalNodeStamp = (ExternalNodeScope?, Object?);
+
+/// Canonical human-readable protocol label for built-in external transports.
+String externalNodeDisplayType(String type) => switch (type) {
+  'byedpi' => 'ByeDPI',
+  'soar' => 'Soar',
+  'olcrtc' => 'OlcRTC',
+  'stormdns' => 'StormDNS',
+  'qwdtt' => 'qWDTT',
+  'naiveproxy' => 'NaiveProxy',
+  _ => type,
+};
 
 /// A presentation epoch changes with identity, sleep or startup readiness. A real
 /// failure of an awake process must still accept its delay-test result.
 class ExternalNodeStatus {
   ExternalNodeStatus(
     this.id, {
+    required this.epoch,
+    required this.type,
+    required this.state,
     required this.sleeping,
     required this.awake,
     required this.starting,
+    required this.degraded,
+    required this.selectionPending,
+    required this.strategyVerified,
   });
   final String id;
+  final Object epoch;
+  final String type;
+  final String state;
   final bool sleeping;
   final bool awake;
   final bool starting;
+  final bool degraded;
+  final bool selectionPending;
+  final bool strategyVerified;
+
+  String get displayType => externalNodeDisplayType(type);
 }
 
 class ExternalNodes {
@@ -29,8 +54,9 @@ class ExternalNodes {
   final ExternalNodeScope? scope;
   final Map<String, ExternalNodeStatus> nodes;
 
+  ExternalNodeStatus? status(String name) => nodes[name];
   bool sleeping(String name) => nodes[name]?.sleeping == true;
-  ExternalNodeStamp stamp(String name) => (scope, nodes[name]);
+  ExternalNodeStamp stamp(String name) => (scope, nodes[name]?.epoch);
   bool accepts(String name, ExternalNodeStamp stamp) =>
       !sleeping(name) && this.stamp(name) == stamp;
 }
@@ -69,22 +95,40 @@ class ExternalNodesProjection extends Notifier<ExternalNodes> {
         final name = raw['name'];
         final id = raw['nodeId'];
         if (name is! String || name.isEmpty || id is! String) continue;
+        final type = raw['type'] as String? ?? '';
+        final nodeState = raw['state'] as String? ?? '';
         final awake = raw['awake'] == true;
-        final starting = raw['state'] == 'starting';
-        final sleeping = raw['state'] == 'sleeping' && raw['awake'] == false;
+        final starting = nodeState == 'starting';
+        final sleeping = nodeState == 'sleeping' && raw['awake'] == false;
+        final degraded = nodeState == 'degraded';
+        final selectionPending = raw['selectionPending'] == true;
+        final strategyVerified = raw['strategyVerified'] == true;
         final old = state.scope == scope ? state.nodes[name] : null;
-        nodes[name] =
+        final sameEpoch =
             old != null &&
-                old.id == id &&
-                old.sleeping == sleeping &&
-                old.awake == awake &&
-                old.starting == starting
+            old.id == id &&
+            old.sleeping == sleeping &&
+            old.awake == awake &&
+            old.starting == starting;
+        nodes[name] =
+            sameEpoch &&
+                old.type == type &&
+                old.state == nodeState &&
+                old.degraded == degraded &&
+                old.selectionPending == selectionPending &&
+                old.strategyVerified == strategyVerified
             ? old
             : ExternalNodeStatus(
                 id,
+                epoch: sameEpoch ? old.epoch : Object(),
+                type: type,
+                state: nodeState,
                 sleeping: sleeping,
                 awake: awake,
                 starting: starting,
+                degraded: degraded,
+                selectionPending: selectionPending,
+                strategyVerified: strategyVerified,
               );
       }
     }

@@ -121,6 +121,33 @@ func (a *App) Handle(raw []byte) []byte {
 				response.Result = inspectResource(data)
 			}
 		}
+	case "proxy.inspect":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err = decodeParams(request.Input, &p); err == nil {
+			if p.Name == "" {
+				err = errors.New("proxy name is required")
+			} else {
+				var result map[string]any
+				if a.inspectProxy != nil {
+					result, err = a.inspectProxy(a.ctx, p.Name)
+				}
+				// A built-in node is described even when mihomo cannot inspect it.
+				node, hasNode := a.runtime.InspectNode(p.Name)
+				if err == nil || hasNode {
+					err = nil
+					if result == nil {
+						result = map[string]any{"name": p.Name}
+					}
+					if hasNode {
+						result["node"] = node
+						result["displayType"] = node.DisplayType
+					}
+					response.Result = result
+				}
+			}
+		}
 	case "authoring.resource.read":
 		var p struct {
 			Collection string          `json:"collection"`
@@ -378,7 +405,7 @@ func (a *App) submit(request backend.Request) (Receipt, error) {
 		return Receipt{}, errors.New("data reset in progress")
 	}
 	switch request.Method {
-	case "authoring.copyProxy", "provider.export", "authoring.resource.export", "storage.clearCache", "storage.collect", "profile.clearCache", "authoring.replace", "authoring.import", "authoring.resource.update", "resource.put", "resource.refresh", "profile.render", "subscription.update", "ui.attach", "ui.detach", "data.reset", "settings.patch", "profile.put", "profile.delete", "profile.select", "profile.reorder", "profile.validate", "profile.export", "proxy.select", "subscription.refresh", "profile.import.url", "profile.import.file", "backup.export", "backup.restore":
+	case "authoring.copyProxy", "provider.export", "authoring.resource.export", "storage.clearCache", "storage.collect", "profile.clearCache", "authoring.replace", "authoring.import", "authoring.resource.update", "resource.put", "resource.refresh", "profile.render", "subscription.update", "ui.attach", "ui.detach", "data.reset", "settings.patch", "profile.put", "profile.delete", "profile.select", "profile.reorder", "profile.validate", "profile.export", "proxy.select", "node.restart", "node.reselect", "subscription.refresh", "profile.import.url", "profile.import.file", "backup.export", "backup.restore":
 	default:
 		return Receipt{}, errors.New("unsupported application command")
 	}
