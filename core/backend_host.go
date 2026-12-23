@@ -242,12 +242,13 @@ func openApplicationBackend(options backendHostOptions) error {
 	app, err := application.Open(application.Options{
 		ReadProviderResource: readBackendProviderResource,
 		ReadProxyDefinition:  readBackendProxyDefinition,
+		InspectProxy:         inspectBackendProxy,
 		ReadProxyPins:        readBackendProxyPins,
 		RefreshNetwork: func(ctx context.Context) error {
 			var ok bool
 			return platformBroker.Call(ctx, "network.refresh", nil, &ok)
 		},
-		Directory:            filepath.Join(options.Home, "backend"), LegacySettings: options.Legacy, LegacyRunning: options.LegacyRunning, LegacyTimeZone: options.TimeZone, LegacyUTCOffset: options.UTCOffset,
+		Directory: filepath.Join(options.Home, "backend"), LegacySettings: options.Legacy, LegacyRunning: options.LegacyRunning, LegacyTimeZone: options.TimeZone, LegacyUTCOffset: options.UTCOffset,
 		Compiler: compiler, ValidateSource: func(ctx context.Context, source string) error {
 			// Validation uses exactly the normal preparation pipeline, without
 			// installing a plan or starting a process.
@@ -268,7 +269,7 @@ func openApplicationBackend(options backendHostOptions) error {
 	}
 	applicationBackend = app
 	backendNodeCompiler.Store(nodeCompiler)
-	_, events, _ := app.Subscribe(1)
+	_, events, _ := app.Subscribe(32)
 	go func() {
 		for event := range events {
 			sendMessage(Message{Type: "backend", Data: event})
@@ -704,6 +705,7 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 	if err := ctx.Err(); err != nil {
 		return backend.RoutingGraph{}, err
 	}
+	// Exclusive lock required: mihomo Fallback.Now() clears selected without internal sync.
 	for !runLock.TryLock() {
 		select {
 		case <-ctx.Done():
@@ -853,6 +855,35 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 	return graph, nil
 }
 
+func (backendInspection) GroupSelections(ctx context.Context, names []string) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Exclusive lock required: mihomo Fallback.Now() clears selected without internal sync.
+	for !runLock.TryLock() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer runLock.Unlock()
+	proxies := tunnel.Proxies()
+	out := make(map[string]string, len(names))
+	for _, name := range names {
+		p, ok := proxies[name]
+		if !ok {
+			continue
+		}
+		if group, ok := p.Adapter().(outboundgroup.ProxyGroup); ok {
+			if now := group.Now(); now != "" {
+				out[name] = now
+			}
+		}
+	}
+	return out, nil
+}
+
 func (backendInspection) Connections(ctx context.Context) ([][]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -866,9 +897,9 @@ func (backendInspection) Connections(ctx context.Context) ([][]string, error) {
 }
 
 func (backendInspection) ProbeProxy(ctx context.Context, name string, probe backend.GroupProbe) (bool, error) {
-	runLock.Lock()
+	runLock.RLock()
 	p := proxiesWithProviders()[name]
-	runLock.Unlock()
+	runLock.RUnlock()
 	if p == nil {
 		return false, errors.New("unknown proxy")
 	}
@@ -885,7 +916,7 @@ func (backendInspection) RefreshFallbackGroups(ctx context.Context, names []stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for !runLock.TryLock() {
+	for !runLock.TryRLock() {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -911,7 +942,7 @@ func (backendInspection) RefreshFallbackGroups(ctx context.Context, names []stri
 			}
 		}
 	}
-	runLock.Unlock()
+	runLock.RUnlock()
 	for _, provider := range providers {
 		go func(pd cp.ProxyProvider) {
 			pd.HealthCheck()
@@ -1035,10 +1066,11 @@ func readBackendProxyPins(ctx context.Context) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Exclusive lock required: Fallback.MarshalJSON() calls Now(), which may clear selected.
 	runLock.Lock()
 	defer runLock.Unlock()
 	result := map[string]string{}
-	for name, proxy := range proxiesWithProviders() {
+	for name, proxy := range tunnel.Proxies() {
 		if proxy.Type() != constant.Fallback {
 			continue
 		}

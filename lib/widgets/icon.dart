@@ -295,17 +295,26 @@ class _ImageCacheWidgetState extends State<ImageCacheWidget> {
   @override
   void initState() {
     super.initState();
-    _bytesNotifier = ValueNotifier(_remoteIcons[widget.src]);
-    _getImageFormCache();
+    final cached = _remoteIcons[widget.src];
+    _bytesNotifier = ValueNotifier(cached);
+    if (cached == null) {
+      _getImageFormCache();
+    }
   }
 
   @override
   void didUpdateWidget(covariant ImageCacheWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.src != widget.src) {
-      _bytesNotifier.value = _remoteIcons[widget.src];
+      final cached = _remoteIcons[widget.src];
+      _bytesNotifier.value = cached;
       _loadEnded = false;
-      _getImageFormCache();
+      if (cached == null) {
+        _getImageFormCache();
+      } else {
+        _streamSubscription?.cancel();
+        _streamSubscription = null;
+      }
     }
   }
 

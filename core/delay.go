@@ -208,7 +208,7 @@ var runtimeNodes = func() []backend.NodeSnapshot {
 	if app == nil {
 		return nil
 	}
-	return app.Snapshot().Runtime.Nodes
+	return app.RuntimeSnapshot().Nodes
 }
 
 // A node whose adapter panics must not take the Core down or leave the group

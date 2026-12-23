@@ -444,6 +444,7 @@ class FloatingScrollbar extends StatefulWidget {
 }
 
 class _FloatingScrollbarState extends State<FloatingScrollbar> {
+  final _positionTick = ValueNotifier<int>(0);
   var _hintVisible = false;
   var _hintMounted = false;
   double? _scrubRate;
@@ -471,12 +472,13 @@ class _FloatingScrollbarState extends State<FloatingScrollbar> {
   void dispose() {
     _hideTimer?.cancel();
     widget.controller.removeListener(_syncPosition);
+    _positionTick.dispose();
     super.dispose();
   }
 
   void _syncPosition() {
     if (_hintMounted && mounted) {
-      setState(() {});
+      _positionTick.value++;
     }
   }
 
@@ -553,34 +555,8 @@ class _FloatingScrollbarState extends State<FloatingScrollbar> {
     final hintGap = isTouchPlatform(Theme.of(context).platform) ? 40.0 : 20.0;
     return LayoutBuilder(
       builder: (context, constraints) {
-        String? label;
-        var top = 0.0;
-        if (_hintMounted && widget.controller.hasClients) {
-          final metrics = widget.controller.position;
-          if (metrics.maxScrollExtent > metrics.minScrollExtent) {
-            final scrollableExtent =
-                metrics.maxScrollExtent - metrics.minScrollExtent;
-            final fraction =
-                ((metrics.pixels - metrics.minScrollExtent) / scrollableExtent)
-                    .clamp(0.0, 1.0);
-            // Continuous clamp: the pill stays clear of the bottom inset at any
-            // height.
-            final half = _pillHeight / 2;
-            final limit =
-                (constraints.maxHeight - bottomInset - _bottomInsetGap).clamp(
-                  0.0,
-                  double.infinity,
-                );
-            top = _thumbCenter(
-              metrics,
-              constraints.maxHeight,
-              MediaQuery.paddingOf(context) +
-                  barPadding +
-                  EdgeInsets.only(top: _barClearance(context)),
-            ).clamp(half, max(half, limit - half));
-            label = widget.hintBuilder(fraction);
-          }
-        }
+        final mediaPadding = MediaQuery.paddingOf(context);
+        final barClearance = _barClearance(context);
         return Stack(
           children: [
             CommonScrollBar(
@@ -592,36 +568,71 @@ class _FloatingScrollbarState extends State<FloatingScrollbar> {
             ),
             // Outlives the label, so the fade-out still ends and unmounts it.
             if (_hintMounted)
-              Positioned(
-                right: hintGap,
-                top: top,
-                child: FractionalTranslation(
-                  translation: const Offset(0, -0.5),
-                  child: IgnorePointer(
-                    child: AnimatedOpacity(
-                      opacity: _hintVisible ? 1 : 0,
-                      duration: const Duration(milliseconds: 150),
-                      onEnd: () {
-                        if (!_hintVisible) {
-                          setState(() => _hintMounted = false);
-                        }
-                      },
-                      child: label == null
-                          ? const SizedBox.shrink()
-                          : _MeasureSize(
-                              onChanged: (size) {
-                                if (mounted && size.height != _pillHeight) {
-                                  setState(() => _pillHeight = size.height);
-                                }
-                              },
-                              child: _ScrollbarHintPill(
-                                label: label,
-                                scrubRate: _scrubRate,
-                              ),
-                            ),
+              ValueListenableBuilder<int>(
+                valueListenable: _positionTick,
+                builder: (context, _, _) {
+                  String? label;
+                  var top = 0.0;
+                  if (widget.controller.hasClients) {
+                    final metrics = widget.controller.position;
+                    if (metrics.maxScrollExtent > metrics.minScrollExtent) {
+                      final scrollableExtent =
+                          metrics.maxScrollExtent - metrics.minScrollExtent;
+                      final fraction =
+                          ((metrics.pixels - metrics.minScrollExtent) /
+                                  scrollableExtent)
+                              .clamp(0.0, 1.0);
+                      // Continuous clamp: the pill stays clear of the bottom
+                      // inset at any height.
+                      final half = _pillHeight / 2;
+                      final limit =
+                          (constraints.maxHeight -
+                                  bottomInset -
+                                  _bottomInsetGap)
+                              .clamp(0.0, double.infinity);
+                      top = _thumbCenter(
+                        metrics,
+                        constraints.maxHeight,
+                        mediaPadding +
+                            barPadding +
+                            EdgeInsets.only(top: barClearance),
+                      ).clamp(half, max(half, limit - half));
+                      label = widget.hintBuilder(fraction);
+                    }
+                  }
+                  return Positioned(
+                    right: hintGap,
+                    top: top,
+                    child: FractionalTranslation(
+                      translation: const Offset(0, -0.5),
+                      child: IgnorePointer(
+                        child: AnimatedOpacity(
+                          opacity: _hintVisible ? 1 : 0,
+                          duration: const Duration(milliseconds: 150),
+                          onEnd: () {
+                            if (!_hintVisible) {
+                              setState(() => _hintMounted = false);
+                            }
+                          },
+                          child: label == null
+                              ? const SizedBox.shrink()
+                              : _MeasureSize(
+                                  onChanged: (size) {
+                                    if (mounted && size.height != _pillHeight) {
+                                      _pillHeight = size.height;
+                                      _positionTick.value++;
+                                    }
+                                  },
+                                  child: _ScrollbarHintPill(
+                                    label: label,
+                                    scrubRate: _scrubRate,
+                                  ),
+                                ),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
+                  );
+                },
               ),
           ],
         );

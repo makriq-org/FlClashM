@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import '../product/backend/frontend_projection.dart';
 import '../product/backend/frontend_settings.dart';
 
 import 'package:flclashx/common/common.dart';
@@ -54,12 +55,21 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
     }, fireImmediately: true);
     ref.listenManual(needUpdateGroupsProvider, (prev, next) {
       if (prev != next) {
+        if (prev != null &&
+            !next.isProxies &&
+            prev.sortNum == next.sortNum &&
+            prev.sortType == next.sortType) {
+          return;
+        }
         ref.read(proxiesActionProvider.notifier).updateGroupsDebounce();
       }
     });
     // A provider nobody listens to is paused and would miss the updates.
-    ref.listenManual(appVisibleProvider, (_, visible) {
+    ref.listenManual(appVisibleProvider, (prev, visible) {
       ref.read(coreHandlerProvider).setHostActive(visible);
+      if (prev == false && visible) {
+        frontendProjection.syncRuntime();
+      }
     }, fireImmediately: true);
     ref.listenManual(profileSettingsActionProvider, (_, _) {});
   }

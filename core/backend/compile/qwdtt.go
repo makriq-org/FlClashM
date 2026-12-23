@@ -130,6 +130,8 @@ func buildQwdtt(raw Object, node *Node, serviceUser, servicePassword string) err
 	// до подъёма туннеля. Публичные резолверы на мобильных сетях часто
 	// заблокированы, поэтому system означает DNS физической сети; адреса
 	// подставляет host при запуске узла.
+	node.Metadata["display-mode"] = tunnel
+	node.Metadata["display-transport"] = transport
 	if dns == "system" {
 		native["go-dns"] = "operator"
 		node.Metadata["depends-on-system-dns"] = "true"

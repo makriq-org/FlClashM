@@ -403,27 +403,10 @@ func (c *runtimeCoordinator) platformCommand(ctx context.Context, command Engine
 				if err := c.nodeOptions.Adapter.Stop(ctx, id); err != nil {
 					return err
 				}
-				err := c.nodeOptions.Adapter.Prepare(ctx, n.plan.Clone())
-				if err == nil && n.auto != nil {
-					err = c.selectForeground(ctx, n)
-				}
-				if err == nil {
-					err = c.launchNode(ctx, n, isHeavyNode(n.plan.Type))
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if err != nil {
-					if isDemandManaged(n.plan) {
-						n.awake = false
-						n.observed = "sleeping"
-						n.wakeFailures++
-						n.retryUntil = now.Add(wakeBackoff(n.wakeFailures))
-					} else {
-						n.awake = true
-						n.observed = "degraded"
-						n.retryUntil = now.Add(5 * time.Minute)
-					}
+				// A failed start is kept in the node state for the node loop.
+				_ = c.relaunchNode(ctx, n)
+				if err := ctx.Err(); err != nil {
+					return err
 				}
 			}
 		}

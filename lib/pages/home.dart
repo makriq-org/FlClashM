@@ -384,6 +384,8 @@ class _FadeTabPage extends StatelessWidget {
     required this.child,
   });
 
+  static final Listenable _never = Listenable.merge(const []);
+
   final PageController controller;
   final int position;
   final bool enabled;
@@ -400,12 +402,11 @@ class _FadeTabPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: controller,
+      animation: enabled ? controller : _never,
       builder: (_, child) {
-        final offset = _delta;
-        final delta = enabled ? offset : 0.0;
+        final delta = enabled ? _delta : 0.0;
         return FractionalTranslation(
-          translation: Offset(-delta, 0),
+          translation: delta == 0 ? Offset.zero : Offset(-delta, 0),
           child: Opacity(opacity: 1 - delta.abs(), child: child),
         );
       },

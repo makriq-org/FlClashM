@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'dart:ui' as ui show ImageFilter;
 
 import 'package:flclashx/common/common.dart';
 import 'package:flclashx/enum/enum.dart';
@@ -80,10 +81,18 @@ ThemeData watchAppTheme(WidgetRef ref, Brightness brightness) {
   return theme;
 }
 
-class ThemeManager extends ConsumerWidget {
+class ThemeManager extends ConsumerStatefulWidget {
   final Widget child;
 
   const ThemeManager({super.key, required this.child});
+
+  @override
+  ConsumerState<ThemeManager> createState() => _ThemeManagerState();
+}
+
+class _ThemeManagerState extends ConsumerState<ThemeManager> {
+  ({double textScaleFactor, Locale? locale, TextTheme textTheme})? _measureKey;
+  Measure? _measure;
 
   Widget _buildSystemUi(Widget child) {
     if (!system.isAndroid) {
@@ -114,8 +123,8 @@ class ThemeManager extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, ref) {
-    final textScale = ref.read(
+  Widget build(BuildContext context) {
+    final textScale = ref.watch(
       themeSettingProvider.select((state) => state.textScale),
     );
     final double textScaleFactor = max(
@@ -126,7 +135,16 @@ class ThemeManager extends ConsumerWidget {
       minTextScale,
     );
 
-    final measure = Measure.of(context, textScaleFactor);
+    final nextMeasureKey = (
+      textScaleFactor: textScaleFactor,
+      locale: Localizations.maybeLocaleOf(context),
+      textTheme: Theme.of(context).textTheme,
+    );
+    if (_measure == null || _measureKey != nextMeasureKey) {
+      _measureKey = nextMeasureKey;
+      _measure = Measure.of(context, textScaleFactor);
+    }
+    final measure = _measure!;
     globalState.measure = measure;
     return MeasureScope(
       measure: measure,
@@ -141,7 +159,7 @@ class ThemeManager extends ConsumerWidget {
                     .updateViewSize(
                       Size(constraints.maxWidth, constraints.maxHeight),
                     );
-                return _PanelBackdrop(child: _buildSystemUi(child));
+                return _PanelBackdrop(child: _buildSystemUi(widget.child));
               },
             ),
           ),
@@ -233,7 +251,9 @@ class _LiquidGlassSettingState extends ConsumerState<_LiquidGlassSetting> {
     if (_kept || _shown == LiquidGlassMode.none) {
       return;
     }
-    if (!_load.overloadedAfter(timings.map((t) => t.rasterDuration))) {
+    if (!_load.overloadedAfter(
+      timings.map((t) => t.buildDuration + t.rasterDuration),
+    )) {
       return;
     }
     setState(() => _cap = LiquidGlassMode.values[_shown.index - 1]);
@@ -262,15 +282,23 @@ class _LiquidGlassSettingState extends ConsumerState<_LiquidGlassSetting> {
     final chosen = ref.watch(
       themeSettingProvider.select((state) => state.liquidGlass),
     );
+    final refreshRate = View.maybeOf(context)?.display.refreshRate ?? 60.0;
+    if (refreshRate > 0) {
+      _load.frameBudget = Duration(
+        microseconds: (1000000 / max(60.0, refreshRate)).round(),
+      );
+    }
     final mode = chosen.index < _cap.index ? chosen : _cap;
     _shown = mode;
+    final useHostCapture =
+        mode != LiquidGlassMode.none && ui.ImageFilter.isShaderFilterSupported;
     return LiquidGlassScope(
       enabled: mode != LiquidGlassMode.none,
       quality: mode == LiquidGlassMode.ultra
           ? LiquidGlassQuality.ultra
           : LiquidGlassQuality.standard,
       child: LiquidGlassHost(
-        enabled: mode != LiquidGlassMode.none,
+        enabled: useHostCapture,
         child: widget.child,
       ),
     );

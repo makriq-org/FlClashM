@@ -20,6 +20,7 @@ internal object PackageIconFiles {
         val directory = File(context.cacheDir, "package-icons").apply { check(isDirectory || mkdirs()) }
         val target = File(directory, key)
         val now = System.currentTimeMillis()
+        var wrote = false
         if (!target.isFile || target.length() == 0L || now - target.lastModified() > TTL_MILLIS) {
             val icon = if (info == null) manager.defaultActivityIcon else
                 runCatching { manager.getApplicationIcon(packageName) }.getOrDefault(manager.defaultActivityIcon)
@@ -30,14 +31,17 @@ internal object PackageIconFiles {
                     check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) { "Icon encoding failed" }
                 }
                 check(temporary.renameTo(target)) { "Icon cache publication failed" }
+                wrote = true
             } finally {
                 temporary.delete()
                 bitmap.recycle()
             }
         }
         target.setLastModified(now)
-        directory.listFiles()?.filter { it != target }?.sortedByDescending { it.lastModified() }
-            ?.drop(MAX_FILES - 1)?.forEach { it.delete() }
+        if (wrote) {
+            directory.listFiles()?.filter { it != target }?.sortedByDescending { it.lastModified() }
+                ?.drop(MAX_FILES - 1)?.forEach { it.delete() }
+        }
         return target.absolutePath
     }
 }

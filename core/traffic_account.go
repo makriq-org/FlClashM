@@ -48,7 +48,13 @@ func publishTrafficProxies(proxies map[string]constant.Proxy, providers map[stri
 
 func (s *trafficProxySnapshot) isDirect(chain constant.Chain) bool {
 	name := chain.Last()
+	if name == "DIRECT" {
+		return true
+	}
 	if s != nil {
+		if kind, ok := s.types[name]; ok {
+			return kind == constant.Direct
+		}
 		for _, p := range s.providers {
 			for _, proxy := range p.Proxies() {
 				if proxy.Name() == name {
@@ -56,11 +62,8 @@ func (s *trafficProxySnapshot) isDirect(chain constant.Chain) bool {
 				}
 			}
 		}
-		if kind, ok := s.types[name]; ok {
-			return kind == constant.Direct
-		}
 	}
-	return name == "DIRECT"
+	return false
 }
 
 // The TUN listener asserts provider.Tunnel without checking and the by-name
@@ -140,6 +143,7 @@ const (
 
 type trafficAccount struct {
 	proxies   *trafficProxySnapshot
+	settled   atomic.Uint32
 	mu        sync.Mutex
 	metadata  *constant.Metadata
 	udp       bool
@@ -152,6 +156,13 @@ type trafficAccount struct {
 }
 
 func (a *trafficAccount) add(up, down int64) {
+	switch routeKind(a.settled.Load()) {
+	case routeDirect:
+		return
+	case routeProxied:
+		proxiedTraffic.add(up, down)
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.route == routeUnknown && a.lookupDue() {
@@ -201,6 +212,7 @@ func (a *trafficAccount) settle(tracker statistic.Tracker) {
 		proxiedTraffic.add(a.up, a.down)
 	}
 	a.up, a.down = 0, 0
+	a.settled.Store(uint32(a.route))
 	onTrackerFound(tracker)
 }
 
@@ -275,7 +287,6 @@ func (t *udpRouteTable) routeFor(metadata *constant.Metadata) *trafficAccount {
 	key := metadata.SourceAddrPort()
 	now := time.Now()
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.calls++
 	if t.calls%udpRouteSweepGap == 0 {
 		for key, route := range t.routes {
@@ -290,6 +301,7 @@ func (t *udpRouteTable) routeFor(metadata *constant.Metadata) *trafficAccount {
 		t.routes[key] = route
 	}
 	route.lastSeen = now
+	t.mu.Unlock()
 	route.recheck(now)
 	return &route.trafficAccount
 }
@@ -303,6 +315,7 @@ func (r *udpRoute) recheck(now time.Time) {
 	tracker := findTracker(r.matches)
 	if tracker == nil {
 		r.route, r.lookups, r.lookedUp = routeUnknown, 0, time.Time{}
+		r.settled.Store(uint32(routeUnknown))
 		return
 	}
 	r.verified = now

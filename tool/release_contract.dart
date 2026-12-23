@@ -7,7 +7,6 @@ const androidGradlePath = 'android/app/build.gradle.kts';
 const runtimeConstantsPath = 'lib/common/constant.dart';
 const appUpdateManifestPath = 'lib/product/services/app_update_manifest.dart';
 const buildWorkflowPath = '.github/workflows/build.yaml';
-const continuityWorkflowPath = '.github/workflows/continuity.yaml';
 const setupPath = 'setup.dart';
 const releaseTemplatePath = '.github/release_template.md';
 const preReleaseTemplatePath = '.github/pre_release_template.md';

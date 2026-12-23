@@ -83,6 +83,7 @@ class BackendClient {
   final Stream<Map<String, dynamic>> _events;
   final Stream<void> _reconnects;
   final _changes = StreamController<Map<String, dynamic>>.broadcast(sync: true);
+  final _changeNotifications = StreamController<void>.broadcast(sync: true);
   final _random = Random.secure();
   StreamSubscription<Map<String, dynamic>>? _subscription;
   StreamSubscription<void>? _reconnectSubscription;
@@ -105,8 +106,28 @@ class BackendClient {
   bool _restoreUIRequested = false;
 
   Stream<Map<String, dynamic>> get changes => _changes.stream;
+  Stream<void> get changeNotifications => _changeNotifications.stream;
   Map<String, dynamic> get snapshot => _copy(_snapshot);
   Map<String, dynamic> get runtimeView => _copy(_view);
+
+  /// Lightweight accessors that avoid copying the full catalog or runtime plan.
+  Map<String, dynamic> get runtime => _copy(_map(_snapshot['runtime']));
+  String? get appliedProfileId => _view['profileId'] as String?;
+  int? get appliedMixedPort {
+    final config = _view['config'];
+    if (config is! Map) return null;
+    final port = config['mixed-port'];
+    return port is int ? port : null;
+  }
+
+  dynamic get networkRulesSetting {
+    final catalog = _snapshot['catalog'];
+    if (catalog is! Map) return null;
+    final settings = catalog['settings'];
+    if (settings is! Map) return null;
+    return _copyValue(settings['networkRules']);
+  }
+
   int get runtimeViewGeneration => _viewGeneration;
 
   /// Projection invalidation epoch, independent of catalog revision numbers.
@@ -439,9 +460,9 @@ class BackendClient {
       }
       _instance = instance;
       _sequence = sequence;
-      _snapshot = _copy(second);
+      _snapshot = second;
       _trackAuthoringRevision(_map(_snapshot['catalog']));
-      _view = _copy(view);
+      _view = view;
       _viewGeneration =
           (nextRuntime['appliedGeneration'] as num?)?.toInt() ?? 0;
       if (restoreUI) {
@@ -461,8 +482,17 @@ class BackendClient {
         _refreshAgain = true;
         continue;
       }
-      _changes.add(snapshot);
+      _emitChange();
     } while (_refreshAgain);
+  }
+
+  void _emitChange() {
+    if (_changes.hasListener) {
+      _changes.add(snapshot);
+    }
+    if (_changeNotifications.hasListener) {
+      _changeNotifications.add(null);
+    }
   }
 
   void _event(Map<String, dynamic> event) {
@@ -480,7 +510,7 @@ class BackendClient {
     _sequence = sequence;
     final previous = _map(_snapshot['runtime']);
     _snapshot = {..._snapshot, 'runtime': _copy(runtime), 'seq': sequence};
-    _changes.add(snapshot);
+    _emitChange();
     final catalog = _map(_snapshot['catalog']);
     if (missed ||
         event['resyncRequired'] == true ||
@@ -491,7 +521,13 @@ class BackendClient {
   }
 
   void _resync() {
-    unawaited(refresh().catchError(_changes.addError));
+    unawaited(
+      refresh().catchError((Object error, StackTrace stack) {
+        if (_changes.hasListener) {
+          _changes.addError(error, stack);
+        }
+      }),
+    );
   }
 
   /// Exact Go settings for the 0.5 frontend, which supports endpoint strings.
@@ -658,6 +694,19 @@ class BackendClient {
 
   static Map<String, dynamic> _map(dynamic value) =>
       value is Map ? Map<String, dynamic>.from(value) : {};
-  static Map<String, dynamic> _copy(Map<String, dynamic> value) =>
-      _map(jsonDecode(jsonEncode(value)));
+
+  // Transport values are JSON trees. Clone containers directly instead of
+  // re-encoding and re-parsing the entire catalog on the UI isolate.
+  static Map<String, dynamic> _copy(Map<String, dynamic> value) => {
+    for (final entry in value.entries) entry.key: _copyValue(entry.value),
+  };
+
+  static dynamic _copyValue(dynamic value) => switch (value) {
+    Map() => {
+      for (final entry in value.entries)
+        entry.key as String: _copyValue(entry.value),
+    },
+    List() => [for (final item in value) _copyValue(item)],
+    _ => value,
+  };
 }

@@ -1,15 +1,10 @@
 part of 'scaffold.dart';
 
 Widget _blurredIn(double opacity, Widget? child) {
-  final sigma = _searchBlur * (1 - opacity);
-  return Opacity(
-    opacity: opacity,
-    child: ImageFiltered(
-      enabled: sigma > 0,
-      imageFilter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-      child: child,
-    ),
-  );
+  if (opacity >= 1 && child != null) {
+    return child;
+  }
+  return Opacity(opacity: opacity.clamp(0.0, 1.0), child: child);
 }
 
 class _SearchFrame {

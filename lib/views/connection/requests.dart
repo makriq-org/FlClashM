@@ -28,6 +28,8 @@ class _RequestsViewState extends ConsumerState<RequestsView>
   late final _physics = FollowEndScrollPhysics(
     isFollowing: () => _listController.value.autoScrollToEnd,
   );
+  var _pageActive = true;
+  var _pendingUpdate = false;
 
   @override
   void initState() {
@@ -45,7 +47,26 @@ class _RequestsViewState extends ConsumerState<RequestsView>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final active =
+        PageActivityScope.isActiveOf(context) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_pageActive == active) return;
+    _pageActive = active;
+    if (!active) {
+      throttler.cancel((FunctionTag.requests, this));
+    } else if (_pendingUpdate) {
+      _pendingUpdate = false;
+      updateWhenRouteSettled(
+        () => _listController.setTrackerInfos(ref.read(requestsProvider).list),
+      );
+    }
+  }
+
+  @override
   void dispose() {
+    throttler.cancel((FunctionTag.requests, this));
     _listController.dispose();
     if (widget.scrollController == null) {
       _scrollController.dispose();
@@ -54,8 +75,12 @@ class _RequestsViewState extends ConsumerState<RequestsView>
   }
 
   void updateRequestsThrottler() {
+    if (!_pageActive) {
+      _pendingUpdate = true;
+      return;
+    }
     throttler.call((FunctionTag.requests, this), () {
-      if (!mounted) {
+      if (!mounted || !_pageActive) {
         return;
       }
       updateWhenRouteSettled(
@@ -110,7 +135,7 @@ class _RequestsViewState extends ConsumerState<RequestsView>
                     },
                     child: TrackerInfoList(
                       reverse: true,
-                      shrinkWrap: true,
+                      shrinkWrap: requests.length < 30,
                       physics: _physics,
                       controller: _scrollController,
                       padding: EdgeInsets.only(

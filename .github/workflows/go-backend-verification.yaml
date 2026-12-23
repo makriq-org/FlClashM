@@ -10,6 +10,7 @@ on:
       - 'test/tool/byedpi_android_compat_test.c'
       - 'lib/product/runtime/byedpi_release.dart'
       - 'tool/patches/**'
+      - 'Makefile'
       - '.github/workflows/go-backend-verification.yaml'
   push:
     branches:
@@ -23,10 +24,14 @@ on:
       - 'test/tool/byedpi_android_compat_test.c'
       - 'lib/product/runtime/byedpi_release.dart'
       - 'tool/patches/**'
+      - 'Makefile'
       - '.github/workflows/go-backend-verification.yaml'
   workflow_dispatch:
 
 permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -46,36 +51,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache-dependency-path: core/go.sum
-      - name: Prepare reviewed core dependencies
-        run: bash tool/prepare_core.sh
-      - name: Check pinned ByeDPI contract and strategies
-        env:
-          GOFLAGS: -mod=vendor
-        run: bash tool/check_byedpi.sh
-      - name: Check formatting and analyze
-        working-directory: core
-        env:
-          GOFLAGS: -mod=vendor
-        run: |
-          test -z "$(gofmt -l backend)"
-          go vet ./...
-      - name: Test portable host and core without Android
-        working-directory: core
-        env:
-          CGO_ENABLED: '0'
-          GOFLAGS: -mod=vendor
-        run: go test ./...
-      - name: Race detector
-        working-directory: core
-        env:
-          CGO_ENABLED: '1'
-          GOFLAGS: -mod=vendor
-        run: go test -race ./...
-      - name: Test Soar client wrapper
-        working-directory: tool/soar_client
-        run: |
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test -race ./...
+      - name: Run Go verification suite
+        run: make go-check

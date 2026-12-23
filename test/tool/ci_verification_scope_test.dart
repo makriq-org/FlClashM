@@ -58,26 +58,41 @@ $script''',
     expect(values, expected.map((value) => '$value'));
   }
 
-  // Order: base guards, Android unit tests/arm64 APK, extra ABI, emulator E2E.
+  // Order: verification, codegen, android, full-matrix, e2e.
   for (final path in [
     'test/product/backend_client_test.dart',
     'test/tool/release_contract_test.dart',
+    'test/upstream_ui/editor_save_test.dart',
     'tool/check_release_continuity.dart',
     'analysis_options.yaml',
+    'Makefile',
     'CHANGELOG.md',
   ]) {
-    test('$path runs guards without Android builds', () async {
-      await expectScope([path], [true, false, false, false]);
+    test('$path runs guards without Android builds or codegen', () async {
+      await expectScope([path], [true, false, false, false, false]);
     });
   }
+
+  test('model/provider/ui changes enable codegen in base-guards', () async {
+    await expectScope(
+      ['lib/models/config.dart'],
+      [true, true, true, false, false],
+    );
+    await expectScope(
+      ['lib/ui/models.dart'],
+      [true, true, true, false, false],
+    );
+    await expectScope(
+      ['tool/generate_flutter.dart'],
+      [true, true, false, false, false],
+    );
+  });
 
   for (final path in [
     'android/app/build.gradle.kts',
     'core/backend/coordinator.go',
     'assets/runtimes/byedpi/android/release.txt',
     'plugins/wifi_ssid/android/build.gradle',
-    'pubspec.yaml',
-    'pubspec.lock',
     'setup.dart',
     'tool/prepare_core.sh',
     'tool/patches/mihomo-android-system-dns-lock.patch',
@@ -88,15 +103,24 @@ $script''',
     '.github/workflows/android-base-verification.yaml',
     '.github/actions/build-arm64-smoke/action.yaml',
     '.github/actions/setup-editor-rust/action.yaml',
+    '.github/actions/setup-flutter/action.yaml',
+    '.github/actions/setup-android-sdk/action.yaml',
+    '.github/actions/setup-android-go/action.yaml',
   ]) {
     test('$path keeps full Android coverage', () async {
-      await expectScope([path], [true, true, true, true]);
+      await expectScope([path], [true, false, true, true, true]);
+    });
+  }
+
+  for (final path in ['pubspec.yaml', 'pubspec.lock']) {
+    test('$path keeps full Android coverage and codegen', () async {
+      await expectScope([path], [true, true, true, true, true]);
     });
   }
 
   test('UI and ordinary assets keep arm64 compilation', () async {
     for (final path in ['lib/views/proxies.dart', 'assets/images/logo.png']) {
-      await expectScope([path], [true, true, false, false]);
+      await expectScope([path], [true, false, true, false, false]);
     }
   });
 
@@ -109,46 +133,49 @@ $script''',
     'lib/controller.dart',
   ]) {
     test('$path keeps E2E coverage for the UI backend bridge', () async {
-      await expectScope([path], [true, true, false, true]);
+      await expectScope([path], [true, false, true, false, true]);
     });
   }
 
   test('E2E script changes run the emulator', () async {
     await expectScope(
       ['.github/scripts/run-android-emulator-e2e.sh'],
-      [false, false, false, true],
+      [false, false, false, false, true],
     );
   });
 
   test('documentation skips build and test jobs', () async {
     await expectScope(
       ['i18n/ru/docs/profiles.md'],
-      [false, false, false, false],
+      [false, false, false, false, false],
     );
   });
 
   test('mixed changes preserve the widest required scope', () async {
     await expectScope(
       ['test/tool/release_contract_test.dart', 'core/backend/coordinator.go'],
-      [true, true, true, true],
+      [true, false, true, true, true],
     );
   });
 
   test('manual runs and unknown bases run every check', () async {
-    await expectScope([], [true, true, true, true], event: 'workflow_dispatch');
-    await expectScope([], [true, true, true, true], base: '');
-    await expectScope([], [
-      true,
-      true,
-      true,
-      true,
-    ], base: '0000000000000000000000000000000000000000');
+    await expectScope(
+      [],
+      [true, true, true, true, true],
+      event: 'workflow_dispatch',
+    );
+    await expectScope([], [true, true, true, true, true], base: '');
+    await expectScope(
+      [],
+      [true, true, true, true, true],
+      base: '0000000000000000000000000000000000000000',
+    );
   });
 
   test('manual benchmarks run only E2E', () async {
     await expectScope(
       [],
-      [false, false, false, true],
+      [false, false, false, false, true],
       event: 'workflow_dispatch',
       e2eOnly: true,
     );
@@ -157,7 +184,7 @@ $script''',
   test('manual ARM64 verification excludes emulator and extra ABI', () async {
     await expectScope(
       [],
-      [false, true, false, false],
+      [false, false, true, false, false],
       event: 'workflow_dispatch',
       arm64Only: true,
     );
@@ -166,7 +193,7 @@ $script''',
   test('ARM64-only input cannot reduce automatic verification', () async {
     await expectScope(
       ['core/backend/coordinator.go'],
-      [true, true, true, true],
+      [true, false, true, true, true],
       arm64Only: true,
     );
   });
@@ -174,7 +201,7 @@ $script''',
   test('push with an unavailable previous commit runs every check', () async {
     await expectScope(
       ['i18n/ru/docs/profiles.md'],
-      [true, true, true, true],
+      [true, true, true, true, true],
       event: 'push',
       baseAvailable: false,
     );
@@ -183,7 +210,7 @@ $script''',
   test('E2E-only input cannot reduce automatic verification', () async {
     await expectScope(
       ['core/backend/coordinator.go'],
-      [true, true, true, true],
+      [true, false, true, true, true],
       e2eOnly: true,
     );
   });

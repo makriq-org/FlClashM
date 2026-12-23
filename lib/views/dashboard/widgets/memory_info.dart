@@ -35,8 +35,8 @@ class MemorySnapshot {
 
   int get coreOther => max(0, coreTotal - (core?.runtimeTotal ?? 0));
 
-  /// On Android the Core shares the app process, so its runtime accounting is
-  /// carved out of the process RSS instead of added on top of it.
+  /// When the Core shares the app process, its runtime accounting is carved out
+  /// of the process RSS instead of added on top of it.
   static MemorySnapshot resolve({
     required int rss,
     required CoreMemoryStats? core,
@@ -81,7 +81,9 @@ Future<MemorySnapshot> _readSnapshot(WidgetRef ref) async {
   return MemorySnapshot.resolve(
     rss: rss,
     core: core,
-    coreInProcess: system.isAndroid,
+    // The Go core runs in the separate :remote Android service process, so its
+    // RSS is independent of the Flutter UI process.
+    coreInProcess: false,
   );
 }
 
@@ -377,7 +379,11 @@ class _MemoryDetailSheetState extends ConsumerState<MemoryDetailSheet>
     if (core == null) {
       return [ListItem(title: Text(appLocalizations.memoryCoreNotRunning))];
     }
-    final total = snapshot.coreTotal;
+    // Go's heapIdle includes spans already returned to the OS (HeapReleased),
+    // which are not part of RSS. Using max(coreTotal, runtimeTotal) keeps every
+    // row in [0%, 100%] and the breakdown summing to 100% whether RSS exceeds
+    // runtimeTotal (with coreOther shown) or runtimeTotal exceeds RSS.
+    final total = max(snapshot.coreTotal, core.runtimeTotal);
     return [
       _MemoryRow(
         label: appLocalizations.memoryCoreHeapInuse,

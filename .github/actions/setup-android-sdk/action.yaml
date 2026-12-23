@@ -1,0 +1,49 @@
+name: Setup Android SDK
+description: Install pinned Android SDK components and optional Go/Flutter NDKs
+inputs:
+  install-platform:
+    description: Install platforms;android-37.0
+    required: false
+    default: 'true'
+  install-ndk-flutter:
+    description: Install NDK 28.2.13676358 for Flutter JNI / native hooks
+    required: false
+    default: 'true'
+  install-ndk-go:
+    description: Install NDK 28.0.13004108 for reproducible Go/runtime builds
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Compute SDK package list
+      id: sdk
+      shell: bash
+      env:
+        INSTALL_PLATFORM: ${{ inputs.install-platform }}
+        INSTALL_NDK_FLUTTER: ${{ inputs.install-ndk-flutter }}
+      run: |
+        packages="platform-tools build-tools;37.0.0"
+        if [ "$INSTALL_PLATFORM" = 'true' ]; then
+          packages="$packages platforms;android-37.0"
+        fi
+        if [ "$INSTALL_NDK_FLUTTER" = 'true' ]; then
+          packages="$packages ndk;28.2.13676358"
+        fi
+        echo "packages=$packages" >> "$GITHUB_OUTPUT"
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      with:
+        cmdline-tools-version: '16111833' # 23.0
+        packages: ${{ steps.sdk.outputs.packages }}
+    - name: Install Android NDK for Go
+      if: inputs.install-ndk-go == 'true'
+      shell: bash
+      run: |
+        ndk_version="${NDK_VERSION:-28.0.13004108}"
+        sdkmanager "ndk;${ndk_version}" < <(yes)
+        echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/${ndk_version}" >> "$GITHUB_ENV"
+    - name: Select Android NDK for Flutter native hooks
+      if: inputs.install-ndk-go != 'true' && inputs.install-ndk-flutter == 'true'
+      shell: bash
+      run: echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"

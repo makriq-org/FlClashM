@@ -12,7 +12,6 @@ void main(List<String> args) {
   final runtimeConstants = readFileIfExists(runtimeConstantsPath, failures);
   final appUpdateManifest = readFileIfExists(appUpdateManifestPath, failures);
   final buildWorkflow = readFileIfExists(buildWorkflowPath, failures);
-  final continuityWorkflow = readFileIfExists(continuityWorkflowPath, failures);
   final setup = readFileIfExists(setupPath, failures);
   final releaseTemplate = readFileIfExists(releaseTemplatePath, failures);
   final preReleaseTemplate = readFileIfExists(preReleaseTemplatePath, failures);
@@ -105,13 +104,6 @@ void main(List<String> args) {
     _checkBuildWorkflow(
       content: buildWorkflow,
       contract: contract,
-      failures: failures,
-    );
-  }
-
-  if (continuityWorkflow != null) {
-    _checkContinuityWorkflow(
-      content: continuityWorkflow,
       failures: failures,
     );
   }
@@ -553,28 +545,6 @@ void _checkReleaseTemplate({
   if (!RegExp(r'[А-Яа-яЁё]').hasMatch(content)) {
     failures.add(
       'Release template `$templatePath` must include Russian text.',
-    );
-  }
-}
-
-void _checkContinuityWorkflow({
-  required String content,
-  required List<String> failures,
-}) {
-  _expectPatternExists(
-    content: content,
-    pattern: RegExp(r'dart\s+tool/check_release_continuity\.dart(?:\s|$)'),
-    label: 'continuity guard invocation in `$continuityWorkflowPath`',
-    failures: failures,
-  );
-  if (content.contains('--github-repository')) {
-    failures.add(
-      'Expected `$continuityWorkflowPath` to skip repository pinning so fork PR/push checks remain usable.',
-    );
-  }
-  if (content.contains('--github-ref-name')) {
-    failures.add(
-      'Expected `$continuityWorkflowPath` to skip tag pinning so branch PR/push checks remain usable.',
     );
   }
 }

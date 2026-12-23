@@ -575,6 +575,7 @@ func handleValidateConfig(bytes []byte) string {
 }
 
 func handleGetProxies() interface{} {
+	// Exclusive lock required: Fallback.MarshalJSON() calls Now(), which may clear selected.
 	runLock.Lock()
 	defer runLock.Unlock()
 	return proxiesWithDescriptions()
@@ -691,13 +692,13 @@ func handleAsyncTestDelay(paramsString string, fn func(string)) {
 		if timeout > time.Minute {
 			timeout = time.Minute
 		}
-		runLock.Lock()
+		runLock.RLock()
 		proxy := proxiesWithProviders()[params.ProxyName]
 		testURL := params.TestUrl
 		if testURL == "" {
 			testURL = currentTestURL
 		}
-		runLock.Unlock()
+		runLock.RUnlock()
 		if testURL == "" {
 			testURL = "https://www.gstatic.com/generate_204"
 		}
@@ -725,8 +726,6 @@ func handleAsyncTestDelay(paramsString string, fn func(string)) {
 }
 
 func handleGetConnections() string {
-	runLock.Lock()
-	defer runLock.Unlock()
 	snapshot := statistic.DefaultManager.Snapshot()
 	data, err := json.Marshal(snapshot)
 	if err != nil {
@@ -791,8 +790,8 @@ func handleGetExternalProviders() string {
 }
 
 func handleGetExternalProvider(externalProviderName string) string {
-	runLock.Lock()
-	defer runLock.Unlock()
+	runLock.RLock()
+	defer runLock.RUnlock()
 	// Provider-loaded events can arrive before the UI has requested the list.
 	externalProvider, exist := getExternalProvidersRaw()[externalProviderName]
 	if !exist {
@@ -833,7 +832,7 @@ func handleUpdateGeoData(geoType string, geoName string, fn func(value string)) 
 func handleUpdateExternalProvider(providerName string, fn func(value string)) {
 	go func() {
 		runLock.Lock()
-		externalProvider, exist := externalProviders[providerName]
+		externalProvider, exist := getExternalProvidersRaw()[providerName]
 		runLock.Unlock()
 		if !exist {
 			fn("external provider is not exist")
@@ -852,9 +851,9 @@ func handleSideLoadExternalProvider(providerName string, data []byte, fn func(va
 	go func() {
 		// Snapshot the provider under runLock, then release it before the update and
 		// the fn (JNI) callback — mirrors handleUpdateExternalProvider and keeps the
-		// upcall off the lock. (externalProviders is only mutated under runLock.)
+		// upcall off the lock.
 		runLock.Lock()
-		externalProvider, exist := externalProviders[providerName]
+		externalProvider, exist := getExternalProvidersRaw()[providerName]
 		runLock.Unlock()
 		if !exist {
 			fn("external provider is not exist")

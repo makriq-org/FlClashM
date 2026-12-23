@@ -29,13 +29,13 @@ dev: deps
 install-dev: dev
 	adb install -r build/app/outputs/flutter-apk/app-debug.apk
 
-test: deps
+test:
 	flutter test test/product test/tool test/upstream_ui
 
-analyze: deps
+analyze:
 	flutter analyze --fatal-infos $(ANALYZE_PATHS)
 
-analyze-app: deps
+analyze-app:
 	flutter analyze --no-fatal-infos --no-fatal-warnings lib
 
 boundaries:
@@ -47,14 +47,19 @@ actions-pinning:
 release-contract:
 	dart tool/check_release_continuity.dart
 
-check: boundaries actions-pinning release-contract test analyze-app analyze
+check: deps boundaries actions-pinning release-contract test analyze-app analyze
 
 go-check:
 	bash tool/prepare_core.sh
+	GOFLAGS=-mod=vendor bash tool/check_byedpi.sh
 	cd core && test -z "$$(gofmt -l backend)"
 	cd core && GOFLAGS=-mod=vendor go vet ./...
-	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=0 go test ./...
+	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=0 go build ./...
+	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=0 go test .
 	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=1 go test -race ./...
+	cd tool/soar_client && test -z "$$(gofmt -l .)"
+	cd tool/soar_client && go vet ./...
+	cd tool/soar_client && go test -race ./...
 
 release: deps
 	@test -f android/app/keystore.jks || { \

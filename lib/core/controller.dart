@@ -538,6 +538,15 @@ class CoreController {
     unawaited(_invokeUnobserved(CoreMethod.startLog));
   }
 
+  Future<void> syncStartLog() async {
+    final acknowledged = await _invokeDiagnostic<bool>(
+      method: CoreMethod.startLog,
+    );
+    if (acknowledged != true) {
+      throw StateError('Log stream start was not acknowledged');
+    }
+  }
+
   void stopLog() {
     unawaited(_invokeUnobserved(CoreMethod.stopLog));
   }
@@ -595,10 +604,48 @@ Map<String, dynamic> legacyProxyEnvelope(Map<dynamic, dynamic> proxies) =>
 
 /// MethodChannel maps have dynamic keys; generated JSON models require strings
 /// at every level, including empty maps inside a snapshot.
-dynamic normalizeLegacyJson(Object? value) => switch (value) {
-  final Map value => value.map<String, dynamic>(
-    (key, value) => MapEntry(key as String, normalizeLegacyJson(value)),
-  ),
-  final List value => value.map(normalizeLegacyJson).toList(),
-  _ => value,
-};
+dynamic normalizeLegacyJson(Object? value) {
+  if (value is Map<String, dynamic>) {
+    for (final v in value.values) {
+      if ((v is Map && v is! Map<String, dynamic>) || v is List || v is Map) {
+        // Recurse only if nested containers might still be non-typed maps.
+        return _normalizeMapIfNeeded(value);
+      }
+    }
+    return value;
+  }
+  if (value is Map) {
+    return value.map<String, dynamic>(
+      (key, value) => MapEntry(key as String, normalizeLegacyJson(value)),
+    );
+  }
+  if (value is List) {
+    return _normalizeListIfNeeded(value);
+  }
+  return value;
+}
+
+Map<String, dynamic> _normalizeMapIfNeeded(Map<String, dynamic> map) {
+  Map<String, dynamic>? copy;
+  for (final entry in map.entries) {
+    final normalized = normalizeLegacyJson(entry.value);
+    if (!identical(normalized, entry.value)) {
+      copy ??= Map<String, dynamic>.of(map);
+      copy[entry.key] = normalized;
+    }
+  }
+  return copy ?? map;
+}
+
+List<dynamic> _normalizeListIfNeeded(List<dynamic> list) {
+  List<dynamic>? copy;
+  for (var i = 0; i < list.length; i++) {
+    final item = list[i];
+    final normalized = normalizeLegacyJson(item);
+    if (!identical(normalized, item)) {
+      copy ??= List<dynamic>.of(list);
+      copy[i] = normalized;
+    }
+  }
+  return copy ?? list;
+}

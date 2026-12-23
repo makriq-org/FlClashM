@@ -431,14 +431,11 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 			return result, err
 		}
 		if request.ProfileID != nil {
-			if _, err := a.profiles.Get(*request.ProfileID); err != nil {
-				return result, err
-			}
-			result.ProfileID = *request.ProfileID
 			record, err := a.profiles.Get(*request.ProfileID)
 			if err != nil {
 				return result, err
 			}
+			result.ProfileID = *request.ProfileID
 			if err = a.customizeForProfile(ctx, record.Metadata, false, true); err != nil {
 				return result, err
 			}
@@ -466,13 +463,13 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 			return result, errors.New("group and proxy are required")
 		}
 		var id string
-		_ = json.Unmarshal(a.profiles.Snapshot().Settings["currentProfileId"], &id)
+		_ = json.Unmarshal(a.profiles.Setting("currentProfileId"), &id)
 		if id == "" {
 			return result, errors.New("no active profile")
 		}
 		var err error
 		for range 8 {
-			record, readErr := a.profiles.Get(id)
+			record, readErr := a.profiles.Metadata(id)
 			if readErr != nil {
 				return result, readErr
 			}
@@ -492,6 +489,20 @@ func (a *App) perform(ctx context.Context, method string, params json.RawMessage
 			return result, err
 		}
 		apply = a.isCurrent(id)
+	case "node.restart", "node.reselect":
+		var request struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &request); err != nil {
+			return result, err
+		}
+		if request.Name == "" {
+			return result, errors.New("node name is required")
+		}
+		if method == "node.restart" {
+			return result, a.runtime.RestartNode(ctx, request.Name)
+		}
+		return result, a.runtime.ReselectNode(ctx, request.Name)
 	case "profile.reorder":
 		var request struct {
 			ProfileIDs       []string `json:"profileIds"`
@@ -664,7 +675,7 @@ func settingOwned(raw json.RawMessage, key string) bool {
 
 func (a *App) isCurrent(id string) bool {
 	var current string
-	_ = json.Unmarshal(a.profiles.Snapshot().Settings["currentProfileId"], &current)
+	_ = json.Unmarshal(a.profiles.Setting("currentProfileId"), &current)
 	return id != "" && id == current
 }
 func jsonValue(value any) json.RawMessage { raw, _ := json.Marshal(value); return raw }

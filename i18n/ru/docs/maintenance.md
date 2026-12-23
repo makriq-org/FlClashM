@@ -23,7 +23,7 @@
 на рабочем столе, быстрые действия и запуск по ссылке. Откат возвращает стандартный
 компонент запуска, настройки Go сохраняются.
 
-Окружение NixOS задано в `flake.nix`: Flutter 3.47.x, Go 1.27.2, JDK 17, SDK 37.0 и NDK 28.0.13004108/28.2.13676358. Конфигурацию окружения меняйте декларативно.
+Окружение NixOS задано в `flake.nix`: Flutter 3.47.x, Go 1.27.x (в CI — 1.27.4), JDK 17, SDK 37.0 и NDK 28.0.13004108/28.2.13676358. Конфигурацию окружения меняйте декларативно.
 
 ```bash
 nix develop -c make dev
@@ -31,7 +31,7 @@ nix develop -c make check
 nix develop -c make go-check
 ```
 
-`make check` проверяет product/base, GitHub Actions, релизный контракт, тесты `test/product`/`test/tool`, ошибки во всём `lib` (`analyze-app`) и выборочный анализ. `make go-check` подготавливает vendor, проверяет gofmt для `core/backend`, затем запускает vet, host-тесты и race detector всего `core` с `GOFLAGS=-mod=vendor`; нужен C-компилятор. APK: `build/app/outputs/flutter-apk/app-debug.apk`.
+`make check` проверяет архитектурные границы, политику и пиннинг GitHub Actions, релизный контракт, тесты `test/product`/`test/tool`/`test/upstream_ui`, ошибки во всём `lib` (`analyze-app`) и строгий анализ (`analyze`). `make go-check` подготавливает vendor, проверяет ByeDPI, `gofmt` для `core/backend`, `go vet`, переносимую сборку и `!cgo`-тесты корневого пакета с `CGO_ENABLED=0`, race-тесты всего `core` с `GOFLAGS=-mod=vendor` и обёртку `tool/soar_client`; нужен C-компилятор. APK: `build/app/outputs/flutter-apk/app-debug.apk`.
 
 <details>
 <summary>Без Nix и отдельная тестовая установка</summary>
@@ -215,9 +215,7 @@ Cloudflare и raw.githubusercontent.com; файл 243 217 байт переда�
 
 ## 📦 Выпуск и откат
 
-Версия — `MAJOR.MINOR.PATCH[-preN]+ГГГГММДДnn` в `pubspec.yaml`. Несовместимые изменения требуют MAJOR, новые функции MINOR, исправления PATCH; учитывается и пользовательский эффект апстрима. `versionCode` каждого тега строго растёт. Тег `v<versionName>` ставится на влитый в `dev` коммит для пре-релиза и на влитый в `main` коммит для стабильного выпуска; релизный `applicationId` — `com.makriq.flclash`.
-
-Создайте `release/<версия>`, перенесите пользовательские пункты Unreleased в секцию CHANGELOG с точным будущим тегом, обновите версию и выполните проверки. После PR/merge поставьте тег и запушьте его. CI проверит подписи APK/AAB и опубликует universal/ABI APK, AAB, SHA-256 и `FlClashM-android-release-metadata.json`. Пре-релизы видны в приложении только при включённой настройке.
+Правила версионирования, веток и тегов описаны в [AGENTS.md](../../../AGENTS.md). CI проверяет ветку тега, подписи APK/AAB и публикует universal/ABI APK, AAB, SHA-256 и `FlClashM-android-release-metadata.json`. Пре-релизы видны в приложении только при включённой настройке.
 
 SourceForge — основной источник, GitHub — запасной. Указатели stable/pre ниже проверяются по `.sig` ключом Ed25519 до разбора JSON. Каждый APK проверяется по SHA-256, затем Android проверяет подпись пакета. Заголовки провайдера на доверие к обновлениям не влияют: они задают только зеркала каталога, см. «[Обновление приложения](#app-update)».
 

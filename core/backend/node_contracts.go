@@ -2,7 +2,7 @@ package backend
 
 import (
 	"context"
-	"encoding/json"
+	"maps"
 )
 
 // NodePlan contains compiler-owned data only. Executable locations, file
@@ -111,6 +111,13 @@ type GroupPinner interface {
 	PinGroup(context.Context, string, string) error
 }
 
+// GroupSelectionsInspector may optionally be implemented by RuntimeInspection
+// to read only the active member of named groups without building a full
+// RoutingGraph (rules, alive probes, JSON marshaling).
+type GroupSelectionsInspector interface {
+	GroupSelections(context.Context, []string) (map[string]string, error)
+}
+
 // ProbePreResolver may optionally be implemented by NodeAdapter to warm the
 // DNS cache outside strategy probe timeouts and run direct baseline probes.
 type ProbePreResolver interface {
@@ -119,8 +126,8 @@ type ProbePreResolver interface {
 }
 
 func (p NodePlan) Clone() NodePlan {
-	raw, _ := json.Marshal(p)
-	var out NodePlan
-	_ = json.Unmarshal(raw, &out)
+	out := p
+	out.Files = maps.Clone(p.Files)
+	out.Metadata = maps.Clone(p.Metadata)
 	return out
 }

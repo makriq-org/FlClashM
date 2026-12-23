@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui' show Locale, Brightness, Size;
 
 import 'package:flclashx/common/common.dart';
+import 'package:flclashx/core/method.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/providers/core.dart';
@@ -128,16 +129,55 @@ class Providers extends _$Providers with AutoDisposeNotifierMixin {
     return [];
   }
 
+  int _syncSeq = 0;
+  int _mutationSeq = 0;
+  bool _syncPending = false;
+
+  bool get needsSync => _syncPending;
+
   void setProvider(ExternalProvider? provider) {
     if (provider == null) return;
     final index = value.indexWhere((item) => item.name == provider.name);
     if (index == -1) return;
+    _mutationSeq++;
     final newState = List<ExternalProvider>.from(value)..[index] = provider;
     value = newState;
   }
 
-  Future<void> syncProviders() async {
-    value = await ref.read(coreHandlerProvider).getExternalProviders();
+  Future<bool> syncProviders() async {
+    final seq = ++_syncSeq;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final mutationSeq = _mutationSeq;
+      try {
+        final providers = await ref
+            .read(coreHandlerProvider)
+            .getExternalProviders();
+        if (!ref.mounted || seq != _syncSeq) {
+          return false;
+        }
+        if (mutationSeq != _mutationSeq) {
+          // A point update landed via setProvider() while reading; retry
+          // immediately so neither the point update nor new providers are lost.
+          continue;
+        }
+        value = providers;
+        _syncPending = false;
+        return true;
+      } catch (error) {
+        if (ref.mounted && seq == _syncSeq) {
+          _syncPending = true;
+        }
+        commonPrint.log(
+          'syncProviders error: $error',
+          logLevel: coreFailureLogLevel(error),
+        );
+        return false;
+      }
+    }
+    if (ref.mounted && seq == _syncSeq) {
+      _syncPending = true;
+    }
+    return false;
   }
 }
 

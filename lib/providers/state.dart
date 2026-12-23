@@ -34,5 +34,9 @@ part 'state/custom.dart';
 part 'state/custom_import.dart';
 
 final currentProductAdvisoryProvider=Provider.autoDispose<ProductProviderAdvisory>((ref)=>ProductProviderAdvisory.fromProfile(ref.watch(currentProfileProvider)));
-final effectiveNewDashboardProvider=Provider.autoDispose<bool>((ref)=>ref.watch(appSettingProvider).newDashboard ?? ref.watch(currentProductAdvisoryProvider).display.newDashboard);
+final effectiveNewDashboardProvider = Provider.autoDispose<bool>(
+  (ref) =>
+      ref.watch(appSettingProvider.select((state) => state.newDashboard)) ??
+      ref.watch(currentProductAdvisoryProvider).display.newDashboard,
+);
 final dashboardEditingLockedProvider=Provider.autoDispose<bool>((ref)=>ref.watch(currentProductAdvisoryProvider).display.denyDashboardEditing || ref.watch(effectiveNewDashboardProvider));

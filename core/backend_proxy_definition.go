@@ -7,6 +7,7 @@ import (
 
 	prepare "core/backend/compile"
 	"core/profilecodec"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // Definitions come only from the applied private config or a trusted engine
@@ -85,4 +86,52 @@ func readBackendProxyDefinition(ctx context.Context, name string) (map[string]an
 		return definition, nil
 	}
 	return nil, errors.New("proxy definition unavailable")
+}
+
+// inspectBackendProxy reads read-only live runtime metadata for any proxy or group.
+func inspectBackendProxy(_ context.Context, name string) (map[string]any, error) {
+	if name == "" {
+		return nil, errors.New("proxy name is required")
+	}
+	runLock.Lock()
+	proxy := proxiesWithProviders()[name]
+	proxyDescMu.RLock()
+	serverDesc := proxyDescriptions[name]
+	proxyDescMu.RUnlock()
+	runLock.Unlock()
+	if proxy == nil {
+		return nil, errors.New("proxy not found")
+	}
+	raw, err := json.Marshal(proxy)
+	if err != nil {
+		return nil, err
+	}
+	var item map[string]any
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return nil, err
+	}
+	if serverDesc != "" {
+		item["serverDescription"] = serverDesc
+	}
+	if all, ok := item["all"].([]any); ok {
+		item["membersCount"] = len(all)
+		delete(item, "all")
+	}
+	if history, ok := item["history"].([]any); ok && len(history) > 10 {
+		item["history"] = history[len(history)-10:]
+	}
+	delete(item, "extra")
+	active := 0
+	if snap := statistic.DefaultManager.Snapshot(); snap != nil {
+		for _, conn := range snap.Connections {
+			for _, hop := range conn.Chain {
+				if hop == name {
+					active++
+					break
+				}
+			}
+		}
+	}
+	item["activeConnections"] = active
+	return item, nil
 }

@@ -13,6 +13,7 @@ import com.follow.clashx.core.Core
 import com.follow.clashx.core.InvokeInterface
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -40,6 +41,30 @@ object BackendHost {
     private val validator by lazy { BackendValidatorHost(application) }
     @Volatile var onEvent: ((String) -> Unit)? = null
 
+    private val rawEvents = Channel<String>(Channel.UNLIMITED)
+    private val eventWorker = GlobalState.scope.launch(Dispatchers.Default) {
+        for (result in rawEvents) {
+            handleEvent(result)
+        }
+    }
+
+    private fun handleEvent(result: String) {
+        val message = runCatching { JSONObject(result).optJSONObject("data") }.getOrNull()
+        val type = message?.optString("type")
+        if (message != null && type == "runtimeLog") {
+            val output = message.getJSONObject("data")
+            DiagnosticLog.runtimeNode(output.getString("type"), output.getString("line"))
+        } else if (message != null && type == "backendPlatform") {
+            dispatch(message.getJSONObject("data"))
+        } else {
+            if (message != null && type == "backend") {
+                projectRuntime(message.getJSONObject("data").getJSONObject("runtime"))
+            }
+            if (BackendEvents.refreshesPresentation(type)) presentations.trySend(Unit)
+            onEvent?.invoke(result)
+        }
+    }
+
     private val presentations = Channel<Unit>(Channel.CONFLATED)
     private val projectionWorker = GlobalState.scope.launch {
         for (signal in presentations) {
@@ -49,13 +74,12 @@ object BackendHost {
             presentations.tryReceive()
             runCatching {
                 val view = command("presentation").getJSONObject("result")
-                val snapshot = command("snapshot").getJSONObject("result")
-                val runtime = snapshot.getJSONObject("runtime")
+                val runtime = view.optJSONObject("runtime")
+                    ?: command("snapshot").getJSONObject("result").getJSONObject("runtime")
                 projectRuntime(runtime)
-                val theme = snapshot.optJSONObject("catalog")?.optJSONObject("settings")?.optJSONObject("themeProps")
                 StateHub.projectTheme(
-                    BackendEvents.themeMode(theme?.optString("themeMode")),
-                    theme?.optBoolean("pureBlack") == true,
+                    BackendEvents.themeMode(view.optString("themeMode")),
+                    view.optBoolean("pureBlack"),
                 )
                 if (view.optLong("appliedGeneration") == runtime.optLong("appliedGeneration")) {
                     StateHub.projectPresentation(view)
@@ -70,20 +94,7 @@ object BackendHost {
         if (active) return@withLock
         Core.setEventListener(object : InvokeInterface {
             override fun onResult(result: String) {
-                val message = runCatching { JSONObject(result).optJSONObject("data") }.getOrNull()
-                val type = message?.optString("type")
-                if (message != null && type == "runtimeLog") {
-                    val output = message.getJSONObject("data")
-                    DiagnosticLog.runtimeNode(output.getString("type"), output.getString("line"))
-                } else if (message != null && type == "backendPlatform") {
-                    dispatch(message.getJSONObject("data"))
-                } else {
-                    if (message != null && type == "backend") {
-                        projectRuntime(message.getJSONObject("data").getJSONObject("runtime"))
-                    }
-                    if (BackendEvents.refreshesPresentation(type)) presentations.trySend(Unit)
-                    onEvent?.invoke(result)
-                }
+                rawEvents.trySend(result)
             }
         })
         val preferences = application.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)

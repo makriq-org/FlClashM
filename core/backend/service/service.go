@@ -23,6 +23,7 @@ import (
 
 type Options struct {
 	ReadProxyDefinition func(context.Context, string) (map[string]any, error)
+	InspectProxy        func(context.Context, string) (map[string]any, error)
 	ReadProxyPins       func(context.Context) (map[string]string, error)
 	Directory           string
 	LegacySettings      []byte
@@ -48,6 +49,7 @@ type Options struct {
 }
 type App struct {
 	readProxyDefinition                 func(context.Context, string) (map[string]any, error)
+	inspectProxy                        func(context.Context, string) (map[string]any, error)
 	refreshNetwork                      func(context.Context) error
 	linkSession                         linkSession
 	qualityMu                           sync.Mutex
@@ -66,6 +68,11 @@ type App struct {
 	presentationGroups                  []string
 	presentationSelected                map[string]string
 	presentationGlobalRule              bool
+	pinMu                               sync.Mutex
+	pinGeneration                       uint64
+	pinProfileID                        string
+	pinPreparedSelected                 map[string]any
+	pinDialers                          map[string]string
 	inspection                          backend.RuntimeInspection
 	directory                           string
 	transferMu                          sync.Mutex
@@ -179,11 +186,12 @@ func Open(options Options) (*App, error) {
 		zone = time.FixedZone("legacy", operations.document.LegacyUTCOffset)
 	}
 	app.readProxyDefinition = options.ReadProxyDefinition
+	app.inspectProxy = options.InspectProxy
 	app.subscriptions = &profiles.Subscriptions{Repository: repository, Client: client, DeviceHeaders: options.DeviceHeaders, UserAgent: options.UserAgent, Now: options.Now, LegacyTimeZone: zone, OnUpdated: app.profileUpdated, DecodeSource: options.Compiler.DecodeProfile}
 	if options.ReadProxyPins != nil {
 		app.workers.Go(func() { app.watchProxyPins(options.ReadProxyPins) })
 	}
-	runtimeEvents, detach := runtime.Subscribe(1)
+	runtimeEvents, detach := runtime.Subscribe(32)
 	app.workers.Go(func() {
 		defer detach()
 		var retainedGeneration uint64
@@ -383,6 +391,9 @@ func (a *App) captureProfileInput(profileID *string) (backend.Input, error) {
 	}
 	return nil, profiles.ErrConflict
 }
+func (a *App) RuntimeSnapshot() backend.Snapshot {
+	return a.runtime.Snapshot()
+}
 func (a *App) Snapshot() Snapshot {
 	a.eventMu.Lock()
 	defer a.eventMu.Unlock()
@@ -392,7 +403,7 @@ func (a *App) publish() {
 	a.eventMu.Lock()
 	defer a.eventMu.Unlock()
 	a.eventSequence++
-	event := Event{APIVersion: backend.APIVersion, Sequence: a.eventSequence, Runtime: a.runtime.Snapshot(), CatalogRevision: a.profiles.Snapshot().Revision}
+	event := Event{APIVersion: backend.APIVersion, Sequence: a.eventSequence, Runtime: a.runtime.Snapshot(), CatalogRevision: a.profiles.Revision()}
 	for _, channel := range a.subscribers {
 		select {
 		case channel <- event:
