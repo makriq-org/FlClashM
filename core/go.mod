@@ -2,12 +2,12 @@ module core
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/dlclark/regexp2/v2 v2.14.0
 	github.com/dop251/goja v0.0.0-20261017142635-e6862644b38f
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/metacubex/age v0.0.0-20260603010618-28d156b4ea78
 	github.com/metacubex/bbolt v0.0.0-20260706163408-d4ec34ad7c48
 	github.com/metacubex/http v0.1.8
@@ -15,7 +15,8 @@ require (
 	github.com/metacubex/sing v0.5.9
 	github.com/miekg/dns v1.1.74
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 )
 
@@ -140,11 +141,10 @@ require (
 	gitlab.com/yawning/bsaes.git v0.0.0-20190805113838-0a714cd429ec // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
-	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20261009195045-ca0d7ba23607 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/term v0.48.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
