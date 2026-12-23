@@ -31,6 +31,8 @@ nix develop -c make check
 nix develop -c make go-check
 ```
 
+Для быстрой итерации на Android-эмуляторе (или подключённом устройстве) используйте `tool/dev_emu.sh` и цели `Makefile`: `make dev-emu` (или `make dev-emu-bg` для фоновой сессии) один раз запускает `flutter run` под ABI устройства, после чего правки Dart/UI применяются за 1–2 секунды через `make dev-reload` (`USR1`) или `make dev-restart` (`USR2`) без пересборки APK. При правках в `core/` команда `make dev-core` пересобирает только нужный ABI (по умолчанию `amd64`/`x86_64`), пропуская `tool/prepare_core.sh`, пока `go.mod`, `go.sum` и `tool/patches/*` не менялись.
+
 `make check` проверяет архитектурные границы, политику и пиннинг GitHub Actions, релизный контракт, тесты `test/product`/`test/tool`/`test/upstream_ui`, ошибки во всём `lib` (`analyze-app`) и строгий анализ (`analyze`). `make go-check` подготавливает vendor, проверяет ByeDPI, `gofmt` для `core/backend`, `go vet`, переносимую сборку и `!cgo`-тесты корневого пакета с `CGO_ENABLED=0`, race-тесты всего `core` с `GOFLAGS=-mod=vendor` и обёртку `tool/soar_client`; нужен C-компилятор. APK: `build/app/outputs/flutter-apk/app-debug.apk`.
 
 <details>

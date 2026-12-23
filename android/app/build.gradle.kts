@@ -27,6 +27,18 @@ val isBackendDiagnostic = providers.gradleProperty("backendDiagnostic").orNull =
 val isBackendTest = providers.gradleProperty("backendTest").orNull == "true" || isBackendDiagnostic
 val backendTestSuffix = if (isBackendDiagnostic) ".backendcheck" else ".backendtest"
 val backendTestLabel = if (isBackendDiagnostic) "FlClashM Backend Check" else "FlClashM Backend Test"
+val isSplitPerAbi = providers.gradleProperty("split-per-abi").orNull == "true"
+val targetPlatformToAbi = mapOf(
+    "android-arm" to "armeabi-v7a",
+    "android-arm64" to "arm64-v8a",
+    "android-x64" to "x86_64",
+    "android-x86" to "x86",
+)
+val requestedNativeAbis: List<String> = providers.gradleProperty("target-platform").orNull
+    ?.split(",")
+    ?.mapNotNull { targetPlatformToAbi[it.trim()] }
+    ?.distinct()
+    .orEmpty()
 
 android {
     namespace = "com.follow.clashx"
@@ -48,6 +60,11 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appLabel"] = if (isBackendTest) backendTestLabel else "FlClashM"
         manifestPlaceholders["debugAppLabel"] = if (isBackendTest) backendTestLabel else "FlClashM Debug"
+        if (!isSplitPerAbi && requestedNativeAbis.isNotEmpty()) {
+            ndk {
+                abiFilters += requestedNativeAbis
+            }
+        }
     }
 
     signingConfigs {
@@ -65,6 +82,13 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            if (!isSplitPerAbi && requestedNativeAbis.isNotEmpty()) {
+                for (abi in targetPlatformToAbi.values.distinct()) {
+                    if (abi !in requestedNativeAbis) {
+                        excludes += "lib/$abi/**"
+                    }
+                }
+            }
         }
     }
 

@@ -1,4 +1,5 @@
-.PHONY: deps generate dev install-dev test analyze analyze-app boundaries actions-pinning release-contract check go-check \
+.PHONY: deps generate dev install-dev dev-core dev-emu dev-emu-bg dev-reload dev-restart dev-stop \
+	test analyze analyze-app boundaries actions-pinning release-contract check go-check \
 	release clean cleanLocal android_arm64 android_app \
 	android_stable android_arm64_core
 .NOTPARALLEL: check
@@ -28,6 +29,24 @@ dev: deps
 
 install-dev: dev
 	adb install -r build/app/outputs/flutter-apk/app-debug.apk
+
+dev-core:
+	bash tool/dev_emu.sh core --arch $(or $(ARCH),amd64)
+
+dev-emu:
+	bash tool/dev_emu.sh start
+
+dev-emu-bg:
+	bash tool/dev_emu.sh start --background
+
+dev-reload:
+	bash tool/dev_emu.sh reload
+
+dev-restart:
+	bash tool/dev_emu.sh restart
+
+dev-stop:
+	bash tool/dev_emu.sh stop
 
 test:
 	flutter test test/product test/tool test/upstream_ui
