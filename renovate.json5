@@ -40,7 +40,7 @@
   },
   prFooter: 'PR создан Renovate.',
 
-  // flake.nix закрепляет конкретные коммиты nixpkgs/rust-overlay, без веток Renovate выдаёт undefined.
+  // flake.nix закрепляет конкретные коммиты nixpkgs, без веток Renovate выдаёт undefined.
   nix: {
     enabled: false,
   },
@@ -123,24 +123,6 @@
       description: 'Обновления mihomo требуют ручной проверки патчей из tool/patches',
       matchManagers: ['gomod'],
       matchPackageNames: ['github.com/metacubex/mihomo'],
-      dependencyDashboardApproval: true,
-    },
-    {
-      description: 'flutter_rust_bridge требует синхронного обновления Dart/Rust и перегенерации биндингов',
-      matchPackageNames: ['flutter_rust_bridge', 'flutter_rust_bridge_hooks'],
-      groupName: 'flutter_rust_bridge',
-      groupSlug: 'flutter-rust-bridge',
-      dependencyDashboardApproval: true,
-    },
-    {
-      description: 'rquickjs собирается на Android через NDK bindgen и проверяется отдельно',
-      matchManagers: ['cargo'],
-      matchPackageNames: ['rquickjs'],
-      dependencyDashboardApproval: true,
-    },
-    {
-      description: 'Rust toolchain должен обновляться синхронно с editorRust и rust-overlay в flake.nix',
-      matchManagers: ['rust-toolchain'],
       dependencyDashboardApproval: true,
     },
     {

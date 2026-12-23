@@ -3,8 +3,7 @@ import 'package:flutter/services.dart';
 
 import 'system.dart';
 
-/// Mirrors `PRIMARY_MODIFIERS` in `plugins/rust_api/rust/src/hotkey/keys.rs`:
-/// a global hotkey carrying none of these is refused by the OS layer.
+/// Primary modifiers required for a global hotkey.
 const primaryHotKeyModifiers = {
   KeyboardModifier.control,
   KeyboardModifier.alt,

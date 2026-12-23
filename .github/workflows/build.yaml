@@ -53,12 +53,6 @@ jobs:
           go-version: "1.27.5"
           cache-dependency-path: core/go.sum
 
-      - name: Setup editor Rust
-        uses: ./.github/actions/setup-editor-rust
-        with:
-          targets: ''
-          cache-key: host
-
       - name: Check GitHub Actions policy
         run: make actions-pinning
 
@@ -217,11 +211,6 @@ jobs:
             echo "storePassword=${{ secrets.STORE_PASSWORD }}"
             echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
           } >> android/local.properties
-
-      - name: Setup editor Rust
-        uses: ./.github/actions/setup-editor-rust
-        with:
-          cache-key: release-${{ matrix.out }}
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0

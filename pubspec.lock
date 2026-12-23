@@ -129,14 +129,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "4.0.11"
-  build_cli_annotations:
-    dependency: transitive
-    description:
-      name: build_cli_annotations
-      sha256: e563c2e01de8974566a1998410d3f6f03521788160a02503b0b1f1a46c7b3d95
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.1.1"
   build_config:
     dependency: transitive
     description:
@@ -610,22 +602,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.4.3"
-  flutter_rust_bridge:
-    dependency: transitive
-    description:
-      name: flutter_rust_bridge
-      sha256: ec69331e2335ab4d456c0a9fc700892c2c85b72b9c0cb39df3ecfe8833d5d5c8
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.13.0"
-  flutter_rust_bridge_hooks:
-    dependency: transitive
-    description:
-      name: flutter_rust_bridge_hooks
-      sha256: "19900fbcaa8ddc2a4f1b13994ef34393eda129ebccc59ceb887a8fd2cf5def3e"
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.13.0"
   flutter_svg:
     dependency: "direct main"
     description:
@@ -988,14 +964,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.0.5"
-  native_toolchain_rust:
-    dependency: transitive
-    description:
-      name: native_toolchain_rust
-      sha256: "4ebc247bc86c687e7f1a3eaff359cba9d9f9e6fcb9305da04c0c51dd2c751064"
-      url: "https://pub.dev"
-    source: hosted
-    version: "1.1.2"
   nm:
     dependency: transitive
     description:
@@ -1236,13 +1204,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.1.9"
-  rust_api:
-    dependency: "direct main"
-    description:
-      path: "plugins/rust_api"
-      relative: true
-    source: path
-    version: "0.0.1"
   rxdart:
     dependency: transitive
     description:
@@ -1472,14 +1433,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.11.2"
-  toml:
-    dependency: transitive
-    description:
-      name: toml
-      sha256: "35a35f782228656a2af31e8c73d1353cc4ef3d683fd68af1111b44631879c05e"
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.18.0"
   typed_data:
     dependency: transitive
     description:

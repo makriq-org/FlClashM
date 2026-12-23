@@ -165,7 +165,7 @@ extension CodeForgeControllerCompletion on CodeForgeController {
   }
 
   Future<Set<String>> _extractWords() async {
-    return (await wordsExtract(rope: _rope.core)).toSet();
+    return extractDocumentWords(_rope.core.root);
   }
 }
 
