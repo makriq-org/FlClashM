@@ -120,6 +120,7 @@ function main() {
   checkLabels(pr.labels, errors);
 
   if (repo && pr.number) {
+    const ghOptions = { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 };
     const rawCommits = execFileSync(
       'gh',
       [
@@ -128,7 +129,7 @@ function main() {
         '--slurp',
         `/repos/${repo}/pulls/${pr.number}/commits`,
       ],
-      { encoding: 'utf8' },
+      ghOptions,
     );
     const commits = JSON.parse(rawCommits).flat();
     checkCommits(commits, errors);
@@ -142,11 +143,18 @@ function main() {
         '--jq',
         '.[].filename',
       ],
-      { encoding: 'utf8' },
+      ghOptions,
     );
     const changedFiles = rawFiles.split(/\r?\n/).filter(Boolean);
-    if (changedFiles.includes('CHANGELOG.md') && existsSync('CHANGELOG.md')) {
-      checkChangelog(readFileSync('CHANGELOG.md', 'utf8'), errors);
+    const filesTruncated =
+      typeof pr.changed_files === 'number' &&
+      changedFiles.length < pr.changed_files;
+    if (changedFiles.includes('CHANGELOG.md') || filesTruncated) {
+      if (!existsSync('CHANGELOG.md')) {
+        errors.push('Файл `CHANGELOG.md` нельзя удалять.');
+      } else {
+        checkChangelog(readFileSync('CHANGELOG.md', 'utf8'), errors);
+      }
     }
   }
 
