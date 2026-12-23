@@ -24,7 +24,7 @@
 
 ```bash
 nix develop -c make check       # границы, CI-гард, релизный контракт, Dart-тесты, analyze
-nix develop -c make go-check    # vendor/патчи, ByeDPI, gofmt, go vet, build CGO=0, race-тесты, soar_client
+nix develop -c make go-check    # vendor/патчи, ByeDPI, gofmt, go vet, build и !cgo-тесты, race-тесты, soar_client
 nix develop -c make generate    # перегенерация freezed / json_serializable / riverpod
 nix develop -c make dev         # сборка arm64 core + debug APK
 ```
@@ -32,7 +32,7 @@ nix develop -c make dev         # сборка arm64 core + debug APK
 Android unit-тесты (при изменениях в `android/`):
 
 ```bash
-nix develop -c bash -c 'cd android && gradle --no-daemon -Ptarget-platform=android-arm64 -Ptarget=lib/main.dart :app:testDebugUnitTest :common:testDebugUnitTest :service:testDebugUnitTest'
+nix develop -c bash -c 'cd android && ./gradlew --no-daemon -Ptarget-platform=android-arm64 -Ptarget=lib/main.dart :app:testDebugUnitTest :common:testDebugUnitTest :service:testDebugUnitTest'
 ```
 
 ## Архитектура

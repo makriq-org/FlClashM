@@ -47,6 +47,7 @@
   lockFileMaintenance: {
     enabled: true,
     schedule: ['before 06:00 on the first day of the month'],
+    commitMessageAction: 'обновлены lock-файлы',
   },
 
   packageRules: [

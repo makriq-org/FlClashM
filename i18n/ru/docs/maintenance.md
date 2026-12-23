@@ -31,7 +31,7 @@ nix develop -c make check
 nix develop -c make go-check
 ```
 
-`make check` проверяет архитектурные границы, политику и пиннинг GitHub Actions, релизный контракт, тесты `test/product`/`test/tool`/`test/upstream_ui`, ошибки во всём `lib` (`analyze-app`) и строгий анализ (`analyze`). `make go-check` подготавливает vendor, проверяет ByeDPI, `gofmt` для `core/backend`, `go vet`, переносимую сборку с `CGO_ENABLED=0`, race-тесты всего `core` с `GOFLAGS=-mod=vendor` и обёртку `tool/soar_client`; нужен C-компилятор. APK: `build/app/outputs/flutter-apk/app-debug.apk`.
+`make check` проверяет архитектурные границы, политику и пиннинг GitHub Actions, релизный контракт, тесты `test/product`/`test/tool`/`test/upstream_ui`, ошибки во всём `lib` (`analyze-app`) и строгий анализ (`analyze`). `make go-check` подготавливает vendor, проверяет ByeDPI, `gofmt` для `core/backend`, `go vet`, переносимую сборку и `!cgo`-тесты корневого пакета с `CGO_ENABLED=0`, race-тесты всего `core` с `GOFLAGS=-mod=vendor` и обёртку `tool/soar_client`; нужен C-компилятор. APK: `build/app/outputs/flutter-apk/app-debug.apk`.
 
 <details>
 <summary>Без Nix и отдельная тестовая установка</summary>
