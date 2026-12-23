@@ -233,9 +233,9 @@ extension _RendererFolding on _CodeFieldRenderer {
     final version = controller.contentVersion;
 
     try {
-      final computed = await foldsComputeAll(
-        rope: controller.rope.core,
-        tabSize: BigInt.from(controller.tabSize),
+      final computed = await computeAllFolds(
+        controller.rope.core.root,
+        tabSize: controller.tabSize,
       );
       if (!attached) {
         _asyncFoldComputationPending = false;
@@ -276,7 +276,7 @@ extension _RendererFolding on _CodeFieldRenderer {
     }
   }
 
-  // Kept in step with `compute_all` in rust_api's editor/folds.rs.
+  // Kept in step with `computeAllFolds` in engine/folds.dart.
   FoldRange? _computeFoldRangeForLine(int lineIndex) {
     final line = controller.getLineText(lineIndex);
     final bracketEnd = _bracketFoldEnd(lineIndex, line);
@@ -510,10 +510,10 @@ extension _RendererFolding on _CodeFieldRenderer {
       return null;
     }
 
-    final result = foldsFindMatchingBracket(
-      rope: controller.rope.core,
-      targetOffset: BigInt.from(pos),
-    )?.toInt();
+    final result = findMatchingBracket(
+      controller.rope.core.root,
+      pos,
+    );
 
     _bracketCache[pos] = result;
     return result;

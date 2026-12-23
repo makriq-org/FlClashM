@@ -234,14 +234,14 @@ extension _RendererGutter on _CodeFieldRenderer {
       }
     }
 
-    final rustBlocks = guidesComputeViewport(
-      rope: controller.rope.core,
-      firstVisible: BigInt.from(firstVisibleLine),
-      lastVisible: BigInt.from(lastVisibleLine),
-      tabSize: BigInt.from(tabSize),
+    final computedBlocks = computeViewportGuides(
+      controller.rope.core.root,
+      firstVisible: firstVisibleLine,
+      lastVisible: lastVisibleLine,
+      tabSize: tabSize,
     );
 
-    for (final b in rustBlocks) {
+    for (final b in computedBlocks) {
       final lineText = _lineText(b.startLine);
 
       addBlock(

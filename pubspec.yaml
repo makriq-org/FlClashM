@@ -51,8 +51,6 @@ dependencies:
   # In-app zashboard panel (Android).
   webview_flutter: ^4.14.1
   flutter_local_notifications: ^23.0.0
-  rust_api:
-    path: plugins/rust_api
   material_ui: ^1.5.0
   wifi_ssid:
     path: plugins/wifi_ssid

@@ -1,7 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:rust_api/rust_api.dart';
 
 import '../../application.dart';
 import '../../bootstrap.dart';
@@ -32,7 +31,6 @@ class AppBootstrap {
       StartupScreen(appearance: appearance),
     );
     runApp(StartupHost(content: content, appearance: appearance));
-    await RustLib.init();
     final version = await system.init();
     ProviderContainer? container;
     await BackendStartup(

@@ -7,10 +7,11 @@ import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-import 'package:rust_api/editor.dart';
 
 import '../code_forge.dart';
 import 'clipboard.dart';
+import 'engine/rope_tree.dart';
+import 'engine/words.dart';
 import 'rope.dart';
 import 'text_offsets.dart';
 import 'word_chars.dart';

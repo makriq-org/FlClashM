@@ -30,16 +30,10 @@ import 'package:re_highlight/languages/json.dart';
 import 'package:re_highlight/languages/yaml.dart';
 import 'package:re_highlight/styles/atom-one-dark.dart';
 import 'package:re_highlight/styles/atom-one-light.dart';
-import 'package:rust_api/rust_api.dart' show isRustLibInitialized;
 
 export 'package:code_forge/code_forge.dart' show CodeForgeDocument;
 export 'package:flclashx/features/editor/editor.dart'
     show EditorSchema, readRelaxed;
-
-/// Whether `main` initialised `RustLib`, which a test that needs it missing
-/// cannot undo once another test in its isolate has.
-@visibleForTesting
-bool Function() editorNativeReady = () => isRustLibInitialized;
 
 /// Opens [path] off the UI isolate, or [ifMissing] when nothing is there.
 Future<CodeForgeDocument> openEditorFile(
@@ -180,9 +174,6 @@ class _EditorPageState extends ConsumerState<EditorPage>
       ..addListener(_syncBarState);
     final load = widget.load;
     final content = widget.content;
-    if (!editorNativeReady()) {
-      return;
-    }
     if (load != null) {
       unawaited(
         _open(() async {
@@ -203,8 +194,7 @@ class _EditorPageState extends ConsumerState<EditorPage>
     final content = widget.content;
     if (widget.load == null &&
         content != null &&
-        content != oldWidget.content &&
-        editorNativeReady()) {
+        content != oldWidget.content) {
       unawaited(_open(() => CodeForgeDocument.fromText(content)));
     }
   }
@@ -440,8 +430,7 @@ class _EditorPageState extends ConsumerState<EditorPage>
 }
 
 /// The code editor without page chrome, so it can fill a page or one pane
-/// of it. It shows its unavailable state when `main` did not initialise
-/// `RustLib`.
+/// of it.
 class EditorView extends ConsumerStatefulWidget {
   final CodeForgeDocument? document;
   final Language language;
@@ -485,10 +474,6 @@ class EditorViewState extends ConsumerState<EditorView> {
   @override
   void initState() {
     super.initState();
-    if (!editorNativeReady()) {
-      _initError = StateError('RustLib is not initialized');
-      return;
-    }
     _show(widget.document);
   }
 
