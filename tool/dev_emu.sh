@@ -295,10 +295,19 @@ process_start_id() {
   ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
+process_matches_identity() {
+  local pid="$1"
+  local expected_start="$2"
+  [[ "$pid" =~ ^[0-9]+$ && -n "$expected_start" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local current_start
+  current_start="$(process_start_id "$pid" || true)"
+  [[ -n "$current_start" && "$current_start" == "$expected_start" ]]
+}
+
 record_process_identity() {
   local pid="$1"
-  local start_id
-  start_id="$(process_start_id "$pid" || true)"
+  local start_id="${2:-$(process_start_id "$pid" || true)}"
   if [[ -n "$start_id" ]]; then
     printf '%s\t%s\n' "$pid" "$start_id" > "$PID_META_FILE"
   fi
@@ -310,16 +319,16 @@ clear_session_files() {
 
 terminate_pid() {
   local pid="$1"
-  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
-  kill -0 "$pid" 2>/dev/null || return 0
+  local expected_start="$2"
+  process_matches_identity "$pid" "$expected_start" || return 0
   kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
-    if ! kill -0 "$pid" 2>/dev/null; then
+    if ! process_matches_identity "$pid" "$expected_start"; then
       return 0
     fi
     sleep 0.25
   done
-  if kill -0 "$pid" 2>/dev/null; then
+  if process_matches_identity "$pid" "$expected_start"; then
     kill -KILL "$pid" 2>/dev/null || true
   fi
 }
@@ -328,18 +337,13 @@ is_running() {
   [[ -f "$PID_FILE" ]] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || [[ ! -f "$PID_META_FILE" ]]; then
     clear_session_files
     return 1
   fi
-  if [[ ! -f "$PID_META_FILE" ]]; then
-    clear_session_files
-    return 1
-  fi
-  local saved_pid saved_start current_start
+  local saved_pid saved_start
   IFS=$'\t' read -r saved_pid saved_start < "$PID_META_FILE" || true
-  current_start="$(process_start_id "$pid" || true)"
-  if [[ -z "$saved_pid" || -z "$saved_start" || "$saved_pid" != "$pid" || "$current_start" != "$saved_start" ]]; then
+  if [[ -z "$saved_pid" || "$saved_pid" != "$pid" ]] || ! process_matches_identity "$pid" "$saved_start"; then
     clear_session_files
     return 1
   fi
@@ -352,10 +356,10 @@ cmd_stop() {
     echo "dev_emu: активная сессия flutter run не найдена"
     return 0
   fi
-  local pid
-  pid="$(cat "$PID_FILE")"
-  echo "dev_emu: останавливаем flutter run (PID $pid)..."
-  terminate_pid "$pid"
+  local saved_pid saved_start
+  IFS=$'\t' read -r saved_pid saved_start < "$PID_META_FILE"
+  echo "dev_emu: останавливаем flutter run (PID $saved_pid)..."
+  terminate_pid "$saved_pid" "$saved_start"
   clear_session_files
   echo "dev_emu: остановлено"
 }
@@ -439,16 +443,16 @@ cmd_start() {
   cd "$PROJECT_ROOT"
   nohup "${cmd[@]}" > "$LOG_FILE" 2>&1 < /dev/null &
   local bg_pid=$!
-  record_process_identity "$bg_pid"
+  local bg_start_id
+  bg_start_id="$(process_start_id "$bg_pid" || true)"
+  record_process_identity "$bg_pid" "$bg_start_id"
+  local recorded_pid=""
+  local recorded_start_id=""
 
   cleanup_failed_start() {
-    local recorded_pid=""
-    if [[ -f "$PID_FILE" ]]; then
-      recorded_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-    fi
-    terminate_pid "$bg_pid"
-    if [[ -n "$recorded_pid" && "$recorded_pid" != "$bg_pid" ]]; then
-      terminate_pid "$recorded_pid"
+    terminate_pid "$bg_pid" "$bg_start_id"
+    if [[ -n "$recorded_pid" && "$recorded_pid" != "$bg_pid" && -n "$recorded_start_id" ]]; then
+      terminate_pid "$recorded_pid" "$recorded_start_id"
     fi
     clear_session_files
   }
@@ -461,21 +465,37 @@ cmd_start() {
     local pid=""
     if [[ -f "$PID_FILE" ]]; then
       pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-      if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-        record_process_identity "$pid"
-        if grep -qE 'Flutter run key commands\.|A Dart VM Service|An Observatory debugger' "$LOG_FILE" 2>/dev/null; then
+      if [[ "$pid" =~ ^[0-9]+$ ]]; then
+        if [[ "$pid" != "$recorded_pid" ]]; then
+          recorded_pid="$pid"
+          if [[ "$pid" == "$bg_pid" ]]; then
+            recorded_start_id="$bg_start_id"
+          else
+            recorded_start_id="$(process_start_id "$pid" || true)"
+          fi
+          record_process_identity "$recorded_pid" "$recorded_start_id"
+        fi
+        if process_matches_identity "$recorded_pid" "$recorded_start_id"; then
+          if grep -qE 'Flutter run key commands\.|A Dart VM Service|An Observatory debugger' "$LOG_FILE" 2>/dev/null; then
+            trap - INT TERM
+            echo "dev_emu: готово (PID $recorded_pid, устройство $device, лог $LOG_FILE)"
+            return 0
+          fi
+        else
           trap - INT TERM
-          echo "dev_emu: готово (PID $pid, устройство $device, лог $LOG_FILE)"
-          return 0
+          cleanup_failed_start
+          echo "dev_emu: flutter run завершился с ошибкой. Последние строки лога:" >&2
+          tail -n 60 "$LOG_FILE" >&2
+          exit 1
         fi
       elif [[ -n "$pid" ]]; then
         trap - INT TERM
         cleanup_failed_start
-        echo "dev_emu: flutter run завершился с ошибкой. Последние строки лога:" >&2
+        echo "dev_emu: flutter run записал некорректный PID ($pid). Последние строки лога:" >&2
         tail -n 60 "$LOG_FILE" >&2
         exit 1
       fi
-    elif ! kill -0 "$bg_pid" 2>/dev/null; then
+    elif ! process_matches_identity "$bg_pid" "$bg_start_id"; then
       trap - INT TERM
       cleanup_failed_start
       echo "dev_emu: flutter run завершился до создания PID-файла. Последние строки лога:" >&2
@@ -499,14 +519,18 @@ send_reload_signal() {
   local pattern="$3"
 
   is_running || die "flutter run не запущен. Сначала выполните: bash tool/dev_emu.sh start --background"
-  local pid
-  pid="$(cat "$PID_FILE")"
+  local pid saved_start
+  IFS=$'\t' read -r pid saved_start < "$PID_META_FILE"
 
   local start_line=0
   if [[ -f "$LOG_FILE" ]]; then
     start_line="$(wc -l < "$LOG_FILE")"
   fi
 
+  process_matches_identity "$pid" "$saved_start" || {
+    clear_session_files
+    die "Процесс flutter run (PID $pid) уже завершился или сменился."
+  }
   kill "-$sig" "$pid"
 
   if [[ ! -f "$LOG_FILE" ]]; then
