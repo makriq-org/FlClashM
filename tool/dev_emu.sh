@@ -9,9 +9,18 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 STATE_DIR="$PROJECT_ROOT/.build/dev-emu"
 PID_FILE="$STATE_DIR/flutter.pid"
+PID_META_FILE="$STATE_DIR/flutter.meta"
 LOG_FILE="$STATE_DIR/flutter.log"
 DEVICE_FILE="$STATE_DIR/device"
 VENDOR_STAMP="$STATE_DIR/vendor.sha256"
+REQUIRED_RUNTIME_LIBS=(
+  libflclashm_byedpi.so
+  libflclashm_naiveproxy.so
+  libflclashm_olcrtc.so
+  libflclashm_qwdtt.so
+  libflclashm_soar.so
+  libflclashm_stormdns.so
+)
 
 usage() {
   cat <<'EOF'
@@ -97,7 +106,15 @@ ensure_vendor_ready() {
 ensure_runtime_assets_for_abi() {
   local abi="$1"
   local jni_dir="$PROJECT_ROOT/android/app/src/main/jniLibs/$abi"
-  if [[ -d "$jni_dir" ]] && [[ -n "$(find "$jni_dir" -maxdepth 1 -name 'libflclashm_*.so' -print -quit 2>/dev/null)" ]]; then
+  local missing=0
+  local lib
+  for lib in "${REQUIRED_RUNTIME_LIBS[@]}"; do
+    if [[ ! -f "$jni_dir/$lib" ]]; then
+      missing=1
+      break
+    fi
+  done
+  if [[ "$missing" == "0" ]]; then
     return 0
   fi
   echo "dev_emu: синхронизируем внешние транспорты (runtime-assets)..."
@@ -262,33 +279,84 @@ resolve_device() {
   die "Найдено несколько устройств (${devices[*]}). Укажите --device <id> или FLCLASHM_EMU_DEVICE."
 }
 
-is_running() {
-  [[ -f "$PID_FILE" ]] || return 1
-  local pid
-  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+process_start_id() {
+  local pid="$1"
+  if [[ -r "/proc/$pid/stat" ]]; then
+    # Поле 22 (starttime) в /proc/<pid>/stat — 20-е поле после закрывающей ')'.
+    awk '{
+      idx = match($0, /\)[^)]*$/)
+      if (idx == 0) exit 1
+      rest = substr($0, idx + 2)
+      split(rest, f, /[[:space:]]+/)
+      if (f[20] == "") exit 1
+      print f[20]
+    }' "/proc/$pid/stat" 2>/dev/null && return 0
+  fi
+  ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
-cmd_stop() {
-  if ! is_running; then
-    rm -f "$PID_FILE"
-    echo "dev_emu: активная сессия flutter run не найдена"
-    return 0
+record_process_identity() {
+  local pid="$1"
+  local start_id
+  start_id="$(process_start_id "$pid" || true)"
+  if [[ -n "$start_id" ]]; then
+    printf '%s\t%s\n' "$pid" "$start_id" > "$PID_META_FILE"
   fi
-  local pid
-  pid="$(cat "$PID_FILE")"
-  echo "dev_emu: останавливаем flutter run (PID $pid)..."
+}
+
+clear_session_files() {
+  rm -f "$PID_FILE" "$PID_META_FILE"
+}
+
+terminate_pid() {
+  local pid="$1"
+  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
   kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
     if ! kill -0 "$pid" 2>/dev/null; then
-      break
+      return 0
     fi
     sleep 0.25
   done
   if kill -0 "$pid" 2>/dev/null; then
     kill -KILL "$pid" 2>/dev/null || true
   fi
-  rm -f "$PID_FILE"
+}
+
+is_running() {
+  [[ -f "$PID_FILE" ]] || return 1
+  local pid
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+    clear_session_files
+    return 1
+  fi
+  if [[ ! -f "$PID_META_FILE" ]]; then
+    clear_session_files
+    return 1
+  fi
+  local saved_pid saved_start current_start
+  IFS=$'\t' read -r saved_pid saved_start < "$PID_META_FILE" || true
+  current_start="$(process_start_id "$pid" || true)"
+  if [[ -z "$saved_pid" || -z "$saved_start" || "$saved_pid" != "$pid" || "$current_start" != "$saved_start" ]]; then
+    clear_session_files
+    return 1
+  fi
+  return 0
+}
+
+cmd_stop() {
+  if ! is_running; then
+    clear_session_files
+    echo "dev_emu: активная сессия flutter run не найдена"
+    return 0
+  fi
+  local pid
+  pid="$(cat "$PID_FILE")"
+  echo "dev_emu: останавливаем flutter run (PID $pid)..."
+  terminate_pid "$pid"
+  clear_session_files
   echo "dev_emu: остановлено"
 }
 
@@ -325,10 +393,10 @@ cmd_start() {
   done
 
   device="$(resolve_device "$device")"
-  local device_abi abi _goarch _goarm _toolchain target_platform
+  local device_abi abi _goarch _goarm _toolchain _target_platform
   device_abi="$(adb -s "$device" shell getprop ro.product.cpu.abi | tr -d '\r\n')"
   [[ -n "$device_abi" ]] || die "Не удалось определить ABI устройства $device"
-  read -r abi _goarch _goarm _toolchain target_platform <<<"$(arch_to_meta "$device_abi")"
+  read -r abi _goarch _goarm _toolchain _target_platform <<<"$(arch_to_meta "$device_abi")"
 
   if [[ "$rebuild_core" == "1" || ! -f "$PROJECT_ROOT/libclash/android/$abi/libclash.so" ]]; then
     cmd_core --arch "$abi"
@@ -340,7 +408,7 @@ cmd_start() {
   if is_running; then
     cmd_stop
   fi
-  rm -f "$PID_FILE"
+  clear_session_files
 
   local core_version
   core_version="$(read_core_version)"
@@ -349,7 +417,6 @@ cmd_start() {
   local cmd=(
     flutter run
     -d "$device"
-    --target-platform "$target_platform"
     --pid-file "$PID_FILE"
     "--dart-define=APP_ENV=pre"
     "--dart-define=CORE_VERSION=$core_version"
@@ -359,38 +426,68 @@ cmd_start() {
   fi
 
   if [[ "$background" == "0" ]]; then
-    echo "dev_emu: запускаем flutter run на $device ($abi / $target_platform)"
+    # Убираем старый лог от прошлых фоновых запусков, чтобы reload не читал его.
+    rm -f "$LOG_FILE"
+    record_process_identity "$$"
+    echo "dev_emu: запускаем flutter run на $device ($abi)"
     cd "$PROJECT_ROOT"
     exec "${cmd[@]}"
   fi
 
-  echo "dev_emu: запускаем flutter run в фоне на $device ($abi / $target_platform)..."
+  echo "dev_emu: запускаем flutter run в фоне на $device ($abi)..."
   : > "$LOG_FILE"
-  (
-    cd "$PROJECT_ROOT"
-    nohup "${cmd[@]}" > "$LOG_FILE" 2>&1 < /dev/null &
-  )
+  cd "$PROJECT_ROOT"
+  nohup "${cmd[@]}" > "$LOG_FILE" 2>&1 < /dev/null &
+  local bg_pid=$!
+  record_process_identity "$bg_pid"
+
+  cleanup_failed_start() {
+    local recorded_pid=""
+    if [[ -f "$PID_FILE" ]]; then
+      recorded_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    fi
+    terminate_pid "$bg_pid"
+    if [[ -n "$recorded_pid" && "$recorded_pid" != "$bg_pid" ]]; then
+      terminate_pid "$recorded_pid"
+    fi
+    clear_session_files
+  }
+
+  trap 'cleanup_failed_start; exit 130' INT TERM
 
   # Ждём, пока flutter run запишет PID и сообщит о готовности (или упадёт).
   local waited=0
   while [[ $waited -lt 360 ]]; do
+    local pid=""
     if [[ -f "$PID_FILE" ]]; then
-      local pid
       pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-      if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+      if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        record_process_identity "$pid"
+        if grep -qE 'Flutter run key commands\.|A Dart VM Service|An Observatory debugger' "$LOG_FILE" 2>/dev/null; then
+          trap - INT TERM
+          echo "dev_emu: готово (PID $pid, устройство $device, лог $LOG_FILE)"
+          return 0
+        fi
+      elif [[ -n "$pid" ]]; then
+        trap - INT TERM
+        cleanup_failed_start
         echo "dev_emu: flutter run завершился с ошибкой. Последние строки лога:" >&2
         tail -n 60 "$LOG_FILE" >&2
         exit 1
       fi
-      if grep -qE 'Flutter run key commands\.|A Dart VM Service|An Observatory debugger' "$LOG_FILE" 2>/dev/null; then
-        echo "dev_emu: готово (PID $pid, устройство $device, лог $LOG_FILE)"
-        return 0
-      fi
+    elif ! kill -0 "$bg_pid" 2>/dev/null; then
+      trap - INT TERM
+      cleanup_failed_start
+      echo "dev_emu: flutter run завершился до создания PID-файла. Последние строки лога:" >&2
+      tail -n 60 "$LOG_FILE" >&2
+      exit 1
     fi
     sleep 0.5
     waited=$((waited + 1))
   done
 
+  trap - INT TERM
+  cleanup_failed_start
   echo "dev_emu: таймаут ожидания старта flutter run. Последние строки лога:" >&2
   tail -n 60 "$LOG_FILE" >&2
   exit 1
@@ -413,28 +510,30 @@ send_reload_signal() {
   kill "-$sig" "$pid"
 
   if [[ ! -f "$LOG_FILE" ]]; then
-    echo "dev_emu: отправлен $sig ($label) процессу $pid"
-    return 0
+    echo "dev_emu: сигнал $sig ($label) отправлен процессу $pid, подтверждение не получено (лога нет). Проверьте вывод flutter run." >&2
+    return 1
   fi
 
+  local error_pattern='Hot reload was rejected:|Reload rejected|Hot restart failed|Try again after fixing|Error:'
   local waited=0
   while [[ $waited -lt 60 ]]; do
     local delta
     delta="$(tail -n +"$((start_line + 1))" "$LOG_FILE" 2>/dev/null || true)"
+    if printf '%s\n' "$delta" | grep -qE "$error_pattern"; then
+      printf '%s\n' "$delta" >&2
+      return 1
+    fi
     if printf '%s\n' "$delta" | grep -qE "$pattern"; then
       printf '%s\n' "$delta"
       return 0
-    fi
-    if printf '%s\n' "$delta" | grep -qE 'Reload rejected|Try again after fixing|Error:'; then
-      printf '%s\n' "$delta" >&2
-      return 1
     fi
     sleep 0.25
     waited=$((waited + 1))
   done
 
-  echo "dev_emu: сигнал $sig отправлен (PID $pid), последние строки лога:"
+  echo "dev_emu: подтверждение $label не получено (PID $pid), последние строки лога:" >&2
   tail -n +"$((start_line + 1))" "$LOG_FILE" 2>/dev/null || true
+  return 1
 }
 
 cmd_status() {
