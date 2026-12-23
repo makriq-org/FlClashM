@@ -33,6 +33,7 @@ jobs:
           sparse-checkout: |
             .github/scripts/check-pr-hygiene.mjs
             CHANGELOG.md
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Check PR title, labels, commits and CHANGELOG

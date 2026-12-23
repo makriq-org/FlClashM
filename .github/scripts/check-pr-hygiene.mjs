@@ -75,21 +75,29 @@ function checkChangelog(content, errors) {
   }
 
   let inSection = false;
+  let inItem = false;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     if (line.startsWith('## ')) {
       inSection = true;
+      inItem = false;
       continue;
     }
     if (!inSection || line.trim() === '') {
+      inItem = false;
       continue;
     }
-    if (!line.startsWith('- ')) {
-      errors.push(
-        `CHANGELOG.md:${index + 1}: пункты внутри секции должны начинаться с \`- \`.`,
-      );
-      break;
+    if (line.startsWith('- ')) {
+      inItem = true;
+      continue;
     }
+    if (inItem && /^ {2,}\S/.test(line)) {
+      continue;
+    }
+    errors.push(
+      `CHANGELOG.md:${index + 1}: пункты внутри секции должны начинаться с \`- \`.`,
+    );
+    break;
   }
 }
 
