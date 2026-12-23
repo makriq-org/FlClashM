@@ -33,6 +33,23 @@ const forbiddenPubspecPackages = <String>{
 
 final RegExp _processSpawnPattern = RegExp(r'\bProcess\.(?:run|start)\b');
 
+/// Android build files that must never re-introduce Firebase / Crashlytics.
+const forbiddenFirebaseMarkers = <String, List<String>>{
+  'android/settings.gradle.kts': [
+    'com.google.gms.google-services',
+    'com.google.firebase.crashlytics',
+  ],
+  'android/app/build.gradle.kts': [
+    'com.google.firebase',
+    'google-services.json',
+  ],
+  'android/common/build.gradle.kts': ['com.google.firebase'],
+  '.github/workflows/build.yaml': [
+    'GOOGLE_SERVICES_JSON',
+    'google-services.json',
+  ],
+};
+
 void main() {
   final failures = <String>[];
 
@@ -74,6 +91,19 @@ BoundaryScanResult scanArchitecturalBoundaries({
       forbiddenPackages: forbiddenPackages,
     )) {
       failures.add('Forbidden dependency `$pkg` in `$pubspecPath`.');
+    }
+  }
+
+  for (final entry in forbiddenFirebaseMarkers.entries) {
+    final file = File('${rootDir.path}/${entry.key}');
+    if (!file.existsSync()) {
+      continue;
+    }
+    final content = file.readAsStringSync();
+    for (final marker in entry.value) {
+      if (content.contains(marker)) {
+        failures.add('Forbidden Firebase/telemetry marker `$marker` in `${entry.key}`.');
+      }
     }
   }
 

@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
-import '../../../tool/check_product_boundaries.dart';
+import '../../tool/check_product_boundaries.dart';
 
 void main() {
   group('collectImports', () {
@@ -109,6 +109,23 @@ dependencies:
       expect(failures, hasLength(2));
       expect(failures.join('\n'), contains('window_manager'));
       expect(failures.join('\n'), contains('Process.run'));
+    });
+
+    test('rejects Firebase markers in Android Gradle files', () {
+      final dir = Directory.systemTemp.createTempSync('arch-boundary-firebase-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      File('${dir.path}/pubspec.yaml').writeAsStringSync('name: flclashx\n');
+      Directory('${dir.path}/lib').createSync();
+      File('${dir.path}/android/app/build.gradle.kts')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('plugins { id("com.google.firebase.crashlytics") }\n');
+
+      final failures = <String>[];
+      scanArchitecturalBoundaries(rootDir: dir, failures: failures);
+
+      expect(failures, hasLength(1));
+      expect(failures.single, contains('com.google.firebase'));
     });
   });
 }

@@ -1,0 +1,23 @@
+name: Setup Android Go
+description: Install the pinned Go toolchain and cache Android Go modules and build outputs
+inputs:
+  arch:
+    description: Target Go Android architecture scope (e.g. arm64, arm, amd64, all)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Setup Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: "1.27.4"
+        cache: false
+    - name: Cache Android Go modules and build outputs
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: go-android-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-1.27.4-ndk${{ env.NDK_VERSION || '28.0.13004108' }}-${{ hashFiles('core/go.mod', 'core/go.sum', 'tool/runtime_go_modules/*.mod', 'tool/runtime_go_modules/*.sum') }}-${{ hashFiles('core/**/*.go', 'core/**/*.c', 'core/**/*.h', 'tool/patches/**', 'tool/prepare_core.sh', 'setup.dart', 'lib/product/runtime/*_release.dart') }}
+        restore-keys: |
+          go-android-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-1.27.4-ndk${{ env.NDK_VERSION || '28.0.13004108' }}-${{ hashFiles('core/go.mod', 'core/go.sum', 'tool/runtime_go_modules/*.mod', 'tool/runtime_go_modules/*.sum') }}-
