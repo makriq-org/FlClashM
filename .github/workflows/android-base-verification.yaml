@@ -87,7 +87,7 @@ jobs:
               verification=true
             fi
 
-            if grep -Eq '^(lib/(models|providers|database)/|pubspec\.(yaml|lock)$|build\.yaml$|tool/generate_flutter\.dart$|arb/)' <<< "$changed_files"; then
+            if grep -Eq '^(lib/(models|providers|database|ui)/|pubspec\.(yaml|lock)$|build\.yaml$|tool/generate_flutter\.dart$|arb/)' <<< "$changed_files"; then
               codegen=true
             fi
 

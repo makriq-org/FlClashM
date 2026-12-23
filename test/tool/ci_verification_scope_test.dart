@@ -73,9 +73,13 @@ $script''',
     });
   }
 
-  test('model/provider changes enable codegen in base-guards', () async {
+  test('model/provider/ui changes enable codegen in base-guards', () async {
     await expectScope(
       ['lib/models/config.dart'],
+      [true, true, true, false, false],
+    );
+    await expectScope(
+      ['lib/ui/models.dart'],
       [true, true, true, false, false],
     );
     await expectScope(
