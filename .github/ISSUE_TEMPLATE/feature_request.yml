@@ -1,39 +1,27 @@
-name: Запрос фунционала / Feature request
+name: Запрос функционала / Feature request
 title: "[Feature] "
-description: Предложите новый функционал / Propose your feature request
+description: Предложите новую возможность / Propose a feature
+labels:
+  - "1 · Функция"
 
 body:
   - type: markdown
     attributes:
       value: |
-        ## Прежде чем создавать проблему, убедитесь в следующем:
-        1. Обязательно укажите краткий и понятный заголовок, чтобы другим было проще найти вашу проблему.
-        2. Убедитесь, что похожая проблема ещё не создана в разделе [существующих проблем](https://github.com/makriq-org/FlClashM/issues?q=is%3Aissue), иначе обсудите свой вопрос там.
-        3. Опишите проблему подробно и по шаблону, иначе заявка будет закрыта без рассмотрения.
-        ## Before submitting the issue, please make sure of the following checklist:
-        1. Please be sure to fill in a concise and clear title for the issue so that others can quickly search
-        2. Please make sure there is no similar issue in the [existing issues](https://github.com/makriq-org/FlClashM/issues?q=is%3Aissue), otherwise please discuss under the existing issue
-        3. Please describe the problem in detail according to the template specification, otherwise issue will be closed directly.
-
+        ## Перед созданием запроса убедитесь, что:
+        1. Похожего предложения ещё нет среди [существующих](https://github.com/makriq-org/FlClashM/issues?q=is%3Aissue).
+        2. Заголовок краткий и отражает суть предложения (поддерживается только Android).
   - type: textarea
     id: description
     attributes:
-      label: Описание фунции / Feature description
-      description: Четкое и краткое описание функции / A clear and concise description of what the feature is
+      label: Описание функции / Feature description
+      description: Чётко и кратко опишите, что должно появиться.
     validations:
       required: true
   - type: textarea
+    id: use-case
     attributes:
       label: Сценарий использования / Use case
-      description: Пожалуйста, опишите сценарий использования вашего запроса на функцию / Please describe the use case of your feature request
-    validations:
-      required: true
-  - type: checkboxes
-    id: os-labels
-    attributes:
-      label: Операционная система / Target OS
-      description: Android is the only supported target OS for this product.
-      options:
-        - label: Android
+      description: Зачем эта возможность нужна и в какой ситуации вы ей будете пользоваться.
     validations:
       required: true
