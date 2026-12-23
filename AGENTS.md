@@ -29,6 +29,16 @@ nix develop -c make generate    # перегенерация freezed / json_seri
 nix develop -c make dev         # сборка arm64 core + debug APK
 ```
 
+Быстрая проверка правок UI/логики на эмуляторе (без полной пересборки APK на каждую правку):
+
+```bash
+nix develop -c make dev-emu-bg  # один раз запустить flutter run на x86_64-эмуляторе в фоне
+nix develop -c make dev-reload  # Hot Reload правок Dart/UI (~1–2 с, USR1)
+nix develop -c make dev-restart # Hot Restart Dart-изолята (~2–3 с, USR2)
+nix develop -c make dev-core    # инкрементальная пересборка только x86_64 Go-ядра (ARCH=arm64 для телефона)
+nix develop -c make dev-stop    # остановить фоновый flutter run
+```
+
 Android unit-тесты (при изменениях в `android/`):
 
 ```bash
