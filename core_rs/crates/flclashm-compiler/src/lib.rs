@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use flclashm_api::PLAN_VERSION;
+use flclashm_api::{ErrorCode, PLAN_VERSION};
 use flclashm_platform::PlatformHost;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -184,6 +184,23 @@ pub enum CompilerError {
 
     #[error("profile validation failed: {0}")]
     ValidationFailed(String),
+}
+
+impl CompilerError {
+    /// Stable API v1 [`ErrorCode`] classification matching Go `backend.ErrorCode`.
+    pub const fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::UnsupportedInputVersion(_)
+            | Self::InvalidJson(_)
+            | Self::ExpectedJsonObject
+            | Self::MissingProfileSource(_)
+            | Self::SecurityViolation(_)
+            | Self::ValidationFailed(_) => ErrorCode::ProfileInvalid,
+            Self::InvalidGeneration
+            | Self::UnsupportedPlanVersion(_)
+            | Self::DigestMismatch { .. } => ErrorCode::Failed,
+        }
+    }
 }
 
 /// Backend security policy applied before engine validation and plan sealing.

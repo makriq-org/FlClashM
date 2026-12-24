@@ -25,6 +25,9 @@ var (
 var zstdMagic = []byte{0x28, 0xB5, 0x2F, 0xFD}
 
 func CompileRules(buf []byte, allowEmpty bool) (*RuleSetInfo, []byte, error) {
+	if len(buf) > MaxResourceBytes {
+		return nil, nil, errResourceLimit
+	}
 	if bytes.HasPrefix(buf, zstdMagic) {
 		behavior, _, err := dumpMrs(buf)
 		if err != nil {

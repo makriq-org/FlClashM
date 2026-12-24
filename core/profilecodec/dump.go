@@ -148,7 +148,7 @@ func dumpMrs(buf []byte) (behavior ruleBehavior, text []byte, err error) {
 		if node >= next {
 			return 0, nil, errRuleSetInvalid
 		}
-		if bit(leaves, node) {
+		if node > 0 && bit(leaves, node) {
 			total += int(depths[node]) + 1
 			entries++
 			if total > MaxResourceBytes {
@@ -177,7 +177,7 @@ func dumpMrs(buf []byte) (behavior ruleBehavior, text []byte, err error) {
 	if err := dumpDomainTrie(leaves, bitmap, labels, writer); err != nil {
 		return behavior, nil, err
 	}
-	if !utf8.Valid(writer.Bytes()) {
+	if writer.Len() == 0 || !utf8.Valid(writer.Bytes()) {
 		return behavior, nil, errRuleSetInvalid
 	}
 	return behavior, writer.Bytes(), nil

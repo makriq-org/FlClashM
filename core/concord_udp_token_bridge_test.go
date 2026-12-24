@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,5 +179,125 @@ func TestUDPTokenBridgeAdaptsAuthenticatedSOCKS5UDP(t *testing.T) {
 	}
 	if !bytes.Equal(resp[:n], pkt) {
 		t.Fatalf("UDP reply mismatch: got %x, want %x", resp[:n], pkt)
+	}
+}
+
+func TestUDPTokenBridgeValidationAndPacketChecks(t *testing.T) {
+	if _, err := startUDPTokenBridge("127.0.0.1", 70000, "u", "p"); err == nil {
+		t.Fatal("expected error for port > 65535")
+	}
+	if _, err := startUDPTokenBridge("127.0.0.1", 1080, strings.Repeat("u", 256), "p"); err == nil {
+		t.Fatal("expected error for username > 255 bytes")
+	}
+	if _, err := startUDPTokenBridge("127.0.0.1", 1080, "u", strings.Repeat("p", 256)); err == nil {
+		t.Fatal("expected error for password > 255 bytes")
+	}
+
+	validIPv4 := []byte{0, 0, 0, 1, 127, 0, 0, 1, 0, 53, 'h', 'i'}
+	validIPv6 := append([]byte{0, 0, 0, 4}, make([]byte, 18)...)
+	validDomain := []byte{0, 0, 0, 3, 7, 'a', '.', 'b', '.', 'c', 'o', 'm', 0, 53}
+	for _, tc := range []struct {
+		name string
+		pkt  []byte
+		want bool
+	}{
+		{"valid_ipv4", validIPv4, true},
+		{"valid_ipv6", validIPv6, true},
+		{"valid_domain", validDomain, true},
+		{"short", []byte{0, 0, 0}, false},
+		{"nonzero_rsv", []byte{1, 0, 0, 1, 127, 0, 0, 1, 0, 53}, false},
+		{"nonzero_frag", []byte{0, 0, 1, 1, 127, 0, 0, 1, 0, 53}, false},
+		{"short_ipv4", []byte{0, 0, 0, 1, 127, 0, 0, 1, 0}, false},
+		{"short_ipv6", append([]byte{0, 0, 0, 4}, make([]byte, 17)...), false},
+		{"empty_domain", []byte{0, 0, 0, 3, 0, 0, 53}, false},
+		{"truncated_domain", []byte{0, 0, 0, 3, 5, 'a', 'b', 0, 53}, false},
+		{"bad_atyp", []byte{0, 0, 0, 9, 0, 0, 0, 0, 0, 0}, false},
+	} {
+		if got := isValidSOCKS5UDPPacket(tc.pkt); got != tc.want {
+			t.Errorf("isValidSOCKS5UDPPacket(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestUDPTokenBridgeIdleTimeoutAndClientPinning(t *testing.T) {
+	const (
+		user = "flclashm-svc"
+		pass = "test-pass"
+	)
+
+	upstreamLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstreamLn.Close()
+
+	go func() {
+		conn, err := upstreamLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var head [2]byte
+		if _, err := io.ReadFull(conn, head[:]); err != nil {
+			return
+		}
+		methods := make([]byte, head[1])
+		_, _ = io.ReadFull(conn, methods)
+		_, _ = conn.Write([]byte{0x05, 0x02})
+		var authHead [2]byte
+		_, _ = io.ReadFull(conn, authHead[:])
+		_, _ = io.ReadFull(conn, make([]byte, authHead[1]))
+		var pLen [1]byte
+		_, _ = io.ReadFull(conn, pLen[:])
+		_, _ = io.ReadFull(conn, make([]byte, pLen[0]))
+		_, _ = conn.Write([]byte{0x01, 0x00})
+
+		_, _, err = readSOCKS5Request(conn)
+		if err != nil {
+			return
+		}
+		relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return
+		}
+		defer relay.Close()
+		rp := relay.LocalAddr().(*net.UDPAddr).Port
+		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(rp >> 8), byte(rp)})
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	bridge, err := startUDPTokenBridge("127.0.0.1", upstreamLn.Addr().(*net.TCPAddr).Port, user, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge.idleTimeout = 80 * time.Millisecond
+	defer bridge.Close()
+
+	ctrl, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(bridge.Port())), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	if err := socks5ClientAuth(ctrl, user, pass); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	replyBytes, relayAddr, err := readSOCKS5Reply(ctrl)
+	if err != nil || len(replyBytes) < 2 || replyBytes[1] != 0x00 || relayAddr == nil {
+		t.Fatalf("UDP ASSOCIATE failed: reply=%v relay=%v err=%v", replyBytes, relayAddr, err)
+	}
+
+	// With no UDP traffic, the idle watchdog must close the control socket promptly.
+	_ = ctrl.SetReadDeadline(time.Now().Add(time.Second))
+	var b [1]byte
+	_, err = ctrl.Read(b[:])
+	if err == nil {
+		t.Fatal("expected idle UDP association to close after idleTimeout")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("timed out waiting for idle UDP association to close: %v", err)
 	}
 }

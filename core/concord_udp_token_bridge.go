@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
@@ -14,14 +15,23 @@ import (
 	"time"
 )
 
+const (
+	defaultUDPBridgeIdleTimeout = 5 * time.Minute
+	maxIPv4UDPPayload           = 65507
+)
+
 // udpTokenBridge adapts Concord's standard RFC 1928/1929 SOCKS5 outbound to
 // FlClashM's embedded external transports (e.g. ByeDPI) that require a
 // per-association 32-char hex UDP token (`flclashm-udp-token`) on loopback.
 type udpTokenBridge struct {
-	ln       net.Listener
-	upstream string
-	user     string
-	pass     string
+	ln          net.Listener
+	upstream    string
+	user        string
+	pass        string
+	idleTimeout time.Duration
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	closed atomic.Bool
 	mu     sync.Mutex
@@ -29,19 +39,23 @@ type udpTokenBridge struct {
 }
 
 func startUDPTokenBridge(upstreamHost string, upstreamPort int, user, pass string) (*udpTokenBridge, error) {
-	if upstreamHost != "127.0.0.1" || upstreamPort <= 0 || user == "" || pass == "" {
+	if upstreamHost != "127.0.0.1" || upstreamPort <= 0 || upstreamPort > 65535 || user == "" || pass == "" || len(user) > 255 || len(pass) > 255 {
 		return nil, errors.New("authenticated UDP token bridge requires authenticated IPv4 loopback upstream")
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	b := &udpTokenBridge{
-		ln:       ln,
-		upstream: net.JoinHostPort(upstreamHost, strconv.Itoa(upstreamPort)),
-		user:     user,
-		pass:     pass,
-		conns:    make(map[io.Closer]struct{}),
+		ln:          ln,
+		upstream:    net.JoinHostPort(upstreamHost, strconv.Itoa(upstreamPort)),
+		user:        user,
+		pass:        pass,
+		idleTimeout: defaultUDPBridgeIdleTimeout,
+		ctx:         ctx,
+		cancel:      cancel,
+		conns:       make(map[io.Closer]struct{}),
 	}
 	go b.serve()
 	return b, nil
@@ -77,6 +91,9 @@ func (b *udpTokenBridge) untrack(c io.Closer) {
 func (b *udpTokenBridge) Close() {
 	if b == nil || !b.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if b.cancel != nil {
+		b.cancel()
 	}
 	_ = b.ln.Close()
 	b.mu.Lock()
@@ -121,7 +138,7 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 		return
 	}
 
-	upstream, err := net.DialTimeout("tcp4", b.upstream, 5*time.Second)
+	upstream, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(b.ctx, "tcp4", b.upstream)
 	if err != nil {
 		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -189,13 +206,18 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 			return
 		}
 		replyBytes, relayAddr, err := readSOCKS5Reply(upstream)
-		if err != nil || len(replyBytes) < 2 || replyBytes[1] != 0x00 || relayAddr == nil {
+		if err != nil || len(replyBytes) < 2 || replyBytes[1] != 0x00 ||
+			relayAddr == nil || relayAddr.Port <= 0 || relayAddr.Port > 65535 ||
+			relayAddr.IP == nil || !relayAddr.IP.IsLoopback() || relayAddr.IP.To4() == nil {
 			_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
 
+		expectedClientPort := socks5RequestUDPEndpointPort(reqBytes)
+
 		clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
+			_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
 		if !b.track(clientUDP) {
@@ -209,6 +231,7 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 
 		upstreamUDP, err := net.DialUDP("udp4", nil, relayAddr)
 		if err != nil {
+			_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
 		if !b.track(upstreamUDP) {
@@ -235,7 +258,19 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 		var clientAddrMu sync.RWMutex
 		var clientAddr *net.UDPAddr
 
+		idleTimeout := b.idleTimeout
+		if idleTimeout <= 0 {
+			idleTimeout = defaultUDPBridgeIdleTimeout
+		}
+		assocStart := time.Now()
+		var lastActivityNs atomic.Int64
+		touch := func() {
+			lastActivityNs.Store(int64(time.Since(assocStart)))
+		}
+
+		assocDone := make(chan struct{})
 		closeAll := sync.OnceFunc(func() {
+			close(assocDone)
 			_ = clientUDP.Close()
 			_ = upstreamUDP.Close()
 			_ = client.Close()
@@ -243,7 +278,28 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 		})
 
 		var wg sync.WaitGroup
-		wg.Add(4)
+		wg.Add(5)
+		// Idle watchdog: reclaim abandoned UDP associations if no packets flow.
+		go func() {
+			defer wg.Done()
+			checkEvery := min(idleTimeout/2, 15*time.Second)
+			if checkEvery < 10*time.Millisecond {
+				checkEvery = 10 * time.Millisecond
+			}
+			ticker := time.NewTicker(checkEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-assocDone:
+					return
+				case <-ticker.C:
+					if time.Since(assocStart)-time.Duration(lastActivityNs.Load()) >= idleTimeout {
+						closeAll()
+						return
+					}
+				}
+			}
+		}()
 		// Control plane watchers: close UDP association when either TCP control socket ends.
 		go func() {
 			defer wg.Done()
@@ -255,12 +311,13 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 			defer closeAll()
 			_, _ = io.Copy(io.Discard, upstream)
 		}()
-		// Client UDP -> Upstream ByeDPI UDP (prepend token).
+		// Client UDP -> Upstream ByeDPI UDP (validate SOCKS5 UDP header and prepend token).
 		go func() {
 			defer wg.Done()
 			defer closeAll()
+			maxClientPayload := maxIPv4UDPPayload - len(tokenBytes)
 			buf := make([]byte, 65535)
-			framed := make([]byte, len(tokenBytes)+65535)
+			framed := make([]byte, len(tokenBytes)+maxClientPayload)
 			copy(framed, tokenBytes)
 			for {
 				n, addr, err := clientUDP.ReadFromUDP(buf)
@@ -270,9 +327,21 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 				if addr == nil || !addr.IP.IsLoopback() {
 					continue
 				}
+				if expectedClientPort != 0 && addr.Port != expectedClientPort {
+					continue
+				}
+				if n > maxClientPayload || !isValidSOCKS5UDPPacket(buf[:n]) {
+					continue
+				}
 				clientAddrMu.Lock()
-				clientAddr = addr
+				if clientAddr == nil {
+					clientAddr = &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port}
+				} else if clientAddr.Port != addr.Port || !clientAddr.IP.Equal(addr.IP) {
+					clientAddrMu.Unlock()
+					continue
+				}
 				clientAddrMu.Unlock()
+				touch()
 				copy(framed[len(tokenBytes):], buf[:n])
 				if _, err := upstreamUDP.Write(framed[:len(tokenBytes)+n]); err != nil {
 					return
@@ -292,13 +361,18 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 				if n < len(tokenBytes) || subtle.ConstantTimeCompare(buf[:len(tokenBytes)], tokenBytes) != 1 {
 					continue
 				}
+				payload := buf[len(tokenBytes):n]
+				if !isValidSOCKS5UDPPacket(payload) {
+					continue
+				}
 				clientAddrMu.RLock()
 				dest := clientAddr
 				clientAddrMu.RUnlock()
 				if dest == nil {
 					continue
 				}
-				if _, err := clientUDP.WriteToUDP(buf[len(tokenBytes):n], dest); err != nil {
+				touch()
+				if _, err := clientUDP.WriteToUDP(payload, dest); err != nil {
 					return
 				}
 			}
@@ -416,6 +490,9 @@ func readSOCKS5Request(r io.Reader) (byte, []byte, error) {
 		if _, err := io.ReadFull(r, l[:]); err != nil {
 			return 0, nil, err
 		}
+		if l[0] == 0 {
+			return 0, nil, errors.New("empty domain name in socks5 request")
+		}
 		rest := make([]byte, int(l[0])+2)
 		if _, err := io.ReadFull(r, rest); err != nil {
 			return 0, nil, err
@@ -457,11 +534,17 @@ func readSOCKS5Reply(r io.Reader) ([]byte, *net.UDPAddr, error) {
 		}
 		raw = append(raw, rest[:]...)
 		ip := net.IP(append([]byte(nil), rest[:16]...))
+		if ip.IsUnspecified() {
+			ip = net.IPv6loopback
+		}
 		relay = &net.UDPAddr{IP: ip, Port: int(binary.BigEndian.Uint16(rest[16:18]))}
 	case 0x03:
 		var l [1]byte
 		if _, err := io.ReadFull(r, l[:]); err != nil {
 			return nil, nil, err
+		}
+		if l[0] == 0 {
+			return nil, nil, errors.New("empty domain name in socks5 reply")
 		}
 		rest := make([]byte, int(l[0])+2)
 		if _, err := io.ReadFull(r, rest); err != nil {
@@ -473,4 +556,33 @@ func readSOCKS5Reply(r io.Reader) ([]byte, *net.UDPAddr, error) {
 		return nil, nil, errors.New("unsupported reply address type")
 	}
 	return raw, relay, nil
+}
+
+func socks5RequestUDPEndpointPort(req []byte) int {
+	if len(req) < 6 {
+		return 0
+	}
+	return int(binary.BigEndian.Uint16(req[len(req)-2:]))
+}
+
+// isValidSOCKS5UDPPacket checks RFC 1928 section 7 UDP request header framing
+// (RSV=0x0000, FRAG=0x00, ATYP in {IPv4, Domain, IPv6} with complete header).
+func isValidSOCKS5UDPPacket(pkt []byte) bool {
+	if len(pkt) < 4 || pkt[0] != 0x00 || pkt[1] != 0x00 || pkt[2] != 0x00 {
+		return false
+	}
+	switch pkt[3] {
+	case 0x01: // IPv4: 4 + 4 + 2
+		return len(pkt) >= 10
+	case 0x04: // IPv6: 4 + 16 + 2
+		return len(pkt) >= 22
+	case 0x03: // Domain: 4 + 1 + domainLen + 2
+		if len(pkt) < 7 {
+			return false
+		}
+		domainLen := int(pkt[4])
+		return domainLen > 0 && len(pkt) >= 4+1+domainLen+2
+	default:
+		return false
+	}
 }

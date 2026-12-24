@@ -140,3 +140,36 @@ func TestDumpRulesBoundsExpandedTextAndWriter(t *testing.T) {
 		t.Fatal("writer exceeded bound", err)
 	}
 }
+
+func TestCompileRulesBoundsInputAndHandlesIPv6Zone(t *testing.T) {
+	// Oversized plain-text input must be rejected before YAML/line parsing.
+	if _, _, err := CompileRules(bytes.Repeat([]byte{'a'}, MaxResourceBytes+1), false); !errors.Is(err, errResourceLimit) {
+		t.Fatalf("expected errResourceLimit for oversized CompileRules input, got %v", err)
+	}
+
+	// IPv6 address with zone ID must normalize to /128, never silently widen to ::/0.
+	ranges, err := buildIPRanges([]string{"fe80::1%eth0"})
+	if err != nil {
+		t.Fatalf("buildIPRanges(fe80::1%%eth0) failed: %v", err)
+	}
+	if len(ranges) != 1 || ranges[0].from != ranges[0].to {
+		t.Fatalf("expected exact /128 range for zoned IPv6 address, got %+v", ranges)
+	}
+
+	// Domain MRS with only root leaf (node 0) set must be rejected as invalid.
+	raw := append([]byte(nil), mrsMagicBytes[:]...)
+	raw = append(raw, behaviorDomain.Byte())
+	raw = binary.BigEndian.AppendUint64(raw, 1) // count
+	raw = binary.BigEndian.AppendUint64(raw, 0) // reserved
+	raw = append(raw, 1)                        // version
+	raw = binary.BigEndian.AppendUint64(raw, 1) // 1 leaf word
+	raw = binary.BigEndian.AppendUint64(raw, 1) // only bit 0 (root) set
+	raw = binary.BigEndian.AppendUint64(raw, 1) // 1 bitmap word
+	// 2 nodes (root + 1 child): root has 1 child (0, 1), child has 0 children (1) => bits 0b110 = 6
+	raw = binary.BigEndian.AppendUint64(raw, 0b110)
+	raw = binary.BigEndian.AppendUint64(raw, 1) // 1 label
+	raw = append(raw, 'a')
+	if _, err := DumpRules(compressTestMrs(t, raw)); err == nil {
+		t.Fatal("expected root-only leaf MRS to be rejected")
+	}
+}

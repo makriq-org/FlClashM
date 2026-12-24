@@ -84,7 +84,7 @@ fn assert_err(fixture: impl Into<String>, message: impl Into<String>) -> GoldenE
 // ============================================================================
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiMethodsCatalog {
     pub schema_version: u32,
     pub id: String,
@@ -106,7 +106,7 @@ pub struct ApiMethodsCatalog {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiEnvelopesFile {
     pub schema_version: u32,
     pub id: String,
@@ -115,7 +115,7 @@ pub struct ApiEnvelopesFile {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiEnvelopeCase {
     pub name: String,
     #[serde(default)]
@@ -128,7 +128,7 @@ pub struct ApiEnvelopeCase {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiEnvelopeExpect {
     pub api_version: u32,
     pub operation_id: String,
@@ -139,7 +139,7 @@ pub struct ApiEnvelopeExpect {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiPayloadsRoundtrip {
     pub schema_version: u32,
     pub id: String,
@@ -159,14 +159,14 @@ pub struct ApiPayloadsRoundtrip {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoNullCompatPayloads {
     pub catalog_with_nulls: Value,
     pub platform_event_with_null_dns_and_zero_handle: Value,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiLifecycleFile {
     pub schema_version: u32,
     pub id: String,
@@ -175,7 +175,7 @@ pub struct ApiLifecycleFile {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiLifecycleStep {
     pub name: String,
     pub request: Value,
@@ -185,8 +185,8 @@ pub struct ApiLifecycleStep {
     pub expect_error: Option<ErrorCheck>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OkCheck {
     #[serde(default)]
     pub exact: Option<Value>,
@@ -207,7 +207,7 @@ pub struct OkCheck {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ErrorCheck {
     pub code: TransportErrorCode,
     #[serde(default)]
@@ -229,7 +229,7 @@ pub struct ApiV1Suite {
 // ============================================================================
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompileFixtureFile {
     pub schema_version: u32,
     pub id: String,
@@ -238,7 +238,7 @@ pub struct CompileFixtureFile {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompileCase {
     pub name: String,
     pub capabilities: CompileCapabilitiesSpec,
@@ -248,7 +248,7 @@ pub struct CompileCase {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompileCapabilitiesSpec {
     pub platform: String,
     #[serde(default)]
@@ -266,7 +266,7 @@ pub struct CompileCapabilitiesSpec {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompileInputSpec {
     pub version: u32,
     #[serde(default)]
@@ -282,7 +282,7 @@ pub struct CompileInputSpec {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RawProfileSpec {
     #[serde(default)]
     pub source_missing: bool,
@@ -298,7 +298,7 @@ pub struct RawProfileSpec {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompileExpect {
     #[serde(default)]
     pub ok: Option<CompileExpectOk>,
@@ -307,7 +307,7 @@ pub struct CompileExpect {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompileExpectError {
     pub error_code: ErrorCode,
     #[serde(default)]
@@ -315,7 +315,7 @@ pub struct CompileExpectError {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompileExpectOk {
     pub plan_version: u32,
     pub generation: u64,
@@ -348,7 +348,7 @@ pub struct CompileExpectOk {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PathCheck {
     pub path: Vec<String>,
     #[serde(default)]
@@ -364,7 +364,7 @@ pub struct PathCheck {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NamedEntryCheck {
     pub name: String,
     #[serde(default)]
@@ -374,7 +374,7 @@ pub struct NamedEntryCheck {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeCheck {
     #[serde(rename = "type")]
     pub kind: TransportKind,
@@ -393,7 +393,7 @@ pub struct NodeCheck {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileCheck {
     pub suffix: String,
     #[serde(default)]
@@ -407,7 +407,7 @@ pub struct FileCheck {
 // ============================================================================
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceFixture {
     pub schema_version: u32,
     pub id: String,
@@ -418,7 +418,7 @@ pub struct ServiceFixture {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceSeed {
     #[serde(default)]
     pub now_rfc3339: Option<String>,
@@ -452,7 +452,7 @@ pub enum CoordinatorFixtureKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RollbackExpectAfterFailure {
     pub observed_state: RuntimeState,
     pub applied_payload: Value,
@@ -460,14 +460,14 @@ pub struct RollbackExpectAfterFailure {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RollbackExpectAfterReopenRecover {
     pub applied_input: Value,
     pub pending_cleared: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CoordinatorFixture {
     pub schema_version: u32,
     pub id: String,
@@ -494,7 +494,7 @@ pub struct CoordinatorFixture {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeDemandVector {
     pub name: String,
     pub graph: Value,
@@ -645,6 +645,34 @@ impl GoldenSuite {
                     }
                 }
                 if let Some(ok) = &tc.expect.ok {
+                    for check in ok
+                        .config_checks
+                        .iter()
+                        .chain(&ok.patch_checks)
+                        .chain(&ok.core_state_checks)
+                    {
+                        if check.path.is_empty() {
+                            return Err(schema_err(
+                                &file.id,
+                                format!("case `{}` has PathCheck with empty path", tc.name),
+                            ));
+                        }
+                        if !check.absent
+                            && check.equals.is_none()
+                            && check.contains.is_none()
+                            && check.len.is_none()
+                            && check.key_order.is_empty()
+                        {
+                            return Err(schema_err(
+                                &file.id,
+                                format!(
+                                    "case `{}` has PathCheck at `{}` with no assertion",
+                                    tc.name,
+                                    check.path.join(".")
+                                ),
+                            ));
+                        }
+                    }
                     for node in &ok.node_checks {
                         if !node.port_range.is_empty()
                             && (node.port_range.len() != 2
@@ -700,36 +728,64 @@ impl GoldenSuite {
         let mut coord_kinds = BTreeSet::new();
         for fixture in &self.coordinator {
             register_id(&fixture.id, fixture.schema_version)?;
-            if fixture.kind == CoordinatorFixtureKind::RollbackMatrix {
-                if fixture.initial_input.is_none() {
-                    return Err(schema_err(
-                        &fixture.id,
-                        "rollback_matrix fixture missing initialInput",
-                    ));
+            match fixture.kind {
+                CoordinatorFixtureKind::StateMachine => {
+                    if fixture.steps.is_empty() {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "state_machine fixture has no steps",
+                        ));
+                    }
                 }
-                if fixture.failing_input.is_none() {
-                    return Err(schema_err(
-                        &fixture.id,
-                        "rollback_matrix fixture missing failingInput",
-                    ));
+                CoordinatorFixtureKind::NodeDemand => {
+                    if fixture.vectors.is_empty() {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "node_demand fixture has no vectors",
+                        ));
+                    }
                 }
-                if fixture.failure_steps.is_empty() {
-                    return Err(schema_err(
-                        &fixture.id,
-                        "rollback_matrix fixture has empty failureSteps",
-                    ));
+                CoordinatorFixtureKind::PlatformEvents => {
+                    if fixture.network_scenario.is_empty()
+                        && fixture.service_and_revocation_scenario.is_empty()
+                    {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "platform_events fixture has no scenario steps",
+                        ));
+                    }
                 }
-                if fixture.expect_after_failure.is_none() {
-                    return Err(schema_err(
-                        &fixture.id,
-                        "rollback_matrix fixture missing expectAfterFailure",
-                    ));
-                }
-                if fixture.expect_after_reopen_recover.is_none() {
-                    return Err(schema_err(
-                        &fixture.id,
-                        "rollback_matrix fixture missing expectAfterReopenRecover",
-                    ));
+                CoordinatorFixtureKind::RollbackMatrix => {
+                    if fixture.initial_input.is_none() {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "rollback_matrix fixture missing initialInput",
+                        ));
+                    }
+                    if fixture.failing_input.is_none() {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "rollback_matrix fixture missing failingInput",
+                        ));
+                    }
+                    if fixture.failure_steps.is_empty() {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "rollback_matrix fixture has empty failureSteps",
+                        ));
+                    }
+                    if fixture.expect_after_failure.is_none() {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "rollback_matrix fixture missing expectAfterFailure",
+                        ));
+                    }
+                    if fixture.expect_after_reopen_recover.is_none() {
+                        return Err(schema_err(
+                            &fixture.id,
+                            "rollback_matrix fixture missing expectAfterReopenRecover",
+                        ));
+                    }
                 }
             }
             coord_kinds.insert(fixture.kind);
@@ -846,6 +902,18 @@ impl GoldenSuite {
             return Err(assert_err(&cat.id, "errorCodes mismatch"));
         }
 
+        let rust_receipt_statuses: Vec<&str> =
+            ReceiptStatus::ALL.iter().map(|s| s.as_str()).collect();
+        if cat
+            .receipt_statuses
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            != rust_receipt_statuses
+        {
+            return Err(assert_err(&cat.id, "receiptStatuses mismatch"));
+        }
+
         let rust_platform_events: Vec<&str> =
             PlatformEventKind::ALL.iter().map(|k| k.as_str()).collect();
         if cat
@@ -856,6 +924,18 @@ impl GoldenSuite {
             != rust_platform_events
         {
             return Err(assert_err(&cat.id, "platformEventKinds mismatch"));
+        }
+
+        let rust_backend_events: Vec<&str> =
+            BackendEventKind::ALL.iter().map(|k| k.as_str()).collect();
+        if cat
+            .backend_event_kinds
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            != rust_backend_events
+        {
+            return Err(assert_err(&cat.id, "backendEventKinds mismatch"));
         }
 
         let mut seen = BTreeSet::new();
@@ -1363,22 +1443,33 @@ impl GoldenSuite {
                 let input = self.build_compile_input(tc)?;
                 let result = compiler.compile(&input, tc.generation);
                 if let Some(expected_err) = &tc.expect.error {
+                    let case_id = format!("{}/{}", file.id, tc.name);
                     match result {
                         Ok(_) => {
                             return Err(assert_err(
-                                format!("{}/{}", file.id, tc.name),
+                                case_id,
                                 format!(
-                                    "expected error containing {:?}",
-                                    expected_err.message_contains
+                                    "expected error ({:?}, containing {:?})",
+                                    expected_err.error_code, expected_err.message_contains
                                 ),
                             ));
                         }
                         Err(err) => {
+                            if err.error_code() != expected_err.error_code {
+                                return Err(assert_err(
+                                    case_id,
+                                    format!(
+                                        "errorCode = {:?}, want {:?} (err: {err})",
+                                        err.error_code(),
+                                        expected_err.error_code
+                                    ),
+                                ));
+                            }
                             if !expected_err.message_contains.is_empty()
                                 && !err.to_string().contains(&expected_err.message_contains)
                             {
                                 return Err(assert_err(
-                                    format!("{}/{}", file.id, tc.name),
+                                    case_id,
                                     format!(
                                         "error `{err}` does not contain `{}`",
                                         expected_err.message_contains
@@ -1388,10 +1479,30 @@ impl GoldenSuite {
                         }
                     }
                 } else if let Some(ok) = &tc.expect.ok {
-                    let plan = result.map_err(|err| {
-                        assert_err(format!("{}/{}", file.id, tc.name), err.to_string())
+                    let case_id = format!("{}/{}", file.id, tc.name);
+                    let plan = result.map_err(|err| assert_err(&case_id, err.to_string()))?;
+                    let restored = RuntimePlan::restore(plan.to_plan_data()).map_err(|err| {
+                        assert_err(&case_id, format!("RestorePlan failed: {err}"))
                     })?;
-                    verify_compiled_plan(&format!("{}/{}", file.id, tc.name), &plan, ok)?;
+                    if restored.digest() != plan.digest()
+                        || restored.generation() != plan.generation()
+                    {
+                        return Err(assert_err(&case_id, "RestorePlan round-trip mismatch"));
+                    }
+                    let plan_again = compiler.compile(&input, tc.generation).map_err(|err| {
+                        assert_err(&case_id, format!("second compile failed: {err}"))
+                    })?;
+                    if plan_again.digest() != plan.digest() {
+                        return Err(assert_err(
+                            &case_id,
+                            format!(
+                                "non-deterministic compile digest: first={} second={}",
+                                plan.digest(),
+                                plan_again.digest()
+                            ),
+                        ));
+                    }
+                    verify_compiled_plan(&case_id, &plan, ok)?;
                 }
                 passed += 1;
             }
@@ -1923,10 +2034,15 @@ fn verify_response_envelope(
                 format!("result = {result}, want {exact}"),
             ));
         }
-        if ok.is_object && !result.is_object() {
-            return Err(assert_err(step_name, "expected JSON object result"));
-        }
-        if let Some(obj) = result.as_object() {
+        let needs_object = ok.is_object
+            || !ok.required_keys.is_empty()
+            || !ok.field_equals.is_empty()
+            || !ok.status_one_of.is_empty()
+            || ok.error_contains.is_some();
+        if needs_object {
+            let obj = result
+                .as_object()
+                .ok_or_else(|| assert_err(step_name, "expected JSON object result"))?;
             for key in &ok.required_keys {
                 if !obj.contains_key(key) {
                     return Err(assert_err(step_name, format!("missing key `{key}`")));
@@ -1948,6 +2064,58 @@ fn verify_response_envelope(
                         format!("status `{status}` not in {:?}", ok.status_one_of),
                     ));
                 }
+            }
+            if let Some(substr) = &ok.error_contains {
+                let err_msg = obj.get("error").and_then(Value::as_str).unwrap_or("");
+                if !err_msg.contains(substr) {
+                    return Err(assert_err(
+                        step_name,
+                        format!("result.error `{err_msg}` missing `{substr}`"),
+                    ));
+                }
+            }
+        }
+        for (dot_path, want) in &ok.path_equals {
+            let mut cur = Some(result);
+            for seg in dot_path.split('.') {
+                cur = match cur {
+                    Some(Value::Object(map)) => map.get(seg),
+                    Some(Value::Array(arr)) => seg.parse::<usize>().ok().and_then(|i| arr.get(i)),
+                    _ => None,
+                };
+            }
+            if cur != Some(want) {
+                return Err(assert_err(
+                    step_name,
+                    format!("path `{dot_path}` = {cur:?}, want {want}"),
+                ));
+            }
+        }
+        if let Some(want_count) = ok.collection_count {
+            let actual_count = match result {
+                Value::Array(arr) => arr.len(),
+                Value::Object(map) => map
+                    .get("collections")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        assert_err(
+                            step_name,
+                            "expected object result to contain `collections` map for collectionCount",
+                        )
+                    })?
+                    .len(),
+                other => {
+                    return Err(assert_err(
+                        step_name,
+                        format!("expected array/object for collectionCount, got {other}"),
+                    ));
+                }
+            };
+            if actual_count != want_count {
+                return Err(assert_err(
+                    step_name,
+                    format!("collectionCount = {actual_count}, want {want_count}"),
+                ));
             }
         }
     }
@@ -2352,5 +2520,176 @@ mod tests {
         )
         .unwrap();
         assert!(verify_compiled_plan(&yaml_case.name, &wrong_url_plan, yaml_ok).is_err());
+    }
+
+    #[test]
+    fn verify_response_envelope_rejects_non_object_and_enforces_all_ok_checks() {
+        use super::{OkCheck, verify_response_envelope};
+        use flclashm_api::ResponseEnvelope;
+
+        // Non-object result must fail when requiredKeys / fieldEquals / statusOneOf / errorContains is requested.
+        let non_obj_resp = ResponseEnvelope::ok("op-1", json!(["a", "b"]));
+        let check_keys = OkCheck {
+            required_keys: vec!["id".to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            verify_response_envelope("non_obj", &non_obj_resp, Some(&check_keys), None).is_err()
+        );
+
+        // collectionCount passes on matching array length and fails on mismatch.
+        let check_count_ok = OkCheck {
+            collection_count: Some(2),
+            ..Default::default()
+        };
+        verify_response_envelope("count_ok", &non_obj_resp, Some(&check_count_ok), None)
+            .expect("collectionCount=2 must pass");
+        let check_count_bad = OkCheck {
+            collection_count: Some(3),
+            ..Default::default()
+        };
+        assert!(
+            verify_response_envelope("count_bad", &non_obj_resp, Some(&check_count_bad), None)
+                .is_err()
+        );
+
+        // For object results, collectionCount counts entries in `result.collections` (matching Go).
+        let collections_resp = ResponseEnvelope::ok(
+            "op-cols",
+            json!({ "collections": { "a": {}, "b": {} }, "other": 1 }),
+        );
+        verify_response_envelope(
+            "collections_count_ok",
+            &collections_resp,
+            Some(&check_count_ok),
+            None,
+        )
+        .expect("object collections count=2 must pass");
+        let check_count_one = OkCheck {
+            collection_count: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            verify_response_envelope(
+                "collections_count_bad",
+                &collections_resp,
+                Some(&check_count_one),
+                None,
+            )
+            .is_err()
+        );
+
+        // pathEquals and errorContains are enforced strictly.
+        let obj_resp = ResponseEnvelope::ok(
+            "op-2",
+            json!({
+                "nested": { "items": [{ "name": "alpha" }] },
+                "error": "profile source missing"
+            }),
+        );
+        let mut path_ok = BTreeMap::new();
+        path_ok.insert("nested.items.0.name".to_owned(), json!("alpha"));
+        let ok_check = OkCheck {
+            path_equals: path_ok,
+            error_contains: Some("source missing".to_owned()),
+            ..Default::default()
+        };
+        verify_response_envelope("path_and_err_ok", &obj_resp, Some(&ok_check), None)
+            .expect("matching pathEquals and errorContains must pass");
+
+        let mut path_bad = BTreeMap::new();
+        path_bad.insert("nested.items.0.name".to_owned(), json!("beta"));
+        let bad_path_check = OkCheck {
+            path_equals: path_bad,
+            ..Default::default()
+        };
+        assert!(
+            verify_response_envelope("path_bad", &obj_resp, Some(&bad_path_check), None).is_err()
+        );
+
+        let bad_err_check = OkCheck {
+            error_contains: Some("other reason".to_owned()),
+            ..Default::default()
+        };
+        assert!(
+            verify_response_envelope("err_bad", &obj_resp, Some(&bad_err_check), None).is_err()
+        );
+    }
+
+    #[test]
+    fn golden_schema_rejects_unknown_fields_and_wrong_compile_error_code() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use flclashm_compiler::{CompileInput, CompilerError, ProfileCompiler};
+
+        // Unknown field in CompileExpectOk must fail deserialization instead of silently passing.
+        let typo_json = json!({
+            "planVersion": 1,
+            "generation": 1,
+            "securityVersion": 4,
+            "profileId": "p1",
+            "diagnosticsCount": 0
+        });
+        assert!(serde_json::from_value::<CompileExpectOk>(typo_json).is_err());
+
+        // run_compile_parity_suite must reject errorCode mismatch on negative compile cases.
+        struct WrongErrorCodeCompiler;
+        impl ProfileCompiler for WrongErrorCodeCompiler {
+            fn compile(
+                &self,
+                _input: &CompileInput,
+                _generation: u64,
+            ) -> Result<Arc<RuntimePlan>, CompilerError> {
+                // Returns ErrorCode::Failed instead of ErrorCode::ProfileInvalid.
+                Err(CompilerError::InvalidGeneration)
+            }
+        }
+        let mut suite = GoldenSuite::from_workspace().expect("load suite");
+        suite
+            .compile
+            .retain(|f| f.id == "compile_errors_and_validation");
+        let err = suite
+            .run_compile_parity_suite(&WrongErrorCodeCompiler)
+            .expect_err("wrong errorCode must fail");
+        assert!(
+            err.to_string().contains("errorCode"),
+            "unexpected error: {err}"
+        );
+
+        // Non-deterministic compile digest must be rejected on positive compile cases.
+        struct NonDeterministicCompiler(AtomicU64);
+        impl ProfileCompiler for NonDeterministicCompiler {
+            fn compile(
+                &self,
+                _input: &CompileInput,
+                generation: u64,
+            ) -> Result<Arc<RuntimePlan>, CompilerError> {
+                let seq = self.0.fetch_add(1, Ordering::Relaxed);
+                RuntimePlan::seal(
+                    generation,
+                    &json!({
+                        "securityVersion": 4,
+                        "profileId": "p1",
+                        "nonce": seq,
+                        "config": {},
+                        "patch": {},
+                        "coreState": {}
+                    }),
+                    Vec::new(),
+                )
+            }
+        }
+        let mut ok_suite = GoldenSuite::from_workspace().expect("load suite");
+        ok_suite
+            .compile
+            .retain(|f| f.id == "compile_yaml_normalization_and_merges");
+        let err = ok_suite
+            .run_compile_parity_suite(&NonDeterministicCompiler(AtomicU64::new(0)))
+            .expect_err("non-deterministic digest must fail");
+        assert!(
+            err.to_string().contains("non-deterministic"),
+            "unexpected error: {err}"
+        );
     }
 }

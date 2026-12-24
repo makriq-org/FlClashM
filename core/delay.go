@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"core/backend"
+	"math"
 	"strings"
 	"time"
 )
@@ -130,6 +131,9 @@ func (p concordNamedProxy) URLTest(ctx context.Context, url, expected string) (u
 			return 0, context.DeadlineExceeded
 		}
 		return 0, nil
+	}
+	if res.Value > math.MaxUint16 {
+		return math.MaxUint16, nil
 	}
 	return uint16(res.Value), nil
 }

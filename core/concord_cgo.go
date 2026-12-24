@@ -106,19 +106,27 @@ static int concord_load_api(const char *path, ConcordAPI *api, char *err_buf, si
     api->handle = handle;
     api->owns_handle = owns_handle;
     api->start = (concord_start_fn)dlsym(handle, "concord_start");
-    api->set_platform_host = (concord_set_platform_host_fn)dlsym(handle, "concord_set_platform_host");
     api->open_callback = (concord_open_callback_fn)dlsym(handle, "concord_open_callback");
     api->send = (concord_send_fn)dlsym(handle, "concord_send");
     api->close = (concord_close_fn)dlsym(handle, "concord_close");
-    api->adopt_fd = (concord_adopt_fd_fn)dlsym(handle, "concord_adopt_fd");
     if (!api->start || !api->open_callback || !api->send || !api->close) {
-        concord_copy_err(err_buf, err_buf_len, dlerror());
+        const char *missing = !api->start ? "concord_start"
+            : !api->open_callback ? "concord_open_callback"
+            : !api->send ? "concord_send" : "concord_close";
+        const char *dl_err = dlerror();
+        if (dl_err != NULL && dl_err[0] != '\0') {
+            concord_copy_err(err_buf, err_buf_len, dl_err);
+        } else if (err_buf != NULL && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "missing required symbol: %s", missing);
+        }
         if (owns_handle && handle != NULL) {
             dlclose(handle);
         }
         memset(api, 0, sizeof(*api));
         return -1;
     }
+    api->set_platform_host = (concord_set_platform_host_fn)dlsym(handle, "concord_set_platform_host");
+    api->adopt_fd = (concord_adopt_fd_fn)dlsym(handle, "concord_adopt_fd");
     return 0;
 }
 
@@ -134,6 +142,14 @@ static void concord_unload_api(ConcordAPI *api) {
 
 static int32_t concord_call_start(const ConcordAPI *api) {
     return api->start(NULL, NULL);
+}
+
+static bool concord_has_platform_host(const ConcordAPI *api) {
+    return api != NULL && api->set_platform_host != NULL;
+}
+
+static bool concord_has_adopt_fd(const ConcordAPI *api) {
+    return api != NULL && api->adopt_fd != NULL;
 }
 
 static int32_t concord_call_set_platform_host(const ConcordAPI *api, uintptr_t ctx) {
@@ -179,6 +195,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 )
 
@@ -278,6 +295,9 @@ func (d *cgoConcordDriver) SetPlatformHost(host *concordPlatformCallbacks) error
 	if err != nil {
 		return err
 	}
+	if !bool(C.concord_has_platform_host(api)) {
+		return nil
+	}
 	var handle uintptr
 	if host != nil {
 		handle = registerConcordPlatformHost(host)
@@ -312,8 +332,18 @@ func (d *cgoConcordDriver) Open(deliver func(data []byte) bool, release func()) 
 func (d *cgoConcordDriver) AdoptFD(fd int) (uint64, error) {
 	api, err := d.ensureLoaded()
 	if err != nil {
+		if fd >= 0 {
+			_ = syscall.Close(fd)
+		}
 		return 0, err
 	}
+	if !bool(C.concord_has_adopt_fd(api)) {
+		if fd >= 0 {
+			_ = syscall.Close(fd)
+		}
+		return 0, errors.New("concord_adopt_fd symbol unavailable")
+	}
+	// concord_adopt_fd takes ownership of fd and closes it on error or teardown.
 	handle := uint64(C.concord_call_adopt_fd(api, C.int32_t(fd)))
 	if handle == 0 {
 		return 0, errors.New("concord_adopt_fd returned 0")

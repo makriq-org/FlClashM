@@ -7,7 +7,7 @@ use flclashm_api::{
     API_VERSION, ApiMethod, ApplicationCommandMethod, BUILTIN_TRANSPORTS, BackendEvent,
     BackendEventKind, Capabilities, EngineCommand, ErrorCode, IpQualityResponse, LinkSession,
     MAX_OPERATION_ID_BYTES, MAX_REQUEST_BYTES, PLAN_VERSION, PlatformEvent, PlatformEventKind,
-    Presentation, ProfileGetResponse, ProviderInspectResponse, QueryMethod, Receipt,
+    Presentation, ProfileGetResponse, ProviderInspectResponse, QueryMethod, Receipt, ReceiptStatus,
     RuntimeCommandMethod, STORAGE_VERSION, Snapshot, TransportErrorCode,
 };
 use serde_json::Value;
@@ -114,6 +114,20 @@ fn golden_methods_catalog_matches_flclashm_api_exactly() {
             .collect::<Vec<_>>()
     );
 
+    let receipt_statuses: Vec<&str> = doc["receiptStatuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        receipt_statuses,
+        ReceiptStatus::ALL
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+    );
+
     let platform_kinds: Vec<&str> = doc["platformEventKinds"]
         .as_array()
         .unwrap()
@@ -123,6 +137,20 @@ fn golden_methods_catalog_matches_flclashm_api_exactly() {
     assert_eq!(
         platform_kinds,
         PlatformEventKind::ALL
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    let backend_event_kinds: Vec<&str> = doc["backendEventKinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        backend_event_kinds,
+        BackendEventKind::ALL
             .iter()
             .map(|k| k.as_str())
             .collect::<Vec<_>>()

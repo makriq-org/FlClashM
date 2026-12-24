@@ -305,13 +305,16 @@ func buildIPRanges(cidrs []string) ([]ipRange16, error) {
 			if addrErr != nil {
 				return nil, errRuleSetEmpty
 			}
-			addr = addr.Unmap()
+			addr = addr.WithZone("").Unmap()
 			p = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		if !p.IsValid() {
+			return nil, errRuleSetEmpty
 		}
 		p = p.Masked()
 		bits := p.Bits()
 		is4In6 := p.Addr().Is4In6()
-		addr := p.Addr().Unmap()
+		addr := p.Addr().WithZone("").Unmap()
 		if addr.Is4() {
 			if is4In6 {
 				bits -= 96
@@ -330,8 +333,11 @@ func buildIPRanges(cidrs []string) ([]ipRange16, error) {
 			}
 			v4 = append(v4, rangeV4{from: from, to: from | mask})
 		} else {
+			if bits < 0 || bits > 128 {
+				return nil, errRuleSetEmpty
+			}
 			from := u128FromBytes(addr.As16())
-			hostBits := uint(128 - p.Bits())
+			hostBits := uint(128 - bits)
 			to := from
 			if hostBits == 128 {
 				to = u128{hi: ^uint64(0), lo: ^uint64(0)}
