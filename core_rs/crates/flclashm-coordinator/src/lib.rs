@@ -108,6 +108,9 @@ pub enum CoordinatorError {
 
     #[error("unknown operation: {0}")]
     UnknownOperation(String),
+
+    #[error("operationId reused for a different command: {0}")]
+    OperationIdConflict(String),
 }
 
 /// Runtime command submitted to the coordinator actor.
@@ -258,6 +261,7 @@ pub struct RuntimeCoordinator {
     receipt_order: VecDeque<String>,
     waiters: HashMap<String, Vec<oneshot::Sender<Result<Receipt, CoordinatorError>>>>,
     pending_queue: VecDeque<PendingOperation>,
+    active_operation_id: Option<String>,
 }
 
 impl RuntimeCoordinator {
@@ -302,6 +306,7 @@ impl RuntimeCoordinator {
             receipt_order: VecDeque::new(),
             waiters: HashMap::new(),
             pending_queue: VecDeque::new(),
+            active_operation_id: None,
         };
 
         tokio::spawn(actor.run());
@@ -330,7 +335,10 @@ impl RuntimeCoordinator {
                 break;
             }
             while let Some(pending) = self.pending_queue.pop_front() {
-                self.execute_operation(pending).await;
+                if !self.execute_operation(pending).await {
+                    should_exit = true;
+                    break;
+                }
                 while let Ok(next_msg) = self.rx.try_recv() {
                     if !self.handle_message(next_msg).await {
                         should_exit = true;
@@ -411,6 +419,14 @@ impl RuntimeCoordinator {
 
     fn accept_command(&mut self, command: RuntimeCommand) -> Result<Receipt, CoordinatorError> {
         if let Some(existing) = self.receipts.get(&command.operation_id) {
+            if existing
+                .method
+                .as_deref()
+                .is_some_and(|m| m != command.method.as_str())
+                && command.method != RuntimeCommandMethod::Toggle
+            {
+                return Err(CoordinatorError::OperationIdConflict(command.operation_id));
+            }
             return Ok(existing.clone());
         }
 
@@ -438,14 +454,17 @@ impl RuntimeCoordinator {
         Ok(receipt)
     }
 
-    async fn execute_operation(&mut self, pending: PendingOperation) {
+    /// Executes a single queued runtime operation. Returns `false` if a
+    /// [`ActorMessage::Shutdown`] was processed while the operation was running
+    /// so the actor loop exits immediately.
+    async fn execute_operation(&mut self, pending: PendingOperation) -> bool {
         let op_id = pending.command.operation_id.clone();
         if self
             .receipts
             .get(&op_id)
             .is_some_and(|r| r.status != ReceiptStatus::Accepted)
         {
-            return;
+            return true;
         }
 
         // Re-check whether a newer message arrived before side effects begin.
@@ -456,8 +475,10 @@ impl RuntimeCoordinator {
                 Some(ErrorCode::Superseded),
                 Some("operation superseded by a newer command".to_owned()),
             );
-            return;
+            return true;
         }
+
+        self.active_operation_id = Some(op_id.clone());
 
         let effective_method = match pending.command.method {
             RuntimeCommandMethod::Toggle => {
@@ -472,13 +493,18 @@ impl RuntimeCoordinator {
 
         let outcome = match effective_method {
             RuntimeCommandMethod::Stop => self.exec_stop().await,
-            RuntimeCommandMethod::Start
-            | RuntimeCommandMethod::Apply
-            | RuntimeCommandMethod::Restart => {
-                let want_running = matches!(
-                    effective_method,
-                    RuntimeCommandMethod::Start | RuntimeCommandMethod::Restart
-                ) || self.snapshot.desired_running;
+            RuntimeCommandMethod::Restart => {
+                if self.snapshot.applied_running {
+                    let _ = self.transports.stop_all().await;
+                    let _ = self.engine.stop().await;
+                    self.snapshot.applied_running = false;
+                }
+                self.exec_apply_or_start(pending.generation, pending.command.input.as_ref(), true)
+                    .await
+            }
+            RuntimeCommandMethod::Start | RuntimeCommandMethod::Apply => {
+                let want_running = effective_method == RuntimeCommandMethod::Start
+                    || self.snapshot.desired_running;
                 self.exec_apply_or_start(
                     pending.generation,
                     pending.command.input.as_ref(),
@@ -490,26 +516,26 @@ impl RuntimeCoordinator {
             RuntimeCommandMethod::Toggle => unreachable!("toggle resolved above"),
         };
 
-        // Check if another command superseded us while executing async engine calls.
-        let mut superseded = false;
+        // Drain messages that arrived during async engine calls.
         while let Ok(msg) = self.rx.try_recv() {
-            let is_submit = matches!(msg, ActorMessage::Submit { .. });
             let keep_going = self.handle_message(msg).await;
             if !keep_going {
-                return;
-            }
-            if is_submit {
-                superseded = true;
+                return false;
             }
         }
-        if superseded || pending.generation < self.snapshot.generation {
+
+        self.active_operation_id = None;
+
+        // Only a newer accepted command (higher generation) supersedes us; an
+        // idempotent retry of the same operationId keeps the generation intact.
+        if pending.generation < self.snapshot.generation {
             self.finish_receipt(
                 &op_id,
                 ReceiptStatus::Cancelled,
                 Some(ErrorCode::Superseded),
                 Some("operation superseded by a newer command".to_owned()),
             );
-            return;
+            return true;
         }
 
         match outcome {
@@ -523,6 +549,7 @@ impl RuntimeCoordinator {
             }
         }
         self.publish_snapshot();
+        true
     }
 
     async fn exec_apply_or_start(
@@ -557,14 +584,21 @@ impl RuntimeCoordinator {
         self.snapshot.desired_running = want_running;
         if want_running {
             for spec in plan.transports() {
-                if spec.always_on {
-                    self.transports
-                        .start(spec)
-                        .await
-                        .map_err(|err| (ErrorCode::NodeStartFailed, err.to_string()))?;
+                if spec.always_on
+                    && let Err(err) = self.transports.start(spec).await
+                {
+                    let _ = self.transports.stop_all().await;
+                    self.snapshot.applied_running = false;
+                    self.snapshot.nodes = self.transports.snapshots().await;
+                    return Err((ErrorCode::NodeStartFailed, err.to_string()));
                 }
             }
-            self.engine.start().await.map_err(map_engine_error)?;
+            if let Err(err) = self.engine.start().await {
+                let _ = self.transports.stop_all().await;
+                self.snapshot.applied_running = false;
+                self.snapshot.nodes = self.transports.snapshots().await;
+                return Err(map_engine_error(err));
+            }
             self.snapshot.applied_running = true;
             self.snapshot.observed = RuntimeObservation {
                 state: RuntimeState::Running,
@@ -607,6 +641,10 @@ impl RuntimeCoordinator {
         if self.snapshot.desired_running
             && let Some(plan) = self.applied_plan.clone()
         {
+            self.transports
+                .prepare(plan.transports())
+                .await
+                .map_err(|err| (ErrorCode::NodeStartFailed, err.to_string()))?;
             let engine_cfg = EngineConfig {
                 generation: plan.generation(),
                 digest: plan.digest().to_owned(),
@@ -616,8 +654,24 @@ impl RuntimeCoordinator {
                 .apply_config(&engine_cfg)
                 .await
                 .map_err(map_engine_error)?;
-            self.engine.start().await.map_err(map_engine_error)?;
+            for spec in plan.transports() {
+                if spec.always_on
+                    && let Err(err) = self.transports.start(spec).await
+                {
+                    let _ = self.transports.stop_all().await;
+                    self.snapshot.applied_running = false;
+                    self.snapshot.nodes = self.transports.snapshots().await;
+                    return Err((ErrorCode::NodeStartFailed, err.to_string()));
+                }
+            }
+            if let Err(err) = self.engine.start().await {
+                let _ = self.transports.stop_all().await;
+                self.snapshot.applied_running = false;
+                self.snapshot.nodes = self.transports.snapshots().await;
+                return Err(map_engine_error(err));
+            }
             self.snapshot.applied_running = true;
+            self.snapshot.nodes = self.transports.snapshots().await;
             self.snapshot.observed = RuntimeObservation {
                 state: RuntimeState::Running,
                 message: None,
@@ -645,6 +699,14 @@ impl RuntimeCoordinator {
     }
 
     fn fail_all_pending_closed(&mut self) {
+        if let Some(active_id) = self.active_operation_id.take() {
+            self.finish_receipt(
+                &active_id,
+                ReceiptStatus::Cancelled,
+                Some(ErrorCode::Closed),
+                Some("backend closed".to_owned()),
+            );
+        }
         while let Some(pending) = self.pending_queue.pop_front() {
             self.finish_receipt(
                 &pending.command.operation_id,
@@ -897,5 +959,138 @@ mod tests {
         assert_eq!(new_final.status, ReceiptStatus::Succeeded);
 
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idempotent_retry_does_not_supersede_in_flight_operation_and_rejects_conflict() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let engine = Arc::new(BlockingEngine {
+            entered: entered.clone(),
+            release: release.clone(),
+            inner: MockEngineAdapter::new(),
+        });
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "coord-retry".to_owned(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-retry")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine,
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-same".to_owned(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("operation reached engine");
+
+        let retry_handle = handle.clone();
+        let retry_task = tokio::spawn(async move {
+            retry_handle
+                .submit(RuntimeCommand {
+                    operation_id: "op-same".to_owned(),
+                    method: RuntimeCommandMethod::Start,
+                    input: Some(CompileInput::default()),
+                })
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let retry_receipt = retry_task.await.unwrap();
+        assert_eq!(retry_receipt.operation_id, "op-same");
+
+        let final_receipt = handle.await_operation("op-same").await.unwrap();
+        assert_eq!(final_receipt.status, ReceiptStatus::Succeeded);
+
+        let conflict = handle
+            .submit(RuntimeCommand {
+                operation_id: "op-same".to_owned(),
+                method: RuntimeCommandMethod::Stop,
+                input: None,
+            })
+            .await
+            .expect_err("reusing operationId for another command must fail");
+        assert!(matches!(
+            conflict,
+            super::CoordinatorError::OperationIdConflict(_)
+        ));
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_in_flight_operation_closes_waiters_and_stops_actor() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let engine = Arc::new(BlockingEngine {
+            entered: entered.clone(),
+            release: release.clone(),
+            inner: MockEngineAdapter::new(),
+        });
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "coord-shutdown".to_owned(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-shutdown")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine,
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-inflight".to_owned(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("operation reached engine");
+
+        let waiter_handle = handle.clone();
+        let waiter_task =
+            tokio::spawn(async move { waiter_handle.await_operation("op-inflight").await });
+
+        let shutdown_handle = handle.clone();
+        let shutdown_task = tokio::spawn(async move { shutdown_handle.shutdown().await });
+
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+            .await
+            .expect("shutdown completed")
+            .unwrap()
+            .unwrap();
+
+        let final_receipt = tokio::time::timeout(Duration::from_secs(2), waiter_task)
+            .await
+            .expect("waiter must be released on shutdown")
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_receipt.status, ReceiptStatus::Cancelled);
+        assert_eq!(final_receipt.error_code, Some(ErrorCode::Closed));
+
+        // Actor must actually have exited after shutdown.
+        let after = handle
+            .submit(RuntimeCommand {
+                operation_id: "op-after".to_owned(),
+                method: RuntimeCommandMethod::Stop,
+                input: None,
+            })
+            .await;
+        assert!(matches!(after, Err(super::CoordinatorError::Closed)));
     }
 }

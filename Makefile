@@ -80,10 +80,13 @@ go-check:
 	cd tool/soar_client && go test -race ./...
 
 rust-check:
+	bash -n tool/build_concord.sh
 	cd core_rs && cargo-fmt --all -- --check
 	cd core_rs && cargo-clippy --locked --workspace --all-targets -- -D warnings
 	cd core_rs && cargo test --locked --workspace
 	cd core_rs && cargo check --locked --target aarch64-linux-android -p flclashm-android
+	cd core_rs && cargo check --locked --target armv7-linux-androideabi -p flclashm-android
+	cd core_rs && cargo check --locked --target x86_64-linux-android -p flclashm-android
 
 release: deps
 	@test -f android/app/keystore.jks || { \

@@ -50,7 +50,7 @@ jobs:
           fi
 
           if [ -n "$tag_to_check" ]; then
-            if [[ ! "$tag_to_check" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+-pre[0-9]+$ ]]; then
+            if [[ ! "$tag_to_check" =~ ^rust-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-pre[1-9][0-9]*$ ]]; then
               echo "Invalid experimental Rust release tag: $tag_to_check (expected rust-vMAJOR.MINOR.PATCH-preN)." >&2
               exit 1
             fi
@@ -69,7 +69,9 @@ jobs:
           rustup toolchain install "${RUST_VERSION}" \
             --profile minimal \
             --component rustfmt,clippy \
-            --target aarch64-linux-android
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target x86_64-linux-android
           rustup default "${RUST_VERSION}"
 
       - name: Cache Cargo dependencies
@@ -97,7 +99,9 @@ jobs:
           rustup toolchain install "${RUST_VERSION}" \
             --profile minimal \
             --component rustfmt,clippy \
-            --target aarch64-linux-android
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target x86_64-linux-android
           rustup default "${RUST_VERSION}"
 
       - name: Cache Cargo dependencies
@@ -115,6 +119,8 @@ jobs:
         run: |
           cd core_rs
           cargo check --locked --release --target aarch64-linux-android -p flclashm-android
+          cargo check --locked --release --target armv7-linux-androideabi -p flclashm-android
+          cargo check --locked --release --target x86_64-linux-android -p flclashm-android
           cd ..
 
           mkdir -p dist-rust
@@ -122,7 +128,10 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$TAG_PREVIEW" ]; then
             release_label="$TAG_PREVIEW"
           fi
-          artifact_suffix="$(printf '%s' "$release_label" | tr '/:' '--')"
+          artifact_suffix="$(printf '%s' "$release_label" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//')"
+          if [ -z "$artifact_suffix" ]; then
+            artifact_suffix="rust"
+          fi
           echo "artifact_suffix=${artifact_suffix}" >> "$GITHUB_OUTPUT"
 
           (cd core_rs && cargo metadata --locked --format-version 1 --no-deps) > dist-rust/workspace-metadata.json
@@ -141,16 +150,20 @@ jobs:
           - Публикация в SourceForge: отключена
           EOF
 
-          cat > dist-rust/rust-channel-metadata.json <<EOF
-          {
-            "channel": "${RELEASE_CHANNEL}",
-            "experimental": true,
-            "publishToSourceForge": false,
-            "ref": "${release_label}",
-            "commit": "${GITHUB_SHA}",
-            "rustVersion": "${RUST_VERSION}"
+          RELEASE_LABEL="$release_label" python3 - <<'PY' > dist-rust/rust-channel-metadata.json
+          import json
+          import os
+
+          payload = {
+              "channel": os.environ["RELEASE_CHANNEL"],
+              "experimental": True,
+              "publishToSourceForge": False,
+              "ref": os.environ["RELEASE_LABEL"],
+              "commit": os.environ["GITHUB_SHA"],
+              "rustVersion": os.environ["RUST_VERSION"],
           }
-          EOF
+          print(json.dumps(payload, indent=2))
+          PY
 
           cp core_rs/Cargo.lock dist-rust/Cargo.lock
           (

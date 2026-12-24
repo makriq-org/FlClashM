@@ -97,10 +97,16 @@ case "$arch" in
     ;;
 esac
 
-if [[ ! -f "$concord_dir/Cargo.toml" ]]; then
+if [[ ! "$api" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid Android API level: $api" >&2
+  exit 2
+fi
+
+if [[ ! -d "$concord_dir" || ! -f "$concord_dir/Cargo.toml" ]]; then
   echo "Concord submodule not found at $concord_dir. Run: git submodule update --init third_party/concord" >&2
   exit 1
 fi
+concord_dir="$(cd -- "$concord_dir" && pwd)"
 
 if [[ -n "$ndk_override" ]]; then
   ndk="$ndk_override"
@@ -117,6 +123,16 @@ else
   exit 1
 fi
 
+if [[ ! -d "$ndk" ]]; then
+  echo "Android NDK directory not found: $ndk" >&2
+  exit 1
+fi
+ndk="$(cd -- "$ndk" && pwd)"
+if [[ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]]; then
+  echo "Android NDK CMake toolchain not found: $ndk/build/cmake/android.toolchain.cmake" >&2
+  exit 1
+fi
+
 prebuilt_dirs=("$ndk"/toolchains/llvm/prebuilt/*)
 if ((${#prebuilt_dirs[@]} == 0)) || [[ ! -d "${prebuilt_dirs[0]}" ]]; then
   echo "NDK LLVM prebuilt toolchain not found under $ndk/toolchains/llvm/prebuilt" >&2
@@ -129,14 +145,23 @@ clangxx_bin="$prebuilt/bin/${clang_prefix}${api}-clang++"
 ar_bin="$prebuilt/bin/llvm-ar"
 ranlib_bin="$prebuilt/bin/llvm-ranlib"
 
-for tool in "$clang_bin" "$clangxx_bin" "$ar_bin"; do
+for tool in "$clang_bin" "$clangxx_bin" "$ar_bin" "$ranlib_bin"; do
   if [[ ! -x "$tool" ]]; then
     echo "Required NDK tool not found or not executable: $tool" >&2
     exit 1
   fi
 done
 
-target_dir="${CARGO_TARGET_DIR:-$concord_dir/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  if [[ "$CARGO_TARGET_DIR" = /* ]]; then
+    target_dir="$CARGO_TARGET_DIR"
+  else
+    target_dir="$PWD/$CARGO_TARGET_DIR"
+  fi
+  export CARGO_TARGET_DIR="$target_dir"
+else
+  target_dir="$concord_dir/target"
+fi
 cmake_dir="$target_dir/cmake"
 mkdir -p "$cmake_dir"
 toolchain_file="$cmake_dir/${target}-api${api}.toolchain.cmake"
@@ -171,8 +196,10 @@ fi
 
 cargo_args=(build --locked --target "$target" -p "$package")
 if [[ "$profile" == "release" ]]; then
-  export "CFLAGS_${target_under}=-DNDEBUG"
-  export "CXXFLAGS_${target_under}=-DNDEBUG"
+  cflags_var="CFLAGS_${target_under}"
+  cxxflags_var="CXXFLAGS_${target_under}"
+  export "${cflags_var}=${!cflags_var:+${!cflags_var} }-DNDEBUG"
+  export "${cxxflags_var}=${!cxxflags_var:+${!cxxflags_var} }-DNDEBUG"
   cargo_args+=(--release)
 fi
 if ((${#extra_args[@]} > 0)); then
