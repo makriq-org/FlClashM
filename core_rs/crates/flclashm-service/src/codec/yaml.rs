@@ -348,7 +348,12 @@ fn parse_scalar(
     if let Some(t) = tag {
         match t {
             "!!str" => return Ok(Value::String(raw.to_owned())),
-            "!!null" => return Ok(Value::Null),
+            "!!null" => {
+                return match raw {
+                    "" | "~" | "null" | "Null" | "NULL" => Ok(Value::Null),
+                    _ => Err("invalid explicitly tagged YAML scalar".to_owned()),
+                };
+            }
             "!!bool" => {
                 return match raw.to_ascii_lowercase().as_str() {
                     "true" => Ok(Value::Bool(true)),
@@ -374,7 +379,7 @@ fn parse_scalar(
         }
     }
 
-    if style != ScalarStyle::Plain || force_string {
+    if style != ScalarStyle::Plain {
         return Ok(Value::String(raw.to_owned()));
     }
 
@@ -383,6 +388,9 @@ fn parse_scalar(
         "true" | "True" | "TRUE" => Ok(Value::Bool(true)),
         "false" | "False" | "FALSE" => Ok(Value::Bool(false)),
         _ => {
+            if force_string {
+                return Ok(Value::String(raw.to_owned()));
+            }
             if let Some(n) = parse_yaml_int(raw) {
                 return Ok(Value::Number(n));
             }
@@ -399,10 +407,19 @@ fn parse_scalar(
 }
 
 fn parse_yaml_int(raw: &str) -> Option<Number> {
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+    if raw.is_empty() || raw.contains('_') {
+        return None;
+    }
+    if let Some(hex) = raw.strip_prefix("0x") {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return u64::from_str_radix(hex, 16).ok().map(Number::from);
     }
-    if let Some(oct) = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O")) {
+    if let Some(oct) = raw.strip_prefix("0o") {
+        if oct.is_empty() || !oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
         return u64::from_str_radix(oct, 8).ok().map(Number::from);
     }
     if let Ok(i) = raw.parse::<i64>() {
@@ -591,4 +608,32 @@ fn is_safe_plain_scalar(s: &str) -> bool {
                     | '\r'
             )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::parse_profile_yaml;
+
+    #[test]
+    fn yaml_short_id_and_radix_match_compiler_rules() {
+        let parsed = parse_profile_yaml(
+            "a: 0x+1\nb: 0o+7\nc: 0x10\nd: 0o10\nproxies:\n  - name: R\n    reality-opts:\n      short-id: null\n",
+        )
+        .expect("valid yaml");
+        assert_eq!(parsed["a"], json!("0x+1"));
+        assert_eq!(parsed["b"], json!("0o+7"));
+        assert_eq!(parsed["c"], json!(16));
+        assert_eq!(parsed["d"], json!(8));
+        assert_eq!(
+            parsed["proxies"][0]["reality-opts"]["short-id"],
+            json!(null)
+        );
+
+        assert!(
+            parse_profile_yaml("x: !!null notnull\n").is_err(),
+            "explicit !!null with non-null scalar must be rejected"
+        );
+    }
 }
