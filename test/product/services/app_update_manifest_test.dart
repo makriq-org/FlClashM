@@ -291,4 +291,62 @@ void main() {
       expect(json['minVersionCode'], 2026060101);
     });
   });
+
+  group('applicationId isolation', () {
+    test('treats a legacy manifest without applicationId as main package only',
+        () async {
+      final verifier = AppUpdateManifestVerifier(
+        publicKeyBase64: publicKeyBase64,
+      );
+
+      final legacy = await verifier.verifyAndDecode(
+        manifestBytes: manifestBytes,
+        signatureBytes: signatureBytes,
+        expectedChannel: AppUpdateChannel.stable,
+        expectedApplicationId: appUpdateLegacyApplicationId,
+      );
+      expect(legacy.applicationId, isNull);
+
+      await expectLater(
+        verifier.verifyAndDecode(
+          manifestBytes: manifestBytes,
+          signatureBytes: signatureBytes,
+          expectedChannel: AppUpdateChannel.stable,
+          expectedApplicationId: 'com.makriq.flclash.rust',
+        ),
+        throwsFormatException,
+      );
+    });
+
+    test('accepts matching explicit applicationId and rejects mismatches',
+        () async {
+      final decoded = Map<String, dynamic>.from(
+        jsonDecode(utf8.decode(manifestBytes)) as Map,
+      )..['applicationId'] = 'com.makriq.flclash.rust';
+      final bytes = utf8.encode(jsonEncode(decoded));
+      final signature = (await Ed25519().sign(bytes, keyPair: keyPair)).bytes;
+      final verifier = AppUpdateManifestVerifier(
+        publicKeyBase64: publicKeyBase64,
+      );
+
+      final matched = await verifier.verifyAndDecode(
+        manifestBytes: bytes,
+        signatureBytes: signature,
+        expectedChannel: AppUpdateChannel.stable,
+        expectedApplicationId: 'com.makriq.flclash.rust',
+      );
+      expect(matched.applicationId, 'com.makriq.flclash.rust');
+      expect(matched.toJson()['applicationId'], 'com.makriq.flclash.rust');
+
+      await expectLater(
+        verifier.verifyAndDecode(
+          manifestBytes: bytes,
+          signatureBytes: signature,
+          expectedChannel: AppUpdateChannel.stable,
+          expectedApplicationId: appUpdateLegacyApplicationId,
+        ),
+        throwsFormatException,
+      );
+    });
+  });
 }

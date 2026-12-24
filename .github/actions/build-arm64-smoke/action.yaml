@@ -55,9 +55,10 @@ runs:
         apk=build/app/outputs/flutter-apk/app-release.apk
         destination="$RUNNER_TEMP/android-arm64-apk"
         mkdir -p "$destination"
-        expected_package=com.makriq.flclash.dev
+        base_package=$(python3 -c 'import json; print(json.load(open("tool/release_continuity_baseline.json"))["applicationId"])')
+        expected_package="${base_package}.dev"
         if [ "${{ inputs.backend-test }}" = true ]; then
-          expected_package=com.makriq.flclash.backendtest
+          expected_package="${base_package}.backendtest"
         fi
         "$ANDROID_SDK_ROOT/build-tools/37.0.0/aapt2" dump badging "$apk" > "$destination/package.txt"
         grep -F "package: name='$expected_package' " "$destination/package.txt"

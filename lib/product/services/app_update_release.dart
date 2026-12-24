@@ -132,11 +132,15 @@ class AppRelease {
   }
 }
 
-AppRelease applyAppReleaseMetadata(AppRelease release, String metadataText) {
+AppRelease applyAppReleaseMetadata(
+  AppRelease release,
+  String metadataText, {
+  String expectedApplicationId = packageName,
+}) {
   final decoded = jsonDecode(metadataText);
   if (decoded is! Map<String, dynamic> ||
       decoded['schemaVersion'] != 1 ||
-      decoded['applicationId'] != 'com.makriq.flclash' ||
+      decoded['applicationId'] != expectedApplicationId ||
       decoded['tagName'] != release.tagName) {
     throw const FormatException('Invalid Android release metadata.');
   }

@@ -117,7 +117,7 @@ void main() {
             .findAllElements('background')
             .single
             .getAttribute('android:drawable'),
-        '@color/brand_${palette}_background',
+        '@color/launcher_${palette}_background',
       );
     }
   });

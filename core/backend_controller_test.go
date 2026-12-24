@@ -39,11 +39,18 @@ func TestBackendHostIdentity(t *testing.T) {
 		{"/data/user/0/com.makriq.flclash.dev/files", "com.makriq.flclash.dev", true},
 		{"/data/user/0/com.makriq.flclash.backendtest/files", "com.makriq.flclash.backendtest", true},
 		{"/data/user/0/com.makriq.flclash.backendcheck/files", "com.makriq.flclash.backendcheck", true},
+		{"/data/user/0/com.makriq.flclash.rust/files", "com.makriq.flclash.rust", true},
+		{"/data/user/0/com.makriq.flclash.rust.dev/files", "com.makriq.flclash.rust.dev", true},
+		{"/data/user/0/com.makriq.flclash.rust.backendtest/files", "com.makriq.flclash.rust.backendtest", true},
+		{"/data/user/0/com.makriq.flclash.rust.backendcheck/files", "com.makriq.flclash.rust.backendcheck", true},
 		{"relative/files", "com.makriq.flclash", false},
+		{"relative/files", "com.makriq.flclash.rust.dev", false},
 		{"", "com.makriq.flclash.dev", false},
 		{"/private/files", "com.makriq.flclash.other", false},
 		{"/private/files", "com.makriq.flclash.dev.dev", false},
 		{"/private/files", "com.makriq.flclash.backendtest.dev", false},
+		{"/private/files", "com.makriq.flclash.rust.other", false},
+		{"/private/files", "com.makriq.flclash.rust.dev.dev", false},
 	} {
 		if got := validBackendHost(test.home, test.packageName); got != test.allowed {
 			t.Errorf("host %q / %q: allowed=%t, want %t", test.home, test.packageName, got, test.allowed)
@@ -52,23 +59,30 @@ func TestBackendHostIdentity(t *testing.T) {
 }
 
 func TestBackendTestSelfBypass(t *testing.T) {
-	packages := backendSelfPackages("com.makriq.flclash.backendtest")
-	if strings.Join(packages, ",") != "com.makriq.flclash,com.makriq.flclash.dev,com.makriq.flclash.backendtest,com.makriq.flclash.backendcheck" {
-		t.Fatalf("test package self bypass: %v", packages)
+	expected := strings.Join(allowedBackendPackages, ",")
+	for _, pkg := range []string{"com.makriq.flclash.backendtest", "com.makriq.flclash.rust.dev"} {
+		packages := backendSelfPackages(pkg)
+		if strings.Join(packages, ",") != expected {
+			t.Fatalf("package %q self bypass: %v", pkg, packages)
+		}
 	}
 }
 
 func TestAndroidInstallationsHaveDisjointTransportPorts(t *testing.T) {
 	seen := map[int]bool{}
-	for _, name := range []string{"com.makriq.flclash", "com.makriq.flclash.dev", "com.makriq.flclash.backendtest", "com.makriq.flclash.backendcheck"} {
+	expectedSelf := strings.Join(allowedBackendPackages, ",")
+	for _, name := range allowedBackendPackages {
 		offset := backendNodePortOffset(name)
-		for port := 35000 + offset; port < 36456+offset; port++ {
+		for port := 35000 + offset; port < 37056+offset; port++ {
+			if port > 65535 {
+				t.Fatalf("installation %q transport port %d exceeds 65535", name, port)
+			}
 			if seen[port] {
 				t.Fatalf("installations share transport port %d", port)
 			}
 			seen[port] = true
 		}
-		if strings.Join(backendSelfPackages(name), ",") != "com.makriq.flclash,com.makriq.flclash.dev,com.makriq.flclash.backendtest,com.makriq.flclash.backendcheck" {
+		if strings.Join(backendSelfPackages(name), ",") != expectedSelf {
 			t.Fatal("installation can route a sibling transport back into its own VPN", name)
 		}
 	}

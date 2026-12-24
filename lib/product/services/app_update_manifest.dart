@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:cryptography/cryptography.dart';
 
 const appUpdateManifestSchemaVersion = 1;
+const appUpdateLegacyApplicationId = 'com.makriq.flclash';
 const appUpdateManifestPublicKeyBase64 =
     'S5W0qI3x7cXrnGhbrL4YV9JwCJSrASo+Tu2gkgKSGaw=';
 
@@ -48,6 +49,7 @@ class AppUpdateManifest {
     required this.body,
     required this.htmlUrl,
     required this.assets,
+    this.applicationId,
     this.minimumVersion,
     this.minimumVersionCode,
   });
@@ -55,6 +57,7 @@ class AppUpdateManifest {
   factory AppUpdateManifest.fromJson(
     Map<String, dynamic> json, {
     required AppUpdateChannel expectedChannel,
+    String? expectedApplicationId,
   }) {
     final schemaVersion = json['schemaVersion'];
     if (schemaVersion != appUpdateManifestSchemaVersion) {
@@ -64,6 +67,23 @@ class AppUpdateManifest {
     final channel = json['channel']?.toString();
     if (channel != expectedChannel.wireName) {
       throw const FormatException('Unexpected app update channel.');
+    }
+
+    final rawApplicationId = json['applicationId'];
+    if (rawApplicationId != null &&
+        (rawApplicationId is! String || rawApplicationId.trim().isEmpty)) {
+      throw const FormatException('Invalid app update applicationId.');
+    }
+    final applicationId =
+        rawApplicationId is String ? rawApplicationId.trim() : null;
+    if (expectedApplicationId != null) {
+      final effectiveApplicationId =
+          applicationId ?? appUpdateLegacyApplicationId;
+      if (effectiveApplicationId != expectedApplicationId) {
+        throw const FormatException(
+          'App update manifest targets another applicationId.',
+        );
+      }
     }
 
     final release = json['release'];
@@ -149,6 +169,7 @@ class AppUpdateManifest {
       body: body,
       htmlUrl: htmlUrl,
       assets: List.unmodifiable(assets),
+      applicationId: applicationId,
       minimumVersion: minimumVersion is String ? minimumVersion.trim() : null,
       minimumVersionCode: minimumVersionCode as int?,
     );
@@ -162,6 +183,10 @@ class AppUpdateManifest {
   final String body;
   final String htmlUrl;
   final List<AppUpdateManifestAsset> assets;
+
+  /// Android `applicationId`, для которого подписан каталог; старые каталоги
+  /// без этого поля считаются относящимися к [appUpdateLegacyApplicationId].
+  final String? applicationId;
 
   /// Подписанная минимальная версия приложения (`minVersion`), если каталог её
   /// объявил. Действует только пока каталог свежий, см.
@@ -186,6 +211,7 @@ class AppUpdateManifest {
   Map<String, dynamic> toJson() => {
     'schemaVersion': appUpdateManifestSchemaVersion,
     'channel': channel.wireName,
+    if (applicationId != null) 'applicationId': applicationId,
     if (minimumVersion != null) 'minVersion': minimumVersion,
     if (minimumVersionCode != null) 'minVersionCode': minimumVersionCode,
     'release': {
@@ -280,6 +306,7 @@ class AppUpdateManifestVerifier {
     required List<int> manifestBytes,
     required List<int> signatureBytes,
     required AppUpdateChannel expectedChannel,
+    String? expectedApplicationId,
   }) async {
     final publicKeyBytes = base64Decode(publicKeyBase64);
     if (publicKeyBytes.length != 32 || signatureBytes.length != 64) {
@@ -304,6 +331,7 @@ class AppUpdateManifestVerifier {
     return AppUpdateManifest.fromJson(
       decoded,
       expectedChannel: expectedChannel,
+      expectedApplicationId: expectedApplicationId,
     );
   }
 }

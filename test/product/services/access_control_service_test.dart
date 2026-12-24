@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flclashx/common/constant.dart';
 import 'package:flclashx/enum/enum.dart';
 import 'package:flclashx/models/models.dart';
 import 'package:flclashx/product/android/android_runtime_access_policy.dart';
@@ -85,10 +86,10 @@ void main() {
         enable: true,
         mode: AccessControlMode.rejectSelected,
         rejectList: [
-          'com.makriq.flclash',
+          packageName,
           'com.example.user',
           'com.android.system',
-          'com.makriq.flclash.dev',
+          '$packageName.dev',
         ],
       );
 

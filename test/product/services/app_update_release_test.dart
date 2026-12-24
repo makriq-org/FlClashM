@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:flclashx/common/constant.dart';
 import 'package:flclashx/product/services/app_update_release.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -289,5 +292,46 @@ void main() {
       ),
       digest,
     );
+  });
+
+  group('applyAppReleaseMetadata', () {
+    test('accepts metadata for the configured applicationId and rejects mismatches', () {
+      final release = createRelease([
+        ReleaseAsset(
+          name: 'FlClashM-android-arm64-v8a.apk',
+          browserDownloadUrl: 'https://example.com/arm64.apk',
+          size: 1,
+        ),
+      ]);
+
+      final updated = applyAppReleaseMetadata(
+        release,
+        jsonEncode({
+          'schemaVersion': 1,
+          'applicationId': packageName,
+          'tagName': 'v1.2.3',
+          'versionCode': 2026111801,
+          'apkVersionCodes': {
+            'FlClashM-android-arm64-v8a.apk': 2026111801,
+          },
+        }),
+      );
+
+      expect(updated.versionCode, 2026111801);
+      expect(updated.assets.single.versionCode, 2026111801);
+
+      expect(
+        () => applyAppReleaseMetadata(
+          release,
+          jsonEncode({
+            'schemaVersion': 1,
+            'applicationId': 'com.example.other',
+            'tagName': 'v1.2.3',
+            'versionCode': 2026111801,
+          }),
+        ),
+        throwsFormatException,
+      );
+    });
   });
 }

@@ -6,9 +6,9 @@ class BatteryOptimization {
 
   static final instance = BatteryOptimization._();
 
-  static const _methodChannel = MethodChannel('$packageName/battery');
+  static const _methodChannel = MethodChannel('com.makriq.flclash/battery');
   static const _eventChannel = EventChannel(
-    '$packageName/battery/optimization',
+    'com.makriq.flclash/battery/optimization',
   );
 
   /// The current answer on listen, then one per change. On Xiaomi it follows

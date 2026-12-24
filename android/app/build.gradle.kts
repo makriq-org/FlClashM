@@ -26,7 +26,7 @@ val isRelease = mStoreFile.exists()
 val isBackendDiagnostic = providers.gradleProperty("backendDiagnostic").orNull == "true"
 val isBackendTest = providers.gradleProperty("backendTest").orNull == "true" || isBackendDiagnostic
 val backendTestSuffix = if (isBackendDiagnostic) ".backendcheck" else ".backendtest"
-val backendTestLabel = if (isBackendDiagnostic) "FlClashM Backend Check" else "FlClashM Backend Test"
+val backendTestLabel = if (isBackendDiagnostic) "FlClashM Rust Backend Check" else "FlClashM Rust Backend Test"
 val isSplitPerAbi = providers.gradleProperty("split-per-abi").orNull == "true"
 val targetPlatformToAbi = mapOf(
     "android-arm" to "armeabi-v7a",
@@ -52,14 +52,14 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.makriq.flclash"
+        applicationId = "com.makriq.flclash.rust"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        manifestPlaceholders["appLabel"] = if (isBackendTest) backendTestLabel else "FlClashM"
-        manifestPlaceholders["debugAppLabel"] = if (isBackendTest) backendTestLabel else "FlClashM Debug"
+        manifestPlaceholders["appLabel"] = if (isBackendTest) backendTestLabel else "FlClashM Rust"
+        manifestPlaceholders["debugAppLabel"] = if (isBackendTest) backendTestLabel else "FlClashM Rust Debug"
         if (!isSplitPerAbi && requestedNativeAbis.isNotEmpty()) {
             ndk {
                 abiFilters += requestedNativeAbis

@@ -264,7 +264,7 @@
             android:name=".services.FlClashMTileService"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"
-            android:label="FlClashM"
+            android:label="FlClashM Rust"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
             tools:targetApi="n">
             <intent-filter>
@@ -279,7 +279,7 @@
             android:name=".services.FlClashMModeTileService"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"
-            android:label="FlClashM Mode"
+            android:label="FlClashM Rust Mode"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
             tools:targetApi="n">
             <intent-filter>
