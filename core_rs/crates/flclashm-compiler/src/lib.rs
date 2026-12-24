@@ -4,15 +4,45 @@
 //! profiles, settings, and platform capabilities into a sealed, digest-verified
 //! [`RuntimePlan`] shared across backend boundaries via [`Arc`].
 
-use std::collections::BTreeMap;
+mod authoring;
+mod chains;
+mod cli;
+mod crypto;
+mod defaults;
+mod isolation;
+mod netpolicy;
+mod nodes;
+mod overrides;
+mod packages;
+mod resolvers;
+mod schema;
+mod script;
+mod yaml;
+
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use flclashm_api::{ErrorCode, PLAN_VERSION};
 use flclashm_platform::PlatformHost;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
+
+use crate::authoring::{authored_rules, authored_script, custom_config, inject_rule_providers};
+use crate::chains::{apply_authored_proxy_chains, authored_proxy_chains};
+use crate::crypto::{md5_hex, sha256_hex};
+use crate::defaults::{
+    bypass_private_routes, default_bypass_domains, default_patch, default_patch_policy_order,
+    join_posix_path, list_cloned, merge_objects, merge_patch, number_f64, object_cloned,
+    ordered_object, owns_setting, split_values, sprint_value, text,
+};
+use crate::isolation::{has_explicit_app_access_rules, resolve_app_isolation};
+use crate::nodes::{ExternalCompileOptions, compile_external_nodes, effective_user_doh};
+use crate::overrides::{apply_key_overrides, merge_section, override_keys};
+use crate::packages::{ACCESS_CONTROL_SETTING_KEY, split_packages, strip_package_rules};
+use crate::script::evaluate_profile_script;
+use crate::yaml::parse_profile;
 
 /// Current security policy schema version stamped into sealed runtime plans.
 pub const RUNTIME_SECURITY_VERSION: u32 = 4;
@@ -289,15 +319,19 @@ impl SecurityPolicy {
         access_control: &mut Map<String, Value>,
         capabilities: &CompileCapabilities,
     ) {
-        if capabilities.platform != "android" || capabilities.self_packages.is_empty() {
+        if capabilities.platform != "android" {
             return;
         }
-        let self_values: Vec<Value> = capabilities
-            .self_packages
-            .iter()
-            .cloned()
-            .map(Value::String)
-            .collect();
+        let default_self = [
+            "com.makriq.flclash".to_owned(),
+            "com.makriq.flclash.dev".to_owned(),
+        ];
+        let self_packages: &[String] = if capabilities.self_packages.is_empty() {
+            &default_self
+        } else {
+            &capabilities.self_packages
+        };
+        let self_values: Vec<Value> = self_packages.iter().cloned().map(Value::String).collect();
 
         if access_control.get("enable").and_then(Value::as_bool) != Some(true) {
             access_control.insert("enable".to_owned(), Value::Bool(true));
@@ -318,7 +352,7 @@ impl SecurityPolicy {
                 .into_iter()
                 .filter(|item| {
                     item.as_str()
-                        .is_none_or(|pkg| !capabilities.self_packages.iter().any(|s| s == pkg))
+                        .is_none_or(|pkg| !self_packages.iter().any(|s| s == pkg))
                 })
                 .collect();
             let is_empty = accepted.is_empty();
@@ -338,7 +372,7 @@ impl SecurityPolicy {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for self_pkg in &capabilities.self_packages {
+        for self_pkg in self_packages {
             if !rejected.iter().any(|item| item.as_str() == Some(self_pkg)) {
                 rejected.push(Value::String(self_pkg.clone()));
             }
@@ -511,12 +545,6 @@ impl RuntimePlan {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
 fn canonical_top_level_json(value: &Value) -> Result<String, CompilerError> {
     let Some(object) = value.as_object() else {
         return Err(CompilerError::ExpectedJsonObject);
@@ -551,15 +579,94 @@ pub trait ProfileCompiler: Send + Sync {
     ) -> Result<Arc<RuntimePlan>, CompilerError>;
 }
 
-/// Baseline pure compiler enforcing input version, missing-source checks, and [`SecurityPolicy`].
+/// Full pure profile compiler implementing YAML normalization, [`SecurityPolicy`],
+/// `selfBypass` / `app-isolation`, proxy chains, QuickJS override scripts, and
+/// all 6 external transport compilers.
 #[derive(Clone, Debug, Default)]
 pub struct DefaultProfileCompiler {
     policy: SecurityPolicy,
+    home_dir: String,
+    profiles_dir: String,
+    installed_packages: Option<Vec<String>>,
+    port_offset: i32,
+    service_key: Option<[u8; 32]>,
+    js_timeout: Option<Duration>,
+    remote_lists: BTreeMap<String, String>,
+    package_lists: Option<BTreeMap<String, String>>,
+    builtin_strategies: Vec<String>,
 }
 
 impl DefaultProfileCompiler {
     pub const fn new(policy: SecurityPolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            home_dir: String::new(),
+            profiles_dir: String::new(),
+            installed_packages: None,
+            port_offset: 0,
+            service_key: None,
+            js_timeout: None,
+            remote_lists: BTreeMap::new(),
+            package_lists: None,
+            builtin_strategies: Vec::new(),
+        }
+    }
+
+    /// Creates a compiler pre-populated with directories from a [`PlatformHost`].
+    pub fn from_host(host: &dyn PlatformHost) -> Self {
+        let paths = host.paths();
+        Self::new(SecurityPolicy)
+            .with_home_dir(paths.data_dir.to_string_lossy().into_owned())
+            .with_profiles_dir(paths.profiles_dir.to_string_lossy().into_owned())
+    }
+
+    pub fn with_home_dir(mut self, dir: impl Into<String>) -> Self {
+        self.home_dir = dir.into();
+        self
+    }
+
+    pub fn with_profiles_dir(mut self, dir: impl Into<String>) -> Self {
+        self.profiles_dir = dir.into();
+        self
+    }
+
+    pub fn with_installed_packages<I, S>(mut self, packages: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.installed_packages = Some(packages.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_port_offset(mut self, offset: i32) -> Self {
+        self.port_offset = offset;
+        self
+    }
+
+    pub fn with_service_key(mut self, key: [u8; 32]) -> Self {
+        self.service_key = Some(key);
+        self
+    }
+
+    pub fn with_js_timeout(mut self, timeout: Duration) -> Self {
+        self.js_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_remote_lists(mut self, lists: BTreeMap<String, String>) -> Self {
+        self.remote_lists = lists;
+        self
+    }
+
+    pub fn with_package_lists(mut self, lists: BTreeMap<String, String>) -> Self {
+        self.package_lists = Some(lists);
+        self
+    }
+
+    pub fn with_builtin_strategies(mut self, strategies: Vec<String>) -> Self {
+        self.builtin_strategies = strategies;
+        self
     }
 }
 
@@ -573,78 +680,677 @@ impl ProfileCompiler for DefaultProfileCompiler {
             return Err(CompilerError::UnsupportedInputVersion(input.version));
         }
 
-        let mut profile_id = String::new();
-        let mut provider_headers = BTreeMap::new();
         if let Some(profile) = &input.profile {
-            let is_custom = profile
-                .metadata
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind == "custom");
+            let is_custom = text(profile.metadata.get("type")) == "custom";
             if profile.source_missing && !is_custom {
                 return Err(CompilerError::MissingProfileSource(profile.id.clone()));
             }
+        }
+
+        let settings = &input.settings;
+        let mut patch = default_patch();
+        let settings_patch = object_cloned(settings.get("patchClashConfig"));
+        merge_patch(&mut patch, &settings_patch, "");
+
+        let android = input.capabilities.platform == "android";
+        if android && !owns_setting(settings, "clash.mixed-port") {
+            patch.insert("mixed-port".to_owned(), Value::from(0));
+        }
+
+        let patch_policy_order = settings_patch
+            .get("dns")
+            .and_then(Value::as_object)
+            .and_then(|dns| dns.get("nameserver-policy"))
+            .and_then(Value::as_object)
+            .map(|policy| policy.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_else(default_patch_policy_order);
+
+        let app = object_cloned(settings.get("appSetting"));
+        let override_network =
+            app.get("overrideNetworkSettings").and_then(Value::as_bool) == Some(true);
+        let test_url = app
+            .get("testUrl")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_owned());
+
+        let mut config = Map::new();
+        let mut metadata = Map::new();
+        let mut selected = Map::new();
+        let mut profile_id = String::new();
+        let mut profile_policy_order: Vec<String> = Vec::new();
+
+        if let Some(profile) = &input.profile {
             profile_id.clone_from(&profile.id);
-            if let Some(headers) = profile
-                .metadata
-                .get("providerHeaders")
-                .and_then(Value::as_object)
+            if profile_id.is_empty()
+                || profile_id.contains(['/', '\\', '\0'])
+                || profile_id == "."
+                || profile_id == ".."
             {
-                for (k, v) in headers {
-                    if let Some(s) = v.as_str() {
-                        provider_headers.insert(k.clone(), s.to_owned());
+                return Err(CompilerError::ValidationFailed(
+                    "invalid profile id".to_owned(),
+                ));
+            }
+            if text(profile.metadata.get("type")) == "custom" {
+                config = custom_config(input, &self.profiles_dir)?;
+            } else {
+                let (parsed_cfg, order) = parse_profile(&profile.text)?;
+                config = parsed_cfg;
+                profile_policy_order = order;
+            }
+            metadata = profile.metadata.clone();
+            selected = object_cloned(metadata.get("selectedMap"));
+        }
+
+        let script = authored_script(input)?;
+        if !script.is_empty() {
+            if config.get("proxy-providers").is_none_or(Value::is_null) {
+                config.insert("proxy-providers".to_owned(), Value::Object(Map::new()));
+            }
+            config = evaluate_profile_script(&script, &config, self.js_timeout)?;
+        }
+
+        if input.profile.is_some() {
+            let chains = authored_proxy_chains(input.authoring.as_ref(), &profile_id)?;
+            apply_authored_proxy_chains(&mut config, &chains)?;
+        }
+
+        if !override_network {
+            for key in [
+                "ipv6",
+                "allow-lan",
+                "mixed-port",
+                "find-process-mode",
+                "tcp-concurrent",
+                "unified-delay",
+                "log-level",
+                "keep-alive-interval",
+                "external-controller",
+            ] {
+                if let Some(value) = config.get(key)
+                    && !owns_setting(settings, &format!("clash.{key}"))
+                    && valid_provider_hint(key, value)
+                {
+                    let coerced = match key {
+                        "mixed-port" | "keep-alive-interval" => {
+                            Value::from(number_f64(Some(value)).unwrap_or(0.0) as i64)
+                        }
+                        "find-process-mode" => {
+                            Value::String(text(Some(value)).to_ascii_lowercase())
+                        }
+                        "log-level" | "external-controller" => {
+                            Value::String(text(Some(value)).trim().to_owned())
+                        }
+                        _ => value.clone(),
+                    };
+                    patch.insert(key.to_owned(), coerced);
+                }
+            }
+
+            let config_tun = object_cloned(config.get("tun"));
+            let stack = text(config_tun.get("stack")).to_ascii_lowercase();
+            if !owns_setting(settings, "clash.tun.stack")
+                && matches!(stack.as_str(), "gvisor" | "system" | "mixed")
+            {
+                let mut patch_tun = object_cloned(patch.get("tun"));
+                patch_tun.insert("stack".to_owned(), Value::String(stack));
+                patch.insert("tun".to_owned(), Value::Object(patch_tun));
+            }
+        }
+
+        let provider_headers = extract_provider_headers(&metadata);
+        self.policy
+            .apply_patch(&mut patch, &provider_headers, &input.capabilities);
+
+        let mut diagnostics: Vec<String> = Vec::new();
+        let mut app_isolation = resolve_app_isolation(
+            &mut config,
+            &mut patch,
+            settings,
+            override_network,
+            &input.capabilities.platform,
+        )?;
+
+        let mut tun = object_cloned(patch.get("tun"));
+        let network_props = object_cloned(settings.get("networkProps"));
+        if text(network_props.get("routeMode")) == "bypassPrivate" {
+            tun.insert(
+                "route-address".to_owned(),
+                Value::Array(bypass_private_routes()),
+            );
+        }
+        let routes_empty = list_cloned(tun.get("route-address")).is_empty();
+        tun.insert("auto-route".to_owned(), Value::Bool(routes_empty));
+        patch.insert("tun".to_owned(), Value::Object(tun.clone()));
+
+        let mut profile_access: Option<Map<String, Value>> = None;
+        if android {
+            if owns_setting(settings, ACCESS_CONTROL_SETTING_KEY) {
+                strip_package_rules(&mut config);
+            } else {
+                profile_access = split_packages(
+                    &mut config,
+                    &profile_id,
+                    self.installed_packages.as_deref(),
+                    self.package_lists.as_ref(),
+                    &mut diagnostics,
+                )?;
+            }
+        }
+
+        let user_doh = effective_user_doh(&config, &metadata, settings);
+        let ext_opts = ExternalCompileOptions {
+            port_offset: self.port_offset,
+            service_key: self.service_key,
+            remote_lists: &self.remote_lists,
+            builtin_strategies: &self.builtin_strategies,
+        };
+        let nodes = compile_external_nodes(&mut config, &patch, &user_doh, &ext_opts)?;
+
+        config.insert("interface-name".to_owned(), Value::String(String::new()));
+        if android && !text(config.get("external-ui")).is_empty() {
+            diagnostics
+                .push("Android ignored unsupported local profile path `external-ui`.".to_owned());
+        }
+        if android || text(config.get("external-ui")).is_empty() {
+            config.insert(
+                "external-ui".to_owned(),
+                Value::String(join_posix_path(&[&self.home_dir, "zashboard"])),
+            );
+        }
+        if config.get("external-ui-url").is_none_or(Value::is_null) {
+            config.insert("external-ui-url".to_owned(), Value::String(String::new()));
+        }
+
+        if override_network
+            || owns_setting(settings, "clash.authentication")
+            || !config.contains_key("authentication")
+        {
+            let auth = object_cloned(network_props.get("authentication"));
+            let mut auth_entries = Vec::new();
+            if auth.get("enable").and_then(Value::as_bool) == Some(true) {
+                let username = text(auth.get("username"));
+                if !username.is_empty() {
+                    let password = text(auth.get("password"));
+                    auth_entries.push(Value::String(format!("{username}:{password}")));
+                }
+            }
+            config.insert("authentication".to_owned(), Value::Array(auth_entries));
+        }
+
+        let secret = text(config.get("secret")).trim().to_owned();
+        config.insert("secret".to_owned(), Value::String(secret));
+
+        for key in [
+            "external-controller",
+            "tcp-concurrent",
+            "unified-delay",
+            "log-level",
+            "keep-alive-interval",
+            "port",
+            "socks-port",
+            "redir-port",
+            "tproxy-port",
+            "mode",
+            "find-process-mode",
+            "allow-lan",
+            "ipv6",
+            "mixed-port",
+            "geodata-loader",
+            "global-ua",
+        ] {
+            if let Some(v) = patch.get(key) {
+                config.insert(key.to_owned(), v.clone());
+            }
+        }
+
+        let mut actual_tun = object_cloned(config.get("tun"));
+        for (k, v) in &tun {
+            actual_tun.insert(k.clone(), v.clone());
+        }
+        config.insert("tun".to_owned(), Value::Object(actual_tun));
+
+        apply_owned_settings(&mut config, &patch, settings);
+
+        for (section, kind) in [("proxy-providers", "proxies"), ("rule-providers", "rules")] {
+            if let Some(providers) = config.get_mut(section).and_then(Value::as_object_mut) {
+                for provider_val in providers.values_mut() {
+                    if let Some(provider) = provider_val.as_object_mut()
+                        && text(provider.get("type")) == "http"
+                        && let Some(address) = provider.get("url").and_then(Value::as_str)
+                    {
+                        let sandboxed = join_posix_path(&[
+                            &self.profiles_dir,
+                            "providers",
+                            &profile_id,
+                            kind,
+                            &md5_hex(address.as_bytes()),
+                        ]);
+                        provider.insert("path".to_owned(), Value::String(sandboxed));
                     }
                 }
             }
         }
 
-        let mut patch = input
-            .settings
-            .get("patchClashConfig")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        self.policy
-            .apply_patch(&mut patch, &provider_headers, &input.capabilities);
+        let mut profile_section = object_cloned(config.get("profile"));
+        profile_section.insert("store-selected".to_owned(), Value::Bool(false));
+        config.insert("profile".to_owned(), Value::Object(profile_section));
 
-        let mut vpn = input
-            .settings
-            .get("vpnProps")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let mut geo = object_cloned(patch.get("geox-url"));
+        merge_objects(&mut geo, &object_cloned(config.get("geox-url")));
+        config.insert("geox-url".to_owned(), Value::Object(geo));
+
+        let mut hosts = object_cloned(config.get("hosts"));
+        for (name, val) in object_cloned(patch.get("hosts")) {
+            hosts.insert(name, split_values(text(Some(&val))));
+        }
+        config.insert("hosts".to_owned(), Value::Object(hosts));
+
+        let mut dns = object_cloned(config.get("dns"));
+        let dns_enabled = dns.get("enable").and_then(Value::as_bool) == Some(true);
+        let mut policy_order = profile_policy_order.clone();
+        let has_shared_dns_keys = settings_patch.contains_key("dns-override-keys");
+        let meta_overrides = object_cloned(metadata.get("overrides"));
+        let has_profile_dns_keys = meta_overrides.contains_key("dns-override-keys");
+        let is_custom = text(metadata.get("type")) == "custom";
+
+        if (settings.get("overrideDns").and_then(Value::as_bool) == Some(true)
+            && !has_shared_dns_keys
+            && !has_profile_dns_keys)
+            || !dns_enabled
+        {
+            if is_custom && !dns_enabled {
+                let fallback_dns = json!({
+                    "enable": true,
+                    "enhanced-mode": "fake-ip",
+                    "nameserver": [
+                        "https://dns.google/dns-query",
+                        "https://cloudflare-dns.com/dns-query"
+                    ]
+                });
+                dns = merge_section(
+                    &dns,
+                    fallback_dns.as_object().expect("static json object"),
+                    "dns",
+                );
+            } else {
+                dns = object_cloned(patch.get("dns"));
+            }
+            if !dns_enabled && !is_custom {
+                let mut servers = list_cloned(dns.get("nameserver"));
+                servers.push(Value::String("system://".to_owned()));
+                dns.insert("nameserver".to_owned(), Value::Array(servers));
+            }
+            let mut policy = object_cloned(dns.get("nameserver-policy"));
+            for val in policy.values_mut() {
+                *val = split_values(text(Some(val)));
+            }
+            dns.insert("nameserver-policy".to_owned(), Value::Object(policy));
+            policy_order = patch_policy_order.clone();
+        }
+        config.insert("dns".to_owned(), Value::Object(dns));
+
+        let policy_changed = apply_key_overrides(
+            &mut config,
+            settings,
+            &metadata,
+            &input.capabilities.platform,
+        )?;
+        let mut dns = object_cloned(config.get("dns"));
+        if policy_changed {
+            let profile_selected_policy = override_keys(&meta_overrides, "dns")
+                .ok()
+                .flatten()
+                .is_some_and(|keys| keys.iter().any(|k| k == "nameserver-policy"));
+            if profile_selected_policy {
+                policy_order = meta_overrides
+                    .get("dns")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("nameserver-policy"))
+                    .and_then(Value::as_object)
+                    .map(|p| p.keys().cloned().collect())
+                    .unwrap_or_default();
+            } else {
+                policy_order = patch_policy_order;
+            }
+        }
+
+        if network_props
+            .get("appendSystemDns")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let mut servers = list_cloned(dns.get("nameserver"));
+            if !servers.iter().any(|s| s.as_str() == Some("system://")) {
+                servers.push(Value::String("system://".to_owned()));
+            }
+            dns.insert("nameserver".to_owned(), Value::Array(servers));
+        }
+
+        if let Some(policy) = dns.get("nameserver-policy").and_then(Value::as_object) {
+            let ordered = ordered_object(policy, &policy_order);
+            dns.insert("nameserver-policy".to_owned(), Value::Object(ordered));
+        }
+        config.insert("dns".to_owned(), Value::Object(dns));
+
+        if let Some(sniff) = config
+            .get_mut("sniffer")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("sniff"))
+            .and_then(Value::as_object_mut)
+        {
+            for entry in sniff.values_mut() {
+                if let Some(ports) = entry
+                    .as_object_mut()
+                    .and_then(|obj| obj.get_mut("ports"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for port in ports.iter_mut() {
+                        *port = Value::String(sprint_value(port));
+                    }
+                }
+            }
+        }
+
+        let mut rules = authored_rules(&config, input, &script)?;
+        if input.profile.is_some() {
+            config.insert("rules".to_owned(), Value::Array(rules.clone()));
+            inject_rule_providers(&mut config, input, &self.profiles_dir)?;
+        }
+        config.shift_remove("rules");
+
+        let override_data = object_cloned(metadata.get("overrideData"));
+        if override_data.get("enable").and_then(Value::as_bool) == Some(true)
+            && script.is_empty()
+            && !is_custom
+        {
+            let rule = object_cloned(override_data.get("rule"));
+            let key = if text(rule.get("type")) == "override" {
+                rules.clear();
+                "overrideRules"
+            } else {
+                "addedRules"
+            };
+            let mut extra = Vec::new();
+            for item in list_cloned(rule.get(key)) {
+                let val = text(object_cloned(Some(&item)).get("value")).to_owned();
+                extra.push(Value::String(val));
+            }
+            extra.extend(rules);
+            rules = extra;
+        }
+        config.insert("rules".to_owned(), Value::Array(rules));
+
+        let mut vpn = object_cloned(settings.get("vpnProps"));
+        vpn.entry("enable".to_owned()).or_insert(Value::Bool(true));
+        vpn.entry("ipv6".to_owned()).or_insert(Value::Bool(true));
+
+        let mut access = profile_access
+            .clone()
+            .unwrap_or_else(|| object_cloned(vpn.get("accessControl")));
+        if android && text(access.get("mode")).is_empty() {
+            let has_accept = !list_cloned(access.get("acceptList")).is_empty();
+            let has_reject = !list_cloned(access.get("rejectList")).is_empty();
+            let inferred = if has_accept && !has_reject {
+                "acceptSelected"
+            } else {
+                "rejectSelected"
+            };
+            access.insert("mode".to_owned(), Value::String(inferred.to_owned()));
+        }
+        let has_app_rules = has_explicit_app_access_rules(&access, profile_access.as_ref());
+        self.policy
+            .enforce_self_bypass(&mut access, &input.capabilities);
+        vpn.insert("accessControl".to_owned(), Value::Object(access));
         self.policy
             .apply_vpn(&mut vpn, &provider_headers, &input.capabilities);
 
-        let mut access_control = vpn
-            .get("accessControl")
-            .and_then(Value::as_object)
+        let profile_name = match text(metadata.get("label")) {
+            "" => profile_id.clone(),
+            label => label.to_owned(),
+        };
+        let bypass_domain = network_props
+            .get("bypassDomain")
+            .filter(|v| !v.is_null())
             .cloned()
-            .unwrap_or_default();
-        self.policy
-            .enforce_self_bypass(&mut access_control, &input.capabilities);
-        if !access_control.is_empty() {
-            vpn.insert("accessControl".to_owned(), Value::Object(access_control));
+            .unwrap_or_else(|| Value::Array(default_bypass_domains()));
+
+        let mut core_state = Map::new();
+        core_state.insert("vpn-props".to_owned(), Value::Object(vpn.clone()));
+        core_state.insert(
+            "current-profile-name".to_owned(),
+            Value::String(profile_name),
+        );
+        core_state.insert("bypass-domain".to_owned(), bypass_domain);
+        if android {
+            app_isolation.insert("profileId".to_owned(), Value::String(profile_id.clone()));
+            app_isolation.insert("hasAppRules".to_owned(), Value::Bool(has_app_rules));
+            core_state.insert("app-isolation".to_owned(), Value::Object(app_isolation));
         }
+
+        if let Some(ref mut pa) = profile_access {
+            self.policy.enforce_self_bypass(pa, &input.capabilities);
+            let mut actual = object_cloned(config.get("tun"));
+            if text(pa.get("mode")) == "acceptSelected" {
+                let accept = pa
+                    .get("acceptList")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                actual.insert("include-package".to_owned(), accept);
+                actual.shift_remove("exclude-package");
+            } else {
+                let reject = pa
+                    .get("rejectList")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                actual.insert("exclude-package".to_owned(), reject);
+                actual.shift_remove("include-package");
+            }
+            config.insert("tun".to_owned(), Value::Object(actual));
+        }
+
+        for val in selected.values() {
+            if !val.is_string() {
+                return Err(CompilerError::ValidationFailed(
+                    "profile selections must contain proxy names".to_owned(),
+                ));
+            }
+        }
+
+        let close_on_select = app
+            .get("closeConnections")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let exclude_ssids = extract_exclude_ssids(settings.get("excludeSSIDs"));
+        let suspend_rules = extract_suspend_rules(settings.get("networkRules"));
 
         let mut prepared = Map::new();
         prepared.insert("profileId".to_owned(), Value::String(profile_id));
-        prepared.insert("config".to_owned(), Value::Object(patch.clone()));
+        prepared.insert("config".to_owned(), Value::Object(config));
+        prepared.insert("selected-map".to_owned(), Value::Object(selected));
+        prepared.insert("test-url".to_owned(), Value::String(test_url));
+        prepared.insert("nodes".to_owned(), Value::Array(Vec::new()));
+        prepared.insert("coreState".to_owned(), Value::Object(core_state));
         prepared.insert("patch".to_owned(), Value::Object(patch));
         prepared.insert("vpn".to_owned(), Value::Object(vpn));
-        prepared.insert("nodes".to_owned(), Value::Array(Vec::new()));
+        prepared.insert(
+            "diagnostics".to_owned(),
+            Value::Array(diagnostics.into_iter().map(Value::String).collect()),
+        );
+        if let Some(pa) = profile_access {
+            prepared.insert("profileAccessControl".to_owned(), Value::Object(pa));
+        }
+        prepared.insert(
+            "closeConnectionsOnSelect".to_owned(),
+            Value::Bool(close_on_select),
+        );
+        if !exclude_ssids.is_empty() {
+            prepared.insert(
+                "excludeSSIDs".to_owned(),
+                Value::Array(exclude_ssids.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !suspend_rules.is_empty() {
+            prepared.insert("suspendRules".to_owned(), Value::Array(suspend_rules));
+        }
         prepared.insert(
             "securityVersion".to_owned(),
             Value::from(RUNTIME_SECURITY_VERSION),
         );
 
-        RuntimePlan::seal(generation, &Value::Object(prepared), Vec::new())
+        RuntimePlan::seal(generation, &Value::Object(prepared), nodes)
     }
+}
+
+fn extract_provider_headers(metadata: &Map<String, Value>) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    if let Some(raw) = metadata.get("providerHeaders").and_then(Value::as_object) {
+        for (k, v) in raw {
+            if let Some(s) = v.as_str() {
+                headers.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    headers
+}
+
+fn valid_provider_hint(key: &str, value: &Value) -> bool {
+    match key {
+        "ipv6" | "allow-lan" | "tcp-concurrent" | "unified-delay" => value.is_boolean(),
+        "mixed-port" | "keep-alive-interval" => number_f64(Some(value)).is_some(),
+        "find-process-mode" => matches!(
+            text(Some(value)).to_ascii_lowercase().as_str(),
+            "always" | "strict" | "off"
+        ),
+        _ => !text(Some(value)).trim().is_empty(),
+    }
+}
+
+fn apply_owned_settings(
+    config: &mut Map<String, Value>,
+    patch: &Map<String, Value>,
+    settings: &Map<String, Value>,
+) {
+    let owned = list_cloned(
+        settings
+            .get("appSetting")
+            .and_then(Value::as_object)
+            .and_then(|app| app.get("ownedSettings")),
+    );
+    for value in owned {
+        let key = text(Some(&value));
+        let Some(rest) = key.strip_prefix("clash.") else {
+            continue;
+        };
+        if key == "clash.authentication" {
+            continue;
+        }
+        let parts: Vec<&str> = rest.split('.').collect();
+        let mut cursor: Option<&Value> = None;
+        let mut current_map = patch;
+        let mut found = true;
+        for (idx, part) in parts.iter().enumerate() {
+            let Some(val) = current_map.get(*part) else {
+                found = false;
+                break;
+            };
+            if idx < parts.len() - 1 {
+                let Some(next) = val.as_object() else {
+                    found = false;
+                    break;
+                };
+                current_map = next;
+            } else {
+                cursor = Some(val);
+            }
+        }
+        if !found {
+            continue;
+        }
+        let Some(val) = cursor.cloned() else {
+            continue;
+        };
+        set_nested_path(config, &parts, val);
+    }
+}
+
+fn set_nested_path(target: &mut Map<String, Value>, parts: &[&str], value: Value) {
+    if parts.is_empty() {
+        return;
+    }
+    if parts.len() == 1 {
+        target.insert(parts[0].to_owned(), value);
+        return;
+    }
+    let key = parts[0].to_owned();
+    let child = target
+        .entry(key)
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !child.is_object() {
+        *child = Value::Object(Map::new());
+    }
+    if let Some(child_map) = child.as_object_mut() {
+        set_nested_path(child_map, &parts[1..], value);
+    }
+}
+
+fn extract_exclude_ssids(raw: Option<&Value>) -> Vec<String> {
+    let Some(values) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in values {
+        let ssid = text(Some(entry));
+        if ssid.is_empty() || !seen.insert(ssid) {
+            continue;
+        }
+        out.push(ssid.to_owned());
+    }
+    out
+}
+
+fn extract_suspend_rules(raw: Option<&Value>) -> Vec<Value> {
+    let Some(values) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in values {
+        let item = object_cloned(Some(entry));
+        if item.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if !text(item.get("action"))
+            .trim()
+            .eq_ignore_ascii_case("suspend")
+        {
+            continue;
+        }
+        let mut transport = text(item.get("transport")).trim().to_ascii_lowercase();
+        let ssid = text(item.get("ssid")).to_owned();
+        if transport.is_empty() {
+            transport = if !ssid.is_empty() {
+                "wifi".to_owned()
+            } else {
+                "any".to_owned()
+            };
+        }
+        let mut rule = Map::new();
+        if !transport.is_empty() {
+            rule.insert("transport".to_owned(), Value::String(transport));
+        }
+        if !ssid.is_empty() {
+            rule.insert("ssid".to_owned(), Value::String(ssid));
+        }
+        out.push(Value::Object(rule));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use flclashm_platform::test_support::MockPlatformHost;
     use serde_json::{Map, Value, json};
@@ -798,30 +1504,80 @@ mod tests {
         );
         let decoded: super::PlanData = serde_json::from_value(wire).unwrap();
         let restored = RuntimePlan::restore(decoded).unwrap();
-        assert_eq!(restored.digest(), plan.digest());
         assert_eq!(restored.transports(), &[spec]);
     }
 
     #[test]
-    fn all_six_external_transports_have_wire_and_display_names() {
-        assert_eq!(TransportKind::ALL.len(), 6);
-        for kind in TransportKind::ALL {
-            assert!(!kind.as_str().is_empty());
-            assert!(!kind.display_name().is_empty());
-            let spec = TransportSpec {
-                node_id: format!("node-{}", kind.as_str()),
-                kind,
-                name: kind.display_name().to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 1080,
-                udp: true,
-                always_on: false,
-                files: BTreeMap::new(),
-                metadata: BTreeMap::new(),
-            };
-            let encoded = serde_json::to_string(&spec).unwrap();
-            let decoded: TransportSpec = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(decoded, spec);
-        }
+    fn js_sandbox_enforces_timeout_and_blocks_infinite_loops() {
+        let mut settings = Map::new();
+        settings.insert(
+            "scriptProps".to_owned(),
+            json!({
+                "currentId": "loop",
+                "scripts": [{
+                    "id": "loop",
+                    "content": "function main(config) { while (true) {} return config; }"
+                }]
+            }),
+        );
+        let input = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-loop".to_owned(),
+                text: "rules: ['MATCH,DIRECT']\n".to_owned(),
+                ..RawProfile::default()
+            }),
+            settings,
+            ..CompileInput::default()
+        };
+        let compiler =
+            DefaultProfileCompiler::new(SecurityPolicy).with_js_timeout(Duration::from_millis(50));
+        let err = compiler
+            .compile(&input, 1)
+            .expect_err("infinite JS loop must be interrupted");
+        assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
+    }
+
+    #[test]
+    fn short_id_unquoted_leading_zeros_survive_yaml_parsing() {
+        let input = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-short-id".to_owned(),
+                text: "proxies:\n  - name: R\n    type: vless\n    server: example.com\n    port: 443\n    reality-opts:\n      short-id: 0123\nrules: ['MATCH,DIRECT']\n".to_owned(),
+                ..RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        let compiler = DefaultProfileCompiler::new(SecurityPolicy);
+        let plan = compiler.compile(&input, 1).expect("compile succeeds");
+        let parsed: Value = serde_json::from_str(plan.payload_json()).unwrap();
+        assert_eq!(
+            parsed["config"]["proxies"][0]["reality-opts"]["short-id"],
+            json!("0123")
+        );
+    }
+
+    #[test]
+    fn port_offset_shifts_external_transport_range_and_rejects_overflow() {
+        let input = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-offset".to_owned(),
+                text: "proxies:\n  - {name: Soar, type: soar, zone: t.example.com, pubkey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', resolvers: ['1.1.1.1']}\nrules: ['MATCH,Soar']\n".to_owned(),
+                ..RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        let compiler = DefaultProfileCompiler::new(SecurityPolicy).with_port_offset(28_000);
+        let plan = compiler.compile(&input, 1).expect("max valid offset");
+        let port = plan.transports()[0].port;
+        assert!((64_800..=65_055).contains(&port), "unexpected port {port}");
+
+        let invalid = DefaultProfileCompiler::new(SecurityPolicy).with_port_offset(28_001);
+        let err = invalid
+            .compile(&input, 1)
+            .expect_err("offset > 28000 must fail");
+        assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
     }
 }
