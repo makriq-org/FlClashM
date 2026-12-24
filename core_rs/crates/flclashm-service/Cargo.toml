@@ -10,12 +10,28 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes-gcm = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+boa_engine = { version = "0.22", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 flclashm-api = { workspace = true }
 flclashm-compiler = { workspace = true }
 flclashm-platform = { workspace = true }
+getrandom = "0.3"
+hex = { workspace = true }
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.1.0-pre.0"
+ruzstd = "0.9"
+saphyr-parser = "0.0.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+url = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 flclashm-platform = { workspace = true, features = ["test-support"] }
