@@ -9,7 +9,9 @@ package main
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern bool goConcordDeliver(uintptr_t ctx, const uint8_t *data, size_t len);
 extern void goConcordRelease(uintptr_t ctx);
@@ -39,6 +41,7 @@ typedef uint64_t (*concord_adopt_fd_fn)(int32_t fd);
 
 typedef struct {
     void *handle;
+    int owns_handle;
     concord_start_fn start;
     concord_set_platform_host_fn set_platform_host;
     concord_open_callback_fn open_callback;
@@ -71,21 +74,37 @@ static void cConcordHostRelease(void *ctx) {
     goConcordHostRelease((uintptr_t)ctx);
 }
 
-static int concord_load_api(const char *path, ConcordAPI *api, char **err_out) {
+static void concord_copy_err(char *err_buf, size_t err_buf_len, const char *msg) {
+    if (err_buf == NULL || err_buf_len == 0) {
+        return;
+    }
+    if (msg == NULL) {
+        err_buf[0] = '\0';
+        return;
+    }
+    snprintf(err_buf, err_buf_len, "%s", msg);
+}
+
+static int concord_load_api(const char *path, ConcordAPI *api, char *err_buf, size_t err_buf_len) {
+    memset(api, 0, sizeof(*api));
+    concord_copy_err(err_buf, err_buf_len, NULL);
+
     void *handle = NULL;
+    int owns_handle = 0;
     if (path != NULL && path[0] != '\0') {
         handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        owns_handle = 1;
     } else {
         handle = RTLD_DEFAULT;
     }
-    if (handle == NULL && path != NULL && path[0] != '\0') {
-        const char *msg = dlerror();
-        if (err_out != NULL && msg != NULL) {
-            *err_out = (char *)msg;
-        }
+    if (owns_handle && handle == NULL) {
+        concord_copy_err(err_buf, err_buf_len, dlerror());
         return -1;
     }
+
+    dlerror();
     api->handle = handle;
+    api->owns_handle = owns_handle;
     api->start = (concord_start_fn)dlsym(handle, "concord_start");
     api->set_platform_host = (concord_set_platform_host_fn)dlsym(handle, "concord_set_platform_host");
     api->open_callback = (concord_open_callback_fn)dlsym(handle, "concord_open_callback");
@@ -93,16 +112,24 @@ static int concord_load_api(const char *path, ConcordAPI *api, char **err_out) {
     api->close = (concord_close_fn)dlsym(handle, "concord_close");
     api->adopt_fd = (concord_adopt_fd_fn)dlsym(handle, "concord_adopt_fd");
     if (!api->start || !api->open_callback || !api->send || !api->close) {
-        const char *msg = dlerror();
-        if (err_out != NULL && msg != NULL) {
-            *err_out = (char *)msg;
-        }
-        if (path != NULL && path[0] != '\0' && handle != NULL) {
+        concord_copy_err(err_buf, err_buf_len, dlerror());
+        if (owns_handle && handle != NULL) {
             dlclose(handle);
         }
+        memset(api, 0, sizeof(*api));
         return -1;
     }
     return 0;
+}
+
+static void concord_unload_api(ConcordAPI *api) {
+    if (api == NULL) {
+        return;
+    }
+    if (api->owns_handle && api->handle != NULL) {
+        dlclose(api->handle);
+    }
+    memset(api, 0, sizeof(*api));
 }
 
 static int32_t concord_call_start(const ConcordAPI *api) {
@@ -158,7 +185,9 @@ import (
 type cgoConcordDriver struct {
 	mu     sync.Mutex
 	loaded bool
-	api    C.ConcordAPI
+	// Allocated in C memory (C.calloc) so passing it to C functions never triggers
+	// Go's cgo pointer checker on a global .data/.bss address.
+	api *C.ConcordAPI
 }
 
 var sharedCgoConcordDriver = &cgoConcordDriver{}
@@ -167,12 +196,26 @@ func defaultConcordDriver() concordDriver {
 	return sharedCgoConcordDriver
 }
 
-func (d *cgoConcordDriver) ensureLoaded() error {
+func (d *cgoConcordDriver) ensureLoaded() (*C.ConcordAPI, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.loaded {
-		return nil
+	if d.loaded && d.api != nil {
+		return d.api, nil
 	}
+
+	api := (*C.ConcordAPI)(C.calloc(1, C.sizeof_ConcordAPI))
+	if api == nil {
+		return nil, errors.New("failed to allocate ConcordAPI")
+	}
+
+	const errBufSize = 512
+	errBuf := (*C.char)(C.malloc(errBufSize))
+	if errBuf == nil {
+		C.free(unsafe.Pointer(api))
+		return nil, errors.New("failed to allocate dlerror buffer")
+	}
+	defer C.free(unsafe.Pointer(errBuf))
+
 	candidates := []string{}
 	if envPath := os.Getenv("CONCORD_LIB_PATH"); envPath != "" {
 		candidates = append(candidates, envPath)
@@ -187,44 +230,59 @@ func (d *cgoConcordDriver) ensureLoaded() error {
 		if candidate != "" {
 			cPath = C.CString(candidate)
 		}
-		var errStr *C.char
-		rc := C.concord_load_api(cPath, &d.api, &errStr)
+		rc := C.concord_load_api(cPath, api, errBuf, errBufSize)
 		if cPath != nil {
 			C.free(unsafe.Pointer(cPath))
 		}
 		if rc == 0 {
+			d.api = api
 			d.loaded = true
-			return nil
+			return d.api, nil
 		}
-		if errStr != nil {
-			lastErr = C.GoString(errStr)
+		if msg := C.GoString(errBuf); msg != "" {
+			lastErr = msg
 		}
 	}
+
+	C.free(unsafe.Pointer(api))
 	if lastErr != "" {
-		return fmt.Errorf("%w: %s", errConcordUnavailable, lastErr)
+		return nil, fmt.Errorf("%w: %s", errConcordUnavailable, lastErr)
 	}
-	return errConcordUnavailable
+	return nil, errConcordUnavailable
+}
+
+func (d *cgoConcordDriver) unloadForTest() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.api != nil {
+		C.concord_unload_api(d.api)
+		C.free(unsafe.Pointer(d.api))
+		d.api = nil
+	}
+	d.loaded = false
 }
 
 func (d *cgoConcordDriver) Start() error {
-	if err := d.ensureLoaded(); err != nil {
+	api, err := d.ensureLoaded()
+	if err != nil {
 		return err
 	}
-	if rc := C.concord_call_start(&d.api); rc != 0 {
+	if rc := C.concord_call_start(api); rc != 0 {
 		return fmt.Errorf("concord_start failed (%d)", int(rc))
 	}
 	return nil
 }
 
 func (d *cgoConcordDriver) SetPlatformHost(host *concordPlatformCallbacks) error {
-	if err := d.ensureLoaded(); err != nil {
+	api, err := d.ensureLoaded()
+	if err != nil {
 		return err
 	}
 	var handle uintptr
 	if host != nil {
 		handle = registerConcordPlatformHost(host)
 	}
-	if rc := C.concord_call_set_platform_host(&d.api, C.uintptr_t(handle)); rc != 0 {
+	if rc := C.concord_call_set_platform_host(api, C.uintptr_t(handle)); rc != 0 {
 		// Concord releases the host via release callback on -1, so no manual unregister needed here.
 		return fmt.Errorf("concord_set_platform_host failed (%d)", int(rc))
 	}
@@ -232,29 +290,31 @@ func (d *cgoConcordDriver) SetPlatformHost(host *concordPlatformCallbacks) error
 }
 
 func (d *cgoConcordDriver) Open(deliver func(data []byte) bool, release func()) (concordSession, error) {
-	if err := d.ensureLoaded(); err != nil {
+	api, err := d.ensureLoaded()
+	if err != nil {
 		return nil, err
 	}
 	handle := registerConcordSessionCallbacks(&concordSessionCallbacks{
 		deliver: deliver,
 		release: release,
 	})
-	sessionID := uint64(C.concord_call_open(&d.api, C.uintptr_t(handle)))
+	sessionID := uint64(C.concord_call_open(api, C.uintptr_t(handle)))
 	if sessionID == 0 {
 		// concord_open_callback invokes release immediately when it returns 0.
 		return nil, errors.New("concord_open_callback returned 0 (core not started)")
 	}
 	return &cgoConcordSession{
-		api: &d.api,
+		api: api,
 		id:  sessionID,
 	}, nil
 }
 
 func (d *cgoConcordDriver) AdoptFD(fd int) (uint64, error) {
-	if err := d.ensureLoaded(); err != nil {
+	api, err := d.ensureLoaded()
+	if err != nil {
 		return 0, err
 	}
-	handle := uint64(C.concord_call_adopt_fd(&d.api, C.int32_t(fd)))
+	handle := uint64(C.concord_call_adopt_fd(api, C.int32_t(fd)))
 	if handle == 0 {
 		return 0, errors.New("concord_adopt_fd returned 0")
 	}
@@ -271,9 +331,12 @@ func (s *cgoConcordSession) Send(data []byte) error {
 	if s.closed.Load() {
 		return errors.New("concord session is closed")
 	}
+	var cBuf unsafe.Pointer
 	var ptr *C.uint8_t
 	if len(data) > 0 {
-		ptr = (*C.uint8_t)(unsafe.Pointer(&data[0]))
+		cBuf = C.CBytes(data)
+		defer C.free(cBuf)
+		ptr = (*C.uint8_t)(cBuf)
 	}
 	rc := C.concord_call_send(s.api, C.uint64_t(s.id), ptr, C.size_t(len(data)))
 	if rc == 0 {
