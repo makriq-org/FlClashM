@@ -235,9 +235,7 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 		var clientAddrMu sync.RWMutex
 		var clientAddr *net.UDPAddr
 
-		done := make(chan struct{})
 		closeAll := sync.OnceFunc(func() {
-			close(done)
 			_ = clientUDP.Close()
 			_ = upstreamUDP.Close()
 			_ = client.Close()

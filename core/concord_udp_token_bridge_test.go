@@ -111,14 +111,20 @@ func TestUDPTokenBridgeAdaptsAuthenticatedSOCKS5UDP(t *testing.T) {
 		defer out.Close()
 		_ = out.SetDeadline(time.Now().Add(5 * time.Second))
 		_, _ = out.Write(payload)
-		rn, err := out.Read(buf)
+		outBuf := make([]byte, 2048)
+		rn, err := out.Read(outBuf)
 		if err != nil {
 			return
 		}
 		replyPkt := append([]byte(nil), token...)
 		replyPkt = append(replyPkt, socksPkt[:10]...)
-		replyPkt = append(replyPkt, buf[:rn]...)
+		replyPkt = append(replyPkt, outBuf[:rn]...)
 		_, _ = relay.WriteToUDP(replyPkt, from)
+
+		// Per RFC 1928, keep the TCP control connection open for the lifetime
+		// of the UDP association until the client closes it.
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.Copy(io.Discard, conn)
 	}()
 
 	upstreamPort := upstreamLn.Addr().(*net.TCPAddr).Port
