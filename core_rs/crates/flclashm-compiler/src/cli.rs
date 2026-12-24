@@ -127,18 +127,21 @@ pub(crate) fn cli_arguments(source: &str, context: &str) -> Result<Vec<String>, 
             ));
         }
 
-        let bytes = argument.as_bytes();
         let mut offset = 1;
-        while offset < bytes.len() {
-            let short_slice = &argument[offset..offset + 1];
+        while offset < argument.len() {
+            let Some(ch) = argument[offset..].chars().next() else {
+                break;
+            };
+            let next_offset = offset + ch.len_utf8();
+            let short_slice = &argument[offset..next_offset];
             let Some(&option) = by_short.get(short_slice) else {
                 return Err(CompilerError::ValidationFailed(
                     "unknown ByeDPI short option".to_owned(),
                 ));
             };
             let value = if option.kind != "none" {
-                let val = if offset + 1 < argument.len() {
-                    argument[offset + 1..].to_owned()
+                let val = if next_offset < argument.len() {
+                    argument[next_offset..].to_owned()
                 } else {
                     i += 1;
                     if i >= arguments.len() {
@@ -151,7 +154,7 @@ pub(crate) fn cli_arguments(source: &str, context: &str) -> Result<Vec<String>, 
                 offset = argument.len();
                 val
             } else {
-                offset += 1;
+                offset = next_offset;
                 String::new()
             };
             record(option, &value)?;

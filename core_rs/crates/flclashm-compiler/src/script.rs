@@ -3,6 +3,8 @@
 //! Runs `main(config)` with strict memory, output size, and wall-clock time
 //! limits and no filesystem, process, or network bindings.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rquickjs::{CatchResultExt, CaughtError, Context, Function, Runtime, Value as JsValue};
@@ -44,12 +46,26 @@ pub(crate) fn evaluate_profile_script(
     runtime.set_memory_limit(memory_limit);
     runtime.set_max_stack_size(2 << 20);
     let deadline = Instant::now() + timeout;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_flag = Arc::clone(&timed_out);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        if Instant::now() >= deadline {
+            timed_out_flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    })));
 
     let context = Context::full(&runtime).map_err(fail)?;
-    let result_json: Option<String> =
+    let result_json: Result<Option<String>, CompilerError> =
         context.with(|ctx| -> Result<Option<String>, CompilerError> {
             let explain = |error: CaughtError<'_>| -> CompilerError {
+                if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return CompilerError::ValidationFailed(
+                        "profile script execution timed out".to_owned(),
+                    );
+                }
                 CompilerError::ValidationFailed(describe_js_error(error, memory_limit))
             };
 
@@ -74,19 +90,32 @@ pub(crate) fn evaluate_profile_script(
                 Some(promise) => promise
                     .finish::<JsValue<'_>>()
                     .catch(&ctx)
-                    .map_err(|error| match error {
-                        CaughtError::Error(rquickjs::Error::WouldBlock) => {
-                            CompilerError::ValidationFailed(
-                                "profile script promise did not settle".to_owned(),
-                            )
+                    .map_err(|error| {
+                        if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
+                            return CompilerError::ValidationFailed(
+                                "profile script execution timed out".to_owned(),
+                            );
                         }
-                        other => CompilerError::ValidationFailed(format!(
-                            "profile script rejected: {}",
-                            describe_js_error(other, memory_limit)
-                        )),
+                        match error {
+                            CaughtError::Error(rquickjs::Error::WouldBlock) => {
+                                CompilerError::ValidationFailed(
+                                    "profile script promise did not settle".to_owned(),
+                                )
+                            }
+                            other => CompilerError::ValidationFailed(format!(
+                                "profile script rejected: {}",
+                                describe_js_error(other, memory_limit)
+                            )),
+                        }
                     })?,
                 None => called,
             };
+
+            if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(CompilerError::ValidationFailed(
+                    "profile script execution timed out".to_owned(),
+                ));
+            }
 
             if settled.is_null() || settled.is_undefined() {
                 return Ok(None);
@@ -119,15 +148,15 @@ pub(crate) fn evaluate_profile_script(
             }
 
             Ok(Some(encoded))
-        })?;
+        });
 
-    if Instant::now() >= deadline {
+    if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
         return Err(CompilerError::ValidationFailed(
             "profile script execution timed out".to_owned(),
         ));
     }
 
-    let Some(encoded) = result_json else {
+    let Some(encoded) = result_json? else {
         return Ok(config.clone());
     };
 

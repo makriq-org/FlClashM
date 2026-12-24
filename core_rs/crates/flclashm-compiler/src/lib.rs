@@ -1536,6 +1536,88 @@ mod tests {
             .compile(&input, 1)
             .expect_err("infinite JS loop must be interrupted");
         assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout message, got: {err}"
+        );
+    }
+
+    #[test]
+    fn byedpi_non_ascii_short_option_returns_error_without_panic() {
+        let input = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-utf8-cli".to_owned(),
+                text: "proxies:\n  - {name: DPI, type: byedpi, strategy: '-я'}\nrules: ['MATCH,DPI']\n"
+                    .to_owned(),
+                ..RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        let err = DefaultProfileCompiler::new(SecurityPolicy)
+            .compile(&input, 1)
+            .expect_err("non-ASCII short option must fail cleanly without panic");
+        assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
+    }
+
+    #[test]
+    fn yaml_deep_nesting_and_alias_byte_amplification_are_rejected() {
+        let compiler = DefaultProfileCompiler::new(SecurityPolicy);
+
+        // Deep nesting past MAX_YAML_DEPTH must fail cleanly in AST construction, not stack-overflow.
+        let deep = format!("a: {}{}\n", "[".repeat(200), "]".repeat(200));
+        let deep_input = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-deep".to_owned(),
+                text: deep,
+                ..RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        let err = compiler
+            .compile(&deep_input, 1)
+            .expect_err("deep YAML nesting must be rejected");
+        assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
+
+        // Large scalar referenced repeatedly through aliases must trip MAX_ALIAS_BYTES.
+        let chunk = "x".repeat(64 * 1024);
+        let mut bomb = format!("base: &b \"{chunk}\"\nlist:\n");
+        for _ in 0..600 {
+            bomb.push_str("  - *b\n");
+        }
+        let bomb_input = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-bomb".to_owned(),
+                text: bomb,
+                ..RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        let err = compiler
+            .compile(&bomb_input, 1)
+            .expect_err("YAML alias byte amplification must be rejected");
+        assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
+
+        // Strict hex/octal scalar parsing must reject signed digits like `0x+1` and `0o+7`.
+        let signed_radix = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-radix".to_owned(),
+                text: "a: 0x+1\nb: 0o+7\nc: 0x10\nd: 0o10\nrules: ['MATCH,DIRECT']\n".to_owned(),
+                ..RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        let plan = compiler
+            .compile(&signed_radix, 1)
+            .expect("compile succeeds");
+        let parsed: Value = serde_json::from_str(plan.payload_json()).unwrap();
+        assert_eq!(parsed["config"]["a"], json!("0x+1"));
+        assert_eq!(parsed["config"]["b"], json!("0o+7"));
+        assert_eq!(parsed["config"]["c"], json!(16));
+        assert_eq!(parsed["config"]["d"], json!(8));
     }
 
     #[test]
