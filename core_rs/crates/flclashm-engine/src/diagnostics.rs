@@ -237,6 +237,22 @@ pub async fn run_http_probe(req: &ProbeRequest, socks5_proxy: Option<(&str, u16)
     } else {
         req.method.as_str()
     };
+    if method.contains(['\r', '\n', ' ', '\t'])
+        || req
+            .headers
+            .iter()
+            .any(|(k, v)| k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']))
+    {
+        out.error = Some("failed".to_owned());
+        out.message = Some("invalid HTTP method or header".to_owned());
+        return out;
+    }
+
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
 
     let start = Instant::now();
     let res = timeout(dur, async {
@@ -247,7 +263,7 @@ pub async fn run_http_probe(req: &ProbeRequest, socks5_proxy: Option<(&str, u16)
             None => TcpStream::connect((host.as_str(), port)).await?,
         };
         let mut request_buf =
-            format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
         for (k, v) in &req.headers {
             request_buf.push_str(k);
             request_buf.push_str(": ");
@@ -304,6 +320,9 @@ pub async fn run_http_probe(req: &ProbeRequest, socks5_proxy: Option<(&str, u16)
 }
 
 fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
+    if url.contains(['\r', '\n', ' ', '\t']) {
+        return None;
+    }
     let rest = url.strip_prefix("http://")?;
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -312,19 +331,34 @@ fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
     if authority.is_empty() {
         return None;
     }
-    let (host, port) = if let Some(bracket_end) = authority.rfind(']') {
-        let host = &authority[1..bracket_end];
-        let port = authority[bracket_end + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(80);
+    let (host, port) = if let Some(inner_rest) = authority.strip_prefix('[') {
+        let bracket_end = inner_rest.find(']')?;
+        let host = &inner_rest[..bracket_end];
+        let after = &inner_rest[bracket_end + 1..];
+        let port = if after.is_empty() {
+            80
+        } else {
+            let p = after.strip_prefix(':')?.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        };
         (host.to_owned(), port)
+    } else if authority.contains(['[', ']']) {
+        return None;
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         let port = p.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
         (h.to_owned(), port)
     } else {
         (authority.to_owned(), 80)
     };
+    if host.is_empty() {
+        return None;
+    }
     Some((host, port, path.to_owned()))
 }
 
@@ -345,9 +379,17 @@ async fn connect_via_socks5(
         ));
     }
     let mut req = vec![0x05, 0x01, 0x00];
-    if let Ok(v4) = target_host.parse::<Ipv4Addr>() {
-        req.push(0x01);
-        req.extend_from_slice(&v4.octets());
+    if let Ok(ip) = target_host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                req.push(0x04);
+                req.extend_from_slice(&v6.octets());
+            }
+        }
     } else {
         let host_bytes = target_host.as_bytes();
         if host_bytes.len() > 255 {
@@ -438,5 +480,57 @@ mod tests {
         assert_eq!(result.status_code, 200);
         assert_eq!(result.body, "012345");
         assert!(result.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_probe_rejects_malformed_brackets_and_crlf_without_panicking() {
+        for bad_url in [
+            "http://]/check",
+            "http://foo]/check",
+            "http://[::1:0/check",
+            "http://127.0.0.1:0/check",
+            "http://127.0.0.1/a\r\nX-Inject: 1",
+        ] {
+            let res = run_http_probe(
+                &ProbeRequest {
+                    url: bad_url.to_owned(),
+                    method: "GET".to_owned(),
+                    proxy_name: "DIRECT".to_owned(),
+                    headers: Default::default(),
+                    timeout_ms: 500,
+                    max_body: 64,
+                },
+                None,
+            )
+            .await;
+            assert_eq!(res.error.as_deref(), Some("failed"), "url={bad_url}");
+            assert!(
+                res.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("unsupported or invalid HTTP URL")),
+                "expected URL validation failure for {bad_url}, got: {:?}",
+                res.message
+            );
+        }
+
+        let mut bad_headers = std::collections::BTreeMap::new();
+        bad_headers.insert("X-Test".to_owned(), "val\r\nInjected: 1".to_owned());
+        let res = run_http_probe(
+            &ProbeRequest {
+                url: "http://127.0.0.1:80/check".to_owned(),
+                method: "GET".to_owned(),
+                proxy_name: "DIRECT".to_owned(),
+                headers: bad_headers,
+                timeout_ms: 500,
+                max_body: 64,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(res.error.as_deref(), Some("failed"));
+        assert_eq!(
+            res.message.as_deref(),
+            Some("invalid HTTP method or header")
+        );
     }
 }

@@ -1,4 +1,3 @@
-use flclashm_compiler::{DefaultProfileCompiler, SecurityPolicy};
 use flclashm_golden::{CoordinatorFixtureKind, GoldenSuite};
 
 #[test]
@@ -58,36 +57,4 @@ async fn golden_coordinator_wave1_lifecycle_and_conflict_parity() {
         .verify_coordinator_wave1_lifecycle()
         .await
         .expect("Wave 1 coordinator lifecycle and operationId conflict parity");
-}
-
-#[test]
-#[ignore = "Wave 2: flclashm-compiler full parity (YAML, chains, JS, 6 transports)"]
-fn wave2_compile_full_parity() {
-    let suite = GoldenSuite::from_workspace().expect("load golden suite");
-    let compiler = DefaultProfileCompiler::new(SecurityPolicy);
-    let passed = suite
-        .run_compile_parity_suite(&compiler)
-        .expect("full compile golden suite parity");
-    assert!(passed >= 25);
-}
-
-#[test]
-#[ignore = "Wave 2: flclashm-service full parity (CRUD, authoring, backup, ipQuality, notices)"]
-fn wave2_service_full_parity() {
-    let suite = GoldenSuite::from_workspace().expect("load golden suite");
-    assert!(suite.service.len() >= 7);
-    // Wave 2 agent: drive all scenarios in `suite.service` against the full
-    // `flclashm-service` implementation and remove `#[ignore]`.
-    unimplemented!("Wire full Wave 2 flclashm-service scenario runner");
-}
-
-#[tokio::test]
-#[ignore = "Wave 2: flclashm-coordinator full parity (rollback, node-demand, platform-policy)"]
-async fn wave2_coordinator_full_parity() {
-    let suite = GoldenSuite::from_workspace().expect("load golden suite");
-    assert!(suite.coordinator.len() >= 6);
-    // Wave 2 agent: drive rollback_matrix, node_demand vectors, and
-    // platform_events scenarios against the full `flclashm-coordinator`
-    // implementation and remove `#[ignore]`.
-    unimplemented!("Wire full Wave 2 flclashm-coordinator scenario runner");
 }

@@ -14,6 +14,9 @@ const MAX_PROFILE_BYTES: usize = 16 << 20;
 /// Bounds values materialized through YAML aliases ("billion laughs" guard).
 const MAX_ALIAS_EXPANSION: usize = 2_000_000;
 
+/// Bounds cumulative scalar bytes materialized through YAML aliases (CWE-400 guard).
+const MAX_ALIAS_BYTES: usize = MAX_PROFILE_BYTES * 2;
+
 /// Bounds nesting depth, including nesting reached through aliases.
 const MAX_YAML_DEPTH: usize = 128;
 
@@ -125,12 +128,13 @@ pub(crate) fn parse_profile(
 
     // Retag unquoted numeric `short-id` scalars so leading zeroes survive.
     let mut short_id_budget = ShortIdBudget { nodes: 0 };
-    retag_short_ids(&mut arena, root_id, &mut short_id_budget)?;
+    retag_short_ids(&mut arena, root_id, 0, &mut short_id_budget)?;
 
     let mut materializer = Materializer {
         arena: &arena,
         stack: HashSet::new(),
         expanded: 0,
+        expanded_bytes: 0,
     };
     let root_value = materializer.materialize(root_id, 0, false)?;
     let Value::Object(root_map) = root_value else {
@@ -193,6 +197,11 @@ fn build_ast(text: &str) -> Result<(Arena, usize), CompilerError> {
                         "profile must contain a single YAML document".to_owned(),
                     ));
                 }
+                if frames.len() > MAX_YAML_DEPTH {
+                    return Err(CompilerError::ValidationFailed(
+                        "profile structure exceeds limits".to_owned(),
+                    ));
+                }
                 if anchor != 0 {
                     active_anchors.insert(anchor);
                 }
@@ -221,6 +230,11 @@ fn build_ast(text: &str) -> Result<(Arena, usize), CompilerError> {
                 if doc_count > 1 {
                     return Err(CompilerError::ValidationFailed(
                         "profile must contain a single YAML document".to_owned(),
+                    ));
+                }
+                if frames.len() > MAX_YAML_DEPTH {
+                    return Err(CompilerError::ValidationFailed(
+                        "profile structure exceeds limits".to_owned(),
                     ));
                 }
                 if anchor != 0 {
@@ -344,8 +358,14 @@ fn resolve_alias(arena: &Arena, mut node_id: usize) -> Option<usize> {
 fn retag_short_ids(
     arena: &mut Arena,
     node_id: usize,
+    depth: usize,
     budget: &mut ShortIdBudget,
 ) -> Result<(), CompilerError> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(CompilerError::ValidationFailed(
+            "profile structure exceeds limits".to_owned(),
+        ));
+    }
     budget.spend(1)?;
     let children: Vec<usize> = match arena.nodes.get(node_id) {
         Some(YamlNode::Map { entries, .. }) => {
@@ -384,7 +404,7 @@ fn retag_short_ids(
     };
 
     for child in children {
-        retag_short_ids(arena, child, budget)?;
+        retag_short_ids(arena, child, depth + 1, budget)?;
     }
     Ok(())
 }
@@ -452,6 +472,7 @@ struct Materializer<'a> {
     arena: &'a Arena,
     stack: HashSet<usize>,
     expanded: usize,
+    expanded_bytes: usize,
 }
 
 impl<'a> Materializer<'a> {
@@ -464,7 +485,10 @@ impl<'a> Materializer<'a> {
         if aliased {
             self.expanded += 1;
         }
-        if depth > MAX_YAML_DEPTH || self.expanded > MAX_ALIAS_EXPANSION {
+        if depth > MAX_YAML_DEPTH
+            || self.expanded > MAX_ALIAS_EXPANSION
+            || self.expanded_bytes > MAX_ALIAS_BYTES
+        {
             return Err(CompilerError::ValidationFailed(
                 "profile structure exceeds limits".to_owned(),
             ));
@@ -555,7 +579,17 @@ impl<'a> Materializer<'a> {
                 }
                 Ok(Value::Object(result))
             }
-            YamlNode::Scalar { value, style, tag } => profile_scalar(value, *style, tag),
+            YamlNode::Scalar { value, style, tag } => {
+                if aliased {
+                    self.expanded_bytes = self.expanded_bytes.saturating_add(value.len());
+                    if self.expanded_bytes > MAX_ALIAS_BYTES {
+                        return Err(CompilerError::ValidationFailed(
+                            "profile structure exceeds limits".to_owned(),
+                        ));
+                    }
+                }
+                profile_scalar(value, *style, tag)
+            }
         }
     }
 
@@ -648,10 +682,19 @@ fn numeric_scalar(value: &str, allow_int: bool, allow_float: bool) -> Option<Val
         return None;
     }
     if allow_int && let Some(hex_digits) = value.strip_prefix("0x") {
+        if hex_digits.is_empty() || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let n = u64::from_str_radix(hex_digits, 16).ok()?;
-        return Some(Value::Number(Number::from(n as i64)));
+        let num = i64::try_from(n)
+            .map(Number::from)
+            .unwrap_or_else(|_| Number::from(n));
+        return Some(Value::Number(num));
     }
     if allow_int && let Some(oct_digits) = value.strip_prefix("0o") {
+        if oct_digits.is_empty() || !oct_digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
         let n = i64::from_str_radix(oct_digits, 8).ok()?;
         return Some(Value::Number(Number::from(n)));
     }

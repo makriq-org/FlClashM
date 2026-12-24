@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -35,6 +35,9 @@ const SOAR_SYSTEM_DNS_MARKER: &str = "@flclashm-system-dns@";
 const SOAR_DIRECT_RESOLVER_LIMIT: usize = 16;
 const SOAR_MAX_CACHED_NETWORKS: usize = 8;
 const MAX_ARTIFACT_BYTES: usize = 16 << 20;
+const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+
+static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const ALLOWED_ARTIFACT_NAMES: [&str; 5] = [
     "config.json",
@@ -307,32 +310,51 @@ impl ProcessTransportSupervisor {
                         message: "ByeDPI requires service credentials".to_owned(),
                     });
                 }
-                let strategy = if let Some(s) = strategy_override.filter(|s| !s.is_empty()) {
-                    s.to_owned()
-                } else {
-                    let cfg_path = dir.join("config.json");
-                    if cfg_path.exists() {
-                        let raw = std::fs::read_to_string(&cfg_path).map_err(|err| {
-                            SupervisorError::StartFailed {
-                                node_id: spec.node_id.clone(),
-                                message: err.to_string(),
-                            }
-                        })?;
-                        let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
-                            SupervisorError::StartFailed {
-                                node_id: spec.node_id.clone(),
-                                message: err.to_string(),
-                            }
-                        })?;
-                        parsed
-                            .get("args")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned()
+                let (strategy, sni_override) =
+                    if let Some(s) = strategy_override.filter(|s| !s.is_empty()) {
+                        (s.to_owned(), None)
                     } else {
-                        String::new()
-                    }
-                };
+                        let cfg_path = dir.join("config.json");
+                        if cfg_path.exists() {
+                            let raw = std::fs::read_to_string(&cfg_path).map_err(|err| {
+                                SupervisorError::StartFailed {
+                                    node_id: spec.node_id.clone(),
+                                    message: err.to_string(),
+                                }
+                            })?;
+                            let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+                                SupervisorError::StartFailed {
+                                    node_id: spec.node_id.clone(),
+                                    message: err.to_string(),
+                                }
+                            })?;
+                            let resolved = parsed
+                                .get("args")
+                                .and_then(Value::as_str)
+                                .or_else(|| parsed.get("fallbackArgs").and_then(Value::as_str))
+                                .unwrap_or("")
+                                .to_owned();
+                            let sni = parsed
+                                .get("strategyTest")
+                                .and_then(Value::as_object)
+                                .and_then(|st| st.get("sni"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            (resolved, sni)
+                        } else {
+                            (String::new(), None)
+                        }
+                    };
+                if let Some(sni) = &sni_override
+                    && (sni.chars().any(|c| c.is_control() || c.is_whitespace())
+                        || sni.contains(['/', '@', ':', '\\']))
+                {
+                    return Err(SupervisorError::StartFailed {
+                        node_id: spec.node_id.clone(),
+                        message: "invalid ByeDPI SNI hostname".to_owned(),
+                    });
+                }
                 let auth_file = dir.join("auth.txt");
                 write_private(&auth_file, format!("{user}\n{pass}\n").as_bytes()).map_err(
                     |err| SupervisorError::StartFailed {
@@ -351,7 +373,17 @@ impl ProcessTransportSupervisor {
                 if !spec.udp {
                     args.push("--no-udp".to_owned());
                 }
-                args.extend(split_cli_args(&strategy));
+                // Split the trusted strategy template FIRST, then substitute `{sni}` inside
+                // each individual argv token without re-splitting to prevent CLI injection.
+                let mut strategy_args = split_cli_args(&strategy);
+                if let Some(sni) = &sni_override {
+                    for arg in &mut strategy_args {
+                        if arg.contains("{sni}") {
+                            *arg = arg.replace("{sni}", sni);
+                        }
+                    }
+                }
+                args.extend(strategy_args);
                 Ok(args)
             }
         }
@@ -360,10 +392,8 @@ impl ProcessTransportSupervisor {
 
 impl Drop for ProcessTransportSupervisor {
     fn drop(&mut self) {
-        if let Ok(procs) = self.processes.try_lock() {
-            for proc in procs.values() {
-                proc.kill_nonblocking();
-            }
+        for proc in self.processes.get_mut().values() {
+            proc.kill_nonblocking();
         }
     }
 }
@@ -626,6 +656,44 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         })
     }
 
+    async fn observe_all(
+        &self,
+        expected_running: bool,
+    ) -> Result<RuntimeObservation, SupervisorError> {
+        let procs = self.processes.lock().await;
+        if expected_running {
+            for proc in procs.values() {
+                if proc.exited.load(Ordering::SeqCst) {
+                    let msg = proc
+                        .exit_message
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    return Ok(RuntimeObservation {
+                        state: RuntimeState::Degraded,
+                        message: msg,
+                        reason: Some("process_exited".to_owned()),
+                    });
+                }
+            }
+            return Ok(RuntimeObservation {
+                state: RuntimeState::Running,
+                message: None,
+                reason: None,
+            });
+        }
+        let any_alive = procs.values().any(|p| !p.exited.load(Ordering::SeqCst));
+        Ok(RuntimeObservation {
+            state: if any_alive {
+                RuntimeState::Running
+            } else {
+                RuntimeState::Stopped
+            },
+            message: None,
+            reason: None,
+        })
+    }
+
     async fn snapshots(&self) -> Vec<NodeSnapshot> {
         let prepared = self.prepared.lock().await;
         let procs = self.processes.lock().await;
@@ -658,17 +726,65 @@ fn spawn_log_drainer<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     pass: String,
 ) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(mut line)) = lines.next_line().await {
+        let mut reader = BufReader::new(reader);
+        let mut line_buf = Vec::with_capacity(256);
+        let mut discarding = false;
+        loop {
+            let available = match reader.fill_buf().await {
+                Ok([]) | Err(_) => break,
+                Ok(buf) => buf,
+            };
+            let newline_pos = available.iter().position(|&b| b == b'\n');
+            let consume = match newline_pos {
+                Some(idx) => idx + 1,
+                None => available.len(),
+            };
+            if !discarding {
+                let slice = &available[..newline_pos.unwrap_or(consume)];
+                if line_buf.len().saturating_add(slice.len()) > MAX_LOG_LINE_BYTES {
+                    // Discard oversized lines completely rather than emitting a truncated
+                    // prefix where a secret straddling the cap would escape redaction.
+                    line_buf.clear();
+                    discarding = true;
+                } else {
+                    line_buf.extend_from_slice(slice);
+                }
+            }
+            reader.consume(consume);
+
+            if newline_pos.is_some() {
+                if !discarding && let Some(sink) = &sink {
+                    if line_buf.ends_with(b"\r") {
+                        line_buf.pop();
+                    }
+                    let mut line = String::from_utf8_lossy(&line_buf).into_owned();
+                    if !user.is_empty() {
+                        line = line.replace(&user, "[redacted]");
+                    }
+                    if !pass.is_empty() {
+                        line = line.replace(&pass, "[redacted]");
+                    }
+                    sink(&kind, &line);
+                }
+                line_buf.clear();
+                discarding = false;
+            }
+        }
+        if !discarding
+            && !line_buf.is_empty()
+            && let Some(sink) = &sink
+        {
+            if line_buf.ends_with(b"\r") {
+                line_buf.pop();
+            }
+            let mut line = String::from_utf8_lossy(&line_buf).into_owned();
             if !user.is_empty() {
                 line = line.replace(&user, "[redacted]");
             }
             if !pass.is_empty() {
                 line = line.replace(&pass, "[redacted]");
             }
-            if let Some(sink) = &sink {
-                sink(&kind, &line);
-            }
+            sink(&kind, &line);
         }
     });
 }
@@ -688,6 +804,10 @@ fn validate_node_spec(spec: &TransportSpec) -> Result<(), SupervisorError> {
         || spec.node_id.contains("..")
         || spec.node_id.contains('/')
         || spec.node_id.contains('\\')
+        || spec
+            .node_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
         || spec.node_id.len() <= prefix.len()
     {
         return Err(SupervisorError::PrepareFailed(format!(
@@ -706,24 +826,31 @@ fn validate_node_spec(spec: &TransportSpec) -> Result<(), SupervisorError> {
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
+    let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".backend-{}.tmp",
+        ".backend-{}.{}.{seq}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("artifact")
+            .unwrap_or("artifact"),
+        std::process::id()
     ));
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         std::io::Write::write_all(&mut file, data)?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_res
 }
 
 fn render_qwdtt_dns(dir: &Path, dns: &[String]) -> Result<(), SupervisorError> {
@@ -1009,21 +1136,279 @@ fn split_cli_args(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut escape = false;
     for ch in raw.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    args.push(std::mem::take(&mut current));
+        if escape {
+            current.push(ch);
+            escape = false;
+        } else if ch == '\\' {
+            escape = true;
+        } else {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => current.push(ch),
+                None if ch == '"' || ch == '\'' => quote = Some(ch),
+                None if ch.is_whitespace() => {
+                    if !current.is_empty() {
+                        args.push(std::mem::take(&mut current));
+                    }
                 }
+                None => current.push(ch),
             }
-            None => current.push(ch),
         }
     }
     if !current.is_empty() {
         args.push(current);
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use flclashm_api::RuntimeState;
+    use flclashm_compiler::{TransportKind, TransportSpec};
+    use flclashm_platform::test_support::MockPlatformHost;
+
+    use super::{ProcessSupervisorConfig, ProcessTransportSupervisor, split_cli_args};
+    use crate::TransportSupervisor;
+
+    #[test]
+    fn split_cli_args_handles_quotes_and_backslash_escapes() {
+        let parsed = split_cli_args(r#"-n "foo bar" --host a\ b -s1\:2"#);
+        assert_eq!(parsed, vec!["-n", "foo bar", "--host", "a b", "-s1:2"]);
+    }
+
+    #[tokio::test]
+    async fn byedpi_auto_mode_uses_fallback_args_with_sni_substitution() {
+        let dir = std::env::temp_dir().join(format!(
+            "flclashm-transport-byedpi-auto-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Arc::new(MockPlatformHost::new(&dir));
+        let sup = ProcessTransportSupervisor::new(ProcessSupervisorConfig::for_host(
+            host,
+            HashMap::new(),
+        ));
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "built-in-proxies/byedpi/byedpi-auto1/config.json".to_owned(),
+            serde_json::json!({
+                "mode": "auto",
+                "fallbackArgs": "-n {sni} -s1",
+                "strategyTest": { "sni": "example.org" }
+            })
+            .to_string(),
+        );
+        let mut metadata = BTreeMap::new();
+        metadata.insert("service-auth-user".to_owned(), "u".to_owned());
+        metadata.insert("service-auth-password".to_owned(), "p".to_owned());
+        let spec = TransportSpec {
+            node_id: "byedpi-auto1".to_owned(),
+            kind: TransportKind::Byedpi,
+            name: "DPI".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 35611,
+            udp: true,
+            always_on: true,
+            files,
+            metadata,
+        };
+        sup.prepare(std::slice::from_ref(&spec)).await.unwrap();
+        let node_dir = sup.node_directory(&spec).unwrap();
+        let args = sup.build_arguments(&spec, &node_dir, None).unwrap();
+        assert!(
+            args.windows(2).any(|w| w == ["-n", "example.org"]),
+            "args={args:?}"
+        );
+        assert!(args.iter().any(|a| a == "-s1"), "args={args:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn observe_all_detects_exited_child_process() {
+        let dir =
+            std::env::temp_dir().join(format!("flclashm-transport-observe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Arc::new(MockPlatformHost::new(&dir));
+        let mut executables = HashMap::new();
+        executables.insert(TransportKind::Naiveproxy, PathBuf::from("/bin/false"));
+        let mut cfg = ProcessSupervisorConfig::for_host(host, executables);
+        cfg.readiness_timeout = Duration::ZERO;
+        let sup = ProcessTransportSupervisor::new(cfg);
+
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let spec = TransportSpec {
+            node_id: "naiveproxy-exit1".to_owned(),
+            kind: TransportKind::Naiveproxy,
+            name: "ExitTest".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            udp: false,
+            always_on: true,
+            files: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        };
+        sup.start(&spec).await.unwrap();
+
+        let mut observed = RuntimeState::Running;
+        for _ in 0..40 {
+            let obs = sup.observe_all(true).await.unwrap();
+            observed = obs.state;
+            if observed == RuntimeState::Degraded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(observed, RuntimeState::Degraded);
+        sup.stop_all().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn byedpi_sni_substitution_runs_after_split_and_rejects_unicode_whitespace() {
+        let dir = std::env::temp_dir().join(format!(
+            "flclashm-transport-byedpi-sni-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Arc::new(MockPlatformHost::new(&dir));
+        let sup = ProcessTransportSupervisor::new(ProcessSupervisorConfig::for_host(
+            host,
+            HashMap::new(),
+        ));
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "built-in-proxies/byedpi/byedpi-sni1/config.json".to_owned(),
+            serde_json::json!({
+                "mode": "auto",
+                "fallbackArgs": "--tls={sni} -n {sni} -s1",
+                "strategyTest": { "sni": "example.org\u{2003}--ip=0.0.0.0" }
+            })
+            .to_string(),
+        );
+        let mut metadata = BTreeMap::new();
+        metadata.insert("service-auth-user".to_owned(), "u".to_owned());
+        metadata.insert("service-auth-password".to_owned(), "p".to_owned());
+        let mut spec = TransportSpec {
+            node_id: "byedpi-sni1".to_owned(),
+            kind: TransportKind::Byedpi,
+            name: "DPI".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 35612,
+            udp: true,
+            always_on: true,
+            files,
+            metadata,
+        };
+        sup.prepare(std::slice::from_ref(&spec)).await.unwrap();
+        let node_dir = sup.node_directory(&spec).unwrap();
+
+        let err = sup
+            .build_arguments(&spec, &node_dir, None)
+            .expect_err("Unicode whitespace in ByeDPI SNI must be rejected");
+        assert!(err.to_string().contains("invalid ByeDPI SNI"), "err={err}");
+
+        // Valid SNI is substituted into each already-split argv token without re-splitting.
+        spec.files.insert(
+            "built-in-proxies/byedpi/byedpi-sni1/config.json".to_owned(),
+            serde_json::json!({
+                "mode": "auto",
+                "fallbackArgs": "--tls={sni} -n {sni} -s1",
+                "strategyTest": { "sni": "valid.example.org" }
+            })
+            .to_string(),
+        );
+        sup.prepare(std::slice::from_ref(&spec)).await.unwrap();
+        let args = sup.build_arguments(&spec, &node_dir, None).unwrap();
+        assert!(
+            args.iter().any(|a| a == "--tls=valid.example.org"),
+            "args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-n", "valid.example.org"]),
+            "args={args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn log_drainer_drops_oversized_lines_without_leaking_straddling_secret() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(32 * 1024);
+        let collected = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let collected_cb = Arc::clone(&collected);
+        let sink: super::TransportLogSink = Arc::new(move |_kind, line| {
+            collected_cb
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(line.to_owned());
+        });
+
+        let secret = "SUPER_SECRET_PASSWORD_12345";
+        super::spawn_log_drainer(
+            reader,
+            "byedpi".to_owned(),
+            Some(sink),
+            "svcuser".to_owned(),
+            secret.to_owned(),
+        );
+
+        // 1. Normal line with secret -> redacted.
+        writer
+            .write_all(format!("ok auth=svcuser:{secret}\n").as_bytes())
+            .await
+            .unwrap();
+        // 2. Oversized line (>8 KiB) with secret straddling byte 8192 -> dropped completely.
+        let mut oversized_nl = "a".repeat(super::MAX_LOG_LINE_BYTES - 8);
+        oversized_nl.push_str(secret);
+        oversized_nl.push('\n');
+        writer.write_all(oversized_nl.as_bytes()).await.unwrap();
+        // 3. Normal line after oversized line -> still delivered and redacted.
+        writer.write_all(b"after-oversized\n").await.unwrap();
+        // 4. Oversized line ending at EOF without newline -> also dropped completely.
+        let mut oversized_eof = "b".repeat(super::MAX_LOG_LINE_BYTES - 8);
+        oversized_eof.push_str(secret);
+        writer.write_all(oversized_eof.as_bytes()).await.unwrap();
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if collected.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("log drainer delivered expected normal lines");
+        // Give drainer a moment to finish draining EOF line.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let lines = collected.lock().unwrap().clone();
+        assert_eq!(
+            lines,
+            vec!["ok auth=[redacted]:[redacted]", "after-oversized"]
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("SUPER_SECRET")),
+            "no secret fragment may leak: {lines:?}"
+        );
+    }
 }

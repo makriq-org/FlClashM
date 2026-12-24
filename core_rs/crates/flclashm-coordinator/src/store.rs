@@ -10,15 +10,29 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flclashm_api::{Receipt, ReceiptStatus, STORAGE_VERSION};
 use flclashm_compiler::{PlanData, RuntimePlan};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 /// Maximum number of retained receipts in persisted runtime documents.
 pub const MAX_RETAINED_RECEIPTS: usize = 128;
+
+/// Maximum serialized size of `backend-v1.json` (128 MiB, matching Go `maxStateBytes`).
+pub const MAX_RUNTIME_BYTES: usize = 128 << 20;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Errors produced by [`CoordinatorStore`].
 #[derive(Debug, Error)]
@@ -62,7 +76,11 @@ pub struct AppliedDocument {
     pub input: Value,
     #[serde(default)]
     pub running: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub nodes: BTreeMap<String, PersistedNodeState>,
 }
 
@@ -93,7 +111,11 @@ pub struct CoordinatorDocument {
     pub applied: Option<AppliedDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingDocument>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub receipts: Vec<Receipt>,
 }
 
@@ -138,7 +160,55 @@ impl CoordinatorDocument {
                 "desired input must be a JSON object".to_owned(),
             ));
         }
+        if let Some(pending) = &self.pending
+            && (pending.operation_id.is_empty() || pending.generation > self.generation)
+        {
+            return Err(StoreError::InvalidDocument(
+                "invalid pending operation".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Validates that the serialized JSON representation fits within [`MAX_RUNTIME_BYTES`].
+    pub fn check_serialized_size(&self) -> Result<(), StoreError> {
+        self.check_serialized_size_within(MAX_RUNTIME_BYTES)
+    }
+
+    /// Validates that the serialized JSON representation fits within `max_bytes` without
+    /// buffering the full encoded JSON in memory.
+    pub fn check_serialized_size_within(&self, max_bytes: usize) -> Result<(), StoreError> {
+        struct CountingWriter {
+            written: usize,
+            limit: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written = self.written.saturating_add(buf.len());
+                if self.written > self.limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "coordinator document exceeds size limit",
+                    ));
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = CountingWriter {
+            written: 0,
+            limit: max_bytes,
+        };
+        match serde_json::to_writer_pretty(&mut writer, self) {
+            Ok(()) => Ok(()),
+            Err(_) if writer.written > max_bytes => Err(StoreError::InvalidDocument(
+                "coordinator document exceeds size limit".to_owned(),
+            )),
+            Err(err) => Err(StoreError::Json(err)),
+        }
     }
 
     /// Upserts `receipt` while keeping the bounded receipt history within [`MAX_RETAINED_RECEIPTS`].
@@ -278,7 +348,18 @@ impl CoordinatorStore for FileCoordinatorStore {
         if !self.path.exists() {
             return Ok(CoordinatorDocument::default());
         }
+        let meta = fs::metadata(&self.path)?;
+        if meta.len() > MAX_RUNTIME_BYTES as u64 {
+            return Err(StoreError::InvalidDocument(
+                "coordinator document exceeds size limit".to_owned(),
+            ));
+        }
         let raw = fs::read(&self.path)?;
+        if raw.len() > MAX_RUNTIME_BYTES {
+            return Err(StoreError::InvalidDocument(
+                "coordinator document exceeds size limit".to_owned(),
+            ));
+        }
         let doc: CoordinatorDocument = serde_json::from_slice(&raw)?;
         doc.validate()?;
         Ok(doc)
@@ -291,13 +372,31 @@ impl CoordinatorStore for FileCoordinatorStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let encoded = serde_json::to_vec_pretty(doc)?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
+        if encoded.len() > MAX_RUNTIME_BYTES {
+            return Err(StoreError::InvalidDocument(
+                "coordinator document exceeds size limit".to_owned(),
+            ));
+        }
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        let write_result = (|| -> Result<(), StoreError> {
             let mut file = fs::File::create(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             file.write_all(&encoded)?;
             file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        write_result
     }
 }

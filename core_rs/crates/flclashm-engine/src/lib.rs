@@ -216,6 +216,12 @@ pub trait EngineAdapter: Send + Sync {
     /// Stops the engine data plane and fences any prior asynchronous start.
     async fn stop(&self) -> Result<(), EngineError>;
 
+    /// Stops the engine and releases all resources associated with the previous plan
+    /// (controller, UDP token bridges, and cached config/state) for full data reset.
+    async fn forget(&self) -> Result<(), EngineError> {
+        self.stop().await
+    }
+
     /// Attaches and starts the TUN interface from the given [`TunSource`].
     async fn start_tun(&self, source: TunSource, options: TunOptions) -> Result<(), EngineError>;
 
@@ -315,6 +321,15 @@ pub mod test_support {
             let mut state = self.state.lock().expect("mock engine lock poisoned");
             state.running = false;
             state.tun = None;
+            Ok(())
+        }
+
+        async fn forget(&self) -> Result<(), EngineError> {
+            let mut state = self.state.lock().expect("mock engine lock poisoned");
+            state.running = false;
+            state.applied = None;
+            state.tun = None;
+            state.dns.clear();
             Ok(())
         }
 

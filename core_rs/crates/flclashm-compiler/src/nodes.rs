@@ -793,7 +793,10 @@ fn build_byedpi(
     } else {
         "google.com".to_owned()
     };
-    if has_control_chars(&sni) || sni.contains(['/', '@', ':', ' ', '\\']) {
+    if has_control_chars(&sni)
+        || sni.chars().any(char::is_whitespace)
+        || sni.contains(['/', '@', ':', '\\'])
+    {
         return Err(CompilerError::ValidationFailed(
             "byedpi SNI must be a hostname".to_owned(),
         ));
