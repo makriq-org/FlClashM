@@ -35,13 +35,13 @@ spec/golden/
 
 ### 2. `spec/golden/compile/`
 
-Каждый файл описывает один или несколько кейсов (`cases[]` или одиночный объект) компиляции `compile.Input` → `RuntimePlan`:
+Каждый файл описывает набор кейсов (`cases[]`) компиляции `compile.Input` → `RuntimePlan`:
 
 - `capabilities`: `{ platform, homeDir, profilesDir, selfPackages, installedPackages?, portOffset?, serviceKeyHex? }`
 - `generation`: положительный номер поколения плана
 - `input`: сериализованный `compile.Input` (`version`, `catalogRevision`, `profile` с `text` или `textFile`, `profiles`, `settings`, `authoring`)
 - `expect`:
-  - `ok`: проверка полей `RuntimePlan` (`planVersion`, `generation`, `securityVersion`, `profileId`, `testUrl`, `closeConnectionsOnSelect`, `excludeSsids`, `suspendRules`, `diagnostics`, `diagnosticsCount`, `config`, `patch`, `coreState`, `selectedMap`, `profileAccessControl`, `nodes[]` с проверкой `nodeId`, `type`, `name`, `host`, `portRange`, `udp`, `alwaysOn`, `metadata`, `files[]` — `contains`, `notContains`, `jsonEquals`) + проверка детерминированной повторной компиляции и отсутствия мутации входа.
+  - `ok`: проверка полей `RuntimePlan` (`planVersion`, `generation`, `securityVersion`, `profileId`, `testUrl`, `closeConnectionsOnSelect`, `excludeSsids`, `suspendRules`, `diagnostics`, `selectedMap`, `configChecks`, `patchChecks`, `coreStateChecks`, `proxyChecks`, `groupChecks`, `nodeChecks[]` с проверкой `type`, `name`, `host`, `portRange`, `udp`, `alwaysOn`, `requireAuthMetadata`, `metadataEquals`, `fileChecks[]` — `suffix`, `contains`, `notContains`) + проверка `RestorePlan` round-trip, детерминированной повторной компиляции и отсутствия мутации входа.
   - `error`: проверка негативного кейса (`errorCode`, `messageContains`).
 
 Пути внутри `config` / `patch` / `coreState` задаются JSON Pointer-подобным массивом сегментов `path: ["dns", "nameserver"]` с операторами `equals`, `contains`, `absent`, `keyOrder`, `len`.

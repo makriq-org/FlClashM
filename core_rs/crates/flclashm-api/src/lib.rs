@@ -669,6 +669,26 @@ pub enum ReceiptStatus {
     Interrupted,
 }
 
+impl ReceiptStatus {
+    pub const ALL: [Self; 5] = [
+        Self::Accepted,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Cancelled,
+        Self::Interrupted,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 /// Reference to a chunked transfer blob managed by `blob.*` queries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -999,6 +1019,17 @@ pub struct PlatformEvent {
 pub enum BackendEventKind {
     StateChanged,
     ResyncRequired,
+}
+
+impl BackendEventKind {
+    pub const ALL: [Self; 2] = [Self::StateChanged, Self::ResyncRequired];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StateChanged => "state_changed",
+            Self::ResyncRequired => "resync_required",
+        }
+    }
 }
 
 /// Backend event frame published to subscribers (`service.Event` in Go API v1).
