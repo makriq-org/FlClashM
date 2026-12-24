@@ -1,0 +1,196 @@
+{
+  "schemaVersion": 1,
+  "id": "service_overrides_scripts_and_authoring",
+  "description": "Custom source-less profile, authoring 10 collections snapshot, CAS authoring.replace (idempotent retry + stale conflict), scripts/iconSets authoring.resource.read & export, authoring.evaluate JS, and profile.inspect.",
+  "steps": [
+    {
+      "action": "request",
+      "operationId": "custom-create",
+      "method": "profile.put",
+      "params": {
+        "metadata": {
+          "id": "custom:9007199254740993",
+          "type": "custom",
+          "label": "Custom"
+        }
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded", "profileId": "custom:9007199254740993" }
+    },
+    {
+      "action": "request",
+      "operationId": "auth-snap-1",
+      "method": "authoring.snapshot",
+      "params": {},
+      "captureRevisionAs": "authRev0",
+      "expectOk": {
+        "collectionCount": 10
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "auth-replace-1",
+      "method": "authoring.replace",
+      "params": {
+        "expectedRevisionRef": "authRev0",
+        "collections": {
+          "customProxies": [
+            {
+              "id": 9007199254740993,
+              "definition": {
+                "name": "Local",
+                "type": "socks5",
+                "server": "example.com",
+                "port": 443
+              }
+            }
+          ],
+          "proxyGroups": [
+            {
+              "id": 2,
+              "profileId": "custom:9007199254740993",
+              "name": "Proxy",
+              "type": "select",
+              "proxies": ["Local"]
+            }
+          ],
+          "rules": [
+            {
+              "id": 3,
+              "profileId": "custom:9007199254740993",
+              "ruleAction": "MATCH",
+              "ruleTarget": "Proxy"
+            }
+          ],
+          "scripts": [
+            {
+              "id": 10,
+              "label": "Mutate",
+              "content": "function main(c) { c.rules = ['MATCH,DIRECT']; return c; }"
+            }
+          ],
+          "iconSets": [
+            {
+              "id": 20,
+              "name": "Icons",
+              "icons": "{\"name\":\"Icons\",\"icons\":[]}"
+            }
+          ]
+        }
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "request",
+      "operationId": "auth-replace-1",
+      "method": "authoring.replace",
+      "params": {
+        "expectedRevisionRef": "authRev0",
+        "collections": {
+          "customProxies": [
+            {
+              "id": 9007199254740993,
+              "definition": {
+                "name": "Local",
+                "type": "socks5",
+                "server": "example.com",
+                "port": 443
+              }
+            }
+          ],
+          "proxyGroups": [
+            {
+              "id": 2,
+              "profileId": "custom:9007199254740993",
+              "name": "Proxy",
+              "type": "select",
+              "proxies": ["Local"]
+            }
+          ],
+          "rules": [
+            {
+              "id": 3,
+              "profileId": "custom:9007199254740993",
+              "ruleAction": "MATCH",
+              "ruleTarget": "Proxy"
+            }
+          ],
+          "scripts": [
+            {
+              "id": 10,
+              "label": "Mutate",
+              "content": "function main(c) { c.rules = ['MATCH,DIRECT']; return c; }"
+            }
+          ],
+          "iconSets": [
+            {
+              "id": 20,
+              "name": "Icons",
+              "icons": "{\"name\":\"Icons\",\"icons\":[]}"
+            }
+          ]
+        }
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "request",
+      "operationId": "auth-replace-stale",
+      "method": "authoring.replace",
+      "params": {
+        "expectedRevisionRef": "authRev0",
+        "collections": {}
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "failed", "errorCode": "conflict" }
+    },
+    {
+      "action": "request",
+      "operationId": "auth-eval-js",
+      "method": "authoring.evaluate",
+      "params": {
+        "script": "function main(c) { c.rules = ['MATCH,DIRECT']; return c; }",
+        "config": { "rules": ["MATCH,REJECT"] }
+      },
+      "expectOk": {
+        "pathEquals": {
+          "config.rules": ["MATCH,DIRECT"]
+        }
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "auth-read-script",
+      "method": "authoring.resource.read",
+      "params": { "collection": "scripts", "id": 10 },
+      "expectOk": {
+        "fieldEquals": {
+          "contentBase64": "ZnVuY3Rpb24gbWFpbihjKSB7IGMucnVsZXMgPSBbJ01BVENILERJUkVDVCddOyByZXR1cm4gYzsgfQ==",
+          "size": 58
+        }
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "auth-export-icons",
+      "method": "authoring.resource.export",
+      "params": { "collection": "iconSets", "id": 20, "asText": true },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded", "hasBlob": true }
+    },
+    {
+      "action": "request",
+      "operationId": "inspect-custom",
+      "method": "profile.inspect",
+      "params": { "profileId": "custom:9007199254740993" },
+      "expectOk": {
+        "pathEquals": {
+          "base.proxies": 1,
+          "base.rules": 1
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,208 @@
+{
+  "schemaVersion": 1,
+  "id": "coordinator_node_demand_and_reconcile",
+  "description": "Pure ComputeNodeDemand routing-graph demand vectors (selector hidden branches, url-test all members, fallback sequential cascade, starting/backoff, user-pinned fallback, nested url-test, dialer-proxy, direct/global/rule modes, load-balance) plus ReconcileNodes cascade.",
+  "kind": "node_demand",
+  "vectors": [
+    {
+      "name": "unselected_url_test_keeps_heavy_nodes_asleep",
+      "graph": {
+        "mode": "rule",
+        "roots": ["Main"],
+        "groups": {
+          "Main": { "type": "selector", "members": ["VLESS", "Whitelist"], "now": "VLESS" },
+          "Whitelist": {
+            "type": "url-test",
+            "members": ["Qwdtt", "Olc"],
+            "testUrl": "https://example.com/204",
+            "alive": { "Qwdtt": false, "Olc": false }
+          }
+        }
+      },
+      "heavy": { "Qwdtt": {}, "Olc": {} },
+      "fallbackAuto": true,
+      "expectDemand": {}
+    },
+    {
+      "name": "selected_url_test_demands_all_members_with_probe",
+      "graph": {
+        "mode": "rule",
+        "roots": ["Main"],
+        "groups": {
+          "Main": { "type": "selector", "members": ["VLESS", "Whitelist"], "now": "Whitelist" },
+          "Whitelist": {
+            "type": "url-test",
+            "members": ["Qwdtt", "Olc"],
+            "testUrl": "https://example.com/204",
+            "alive": { "Qwdtt": false, "Olc": false }
+          }
+        }
+      },
+      "heavy": { "Qwdtt": {}, "Olc": {} },
+      "fallbackAuto": true,
+      "expectDemand": {
+        "Qwdtt": { "needed": true, "explicit": true, "probes": [{ "proxy": "Qwdtt", "testUrl": "https://example.com/204" }] },
+        "Olc": { "needed": true, "explicit": true, "probes": [{ "proxy": "Olc", "testUrl": "https://example.com/204" }] }
+      }
+    },
+    {
+      "name": "fallback_primary_alive_keeps_backups_asleep",
+      "graph": {
+        "mode": "rule",
+        "roots": ["Auto"],
+        "groups": {
+          "Auto": {
+            "type": "fallback",
+            "members": ["VLESS", "Qwdtt", "Olc"],
+            "testUrl": "https://cp.cloudflare.com/generate_204",
+            "expectedStatus": "204",
+            "alive": { "VLESS": true, "Qwdtt": false, "Olc": false }
+          }
+        }
+      },
+      "heavy": { "Qwdtt": {}, "Olc": {} },
+      "fallbackAuto": true,
+      "expectDemand": {}
+    },
+    {
+      "name": "fallback_primary_dead_wakes_only_first_heavy_node",
+      "graph": {
+        "mode": "rule",
+        "roots": ["Auto"],
+        "groups": {
+          "Auto": {
+            "type": "fallback",
+            "members": ["VLESS", "Qwdtt", "Olc"],
+            "testUrl": "https://cp.cloudflare.com/generate_204",
+            "expectedStatus": "204",
+            "alive": { "VLESS": false, "Qwdtt": false, "Olc": false }
+          }
+        }
+      },
+      "heavy": { "Qwdtt": {}, "Olc": {} },
+      "fallbackAuto": true,
+      "expectDemand": {
+        "Qwdtt": {
+          "needed": true,
+          "explicit": false,
+          "probes": [{ "proxy": "Qwdtt", "testUrl": "https://cp.cloudflare.com/generate_204", "expectedStatus": "204" }]
+        }
+      }
+    },
+    {
+      "name": "fallback_first_in_backoff_cascades_to_second_heavy_node",
+      "graph": {
+        "mode": "rule",
+        "roots": ["Auto"],
+        "groups": {
+          "Auto": {
+            "type": "fallback",
+            "members": ["VLESS", "Qwdtt", "Olc"],
+            "testUrl": "https://cp.cloudflare.com/generate_204",
+            "alive": { "VLESS": false, "Qwdtt": false, "Olc": false }
+          }
+        }
+      },
+      "heavy": { "Qwdtt": { "inBackoff": true }, "Olc": {} },
+      "fallbackAuto": true,
+      "expectDemand": {
+        "Olc": {
+          "needed": true,
+          "explicit": false,
+          "probes": [{ "proxy": "Olc", "testUrl": "https://cp.cloudflare.com/generate_204" }]
+        }
+      }
+    },
+    {
+      "name": "user_pinned_fallback_member_wakes_explicitly_with_pin",
+      "graph": {
+        "mode": "rule",
+        "roots": ["Auto"],
+        "groups": {
+          "Auto": {
+            "type": "fallback",
+            "members": ["VLESS", "Qwdtt", "Olc"],
+            "testUrl": "https://cp.cloudflare.com/generate_204",
+            "alive": { "VLESS": true, "Qwdtt": false, "Olc": false }
+          }
+        }
+      },
+      "selectedMap": { "Auto": "Olc" },
+      "heavy": { "Qwdtt": {}, "Olc": {} },
+      "fallbackAuto": false,
+      "expectDemand": {
+        "Olc": {
+          "needed": true,
+          "explicit": true,
+          "probes": [{ "proxy": "Olc", "testUrl": "https://cp.cloudflare.com/generate_204" }],
+          "pins": { "Auto": "Olc" }
+        }
+      }
+    },
+    {
+      "name": "dialer_proxy_chain_demands_underlying_heavy_node",
+      "graph": {
+        "mode": "rule",
+        "roots": ["Main"],
+        "groups": {
+          "Main": { "type": "selector", "members": ["DirectVLESS", "ChainedVLESS"], "now": "ChainedVLESS" }
+        },
+        "dialerProxies": { "ChainedVLESS": "Qwdtt" }
+      },
+      "heavy": { "Qwdtt": {} },
+      "fallbackAuto": true,
+      "expectDemand": {
+        "Qwdtt": { "needed": true, "explicit": true }
+      }
+    },
+    {
+      "name": "direct_mode_demands_nothing_while_global_follows_global_group",
+      "graph": {
+        "mode": "direct",
+        "roots": ["Qwdtt"],
+        "groups": {
+          "GLOBAL": { "type": "selector", "members": ["DIRECT", "Qwdtt"], "now": "Qwdtt" }
+        }
+      },
+      "heavy": { "Qwdtt": {} },
+      "fallbackAuto": true,
+      "expectDemand": {}
+    },
+    {
+      "name": "global_mode_follows_global_selector",
+      "graph": {
+        "mode": "global",
+        "roots": ["Qwdtt"],
+        "groups": {
+          "GLOBAL": { "type": "selector", "members": ["DIRECT", "Qwdtt"], "now": "Qwdtt" }
+        }
+      },
+      "heavy": { "Qwdtt": {} },
+      "fallbackAuto": true,
+      "expectDemand": {
+        "Qwdtt": { "needed": true, "explicit": true }
+      }
+    },
+    {
+      "name": "load_balance_demands_all_members",
+      "graph": {
+        "mode": "rule",
+        "roots": ["LB"],
+        "groups": {
+          "LB": {
+            "type": "load-balance",
+            "members": ["Qwdtt", "Olc"],
+            "testUrl": "https://lb.example/204",
+            "alive": { "Qwdtt": false, "Olc": false }
+          }
+        }
+      },
+      "heavy": { "Qwdtt": {}, "Olc": {} },
+      "fallbackAuto": true,
+      "expectDemand": {
+        "Qwdtt": { "needed": true, "explicit": false, "probes": [{ "proxy": "Qwdtt", "testUrl": "https://lb.example/204" }] },
+        "Olc": { "needed": true, "explicit": false, "probes": [{ "proxy": "Olc", "testUrl": "https://lb.example/204" }] }
+      }
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_errors_and_validation",
+  "description": "Negative compilation cases with exact stable errorCode (profile_invalid) across input validation, YAML errors, app-isolation, proxy chains, and all 6 external transports.",
+  "cases": [
+    {
+      "name": "unsupported_input_version",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 2, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "unsupported preparation input version" } }
+    },
+    {
+      "name": "missing_profile_source_non_custom",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "p1", "sourceMissing": true, "text": "", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "profile source is unavailable" } }
+    },
+    {
+      "name": "invalid_profile_id_path_traversal",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "../escape", "text": "rules: ['MATCH,DIRECT']", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "invalid profile id" } }
+    },
+    {
+      "name": "malformed_yaml_duplicate_key",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "dup", "text": "a: 1\na: 2\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "duplicate" } }
+    },
+    {
+      "name": "malformed_yaml_anchor_cycle",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "cycle", "text": "a: &a [*a]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "alias" } }
+    },
+    {
+      "name": "invalid_android_app_isolation",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "bad-iso", "text": "tun: {app-isolation: unknown}\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "tun.app-isolation" } }
+    },
+    {
+      "name": "proxy_chain_missing_hop",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": {
+        "version": 1,
+        "profile": { "id": "p", "text": "proxies: [{name: Entry, type: socks5, server: entry.test, port: 1080}]\nrules: ['MATCH,DIRECT']\n", "metadata": { "extendType": "standard" } },
+        "settings": {},
+        "authoring": { "proxyChains": [{ "id": 1, "profileId": "p", "name": "Broken", "hops": ["Entry", "Ghost"] }] }
+      },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "missing" } }
+    },
+    {
+      "name": "proxy_chain_existing_dialer_proxy",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": {
+        "version": 1,
+        "profile": { "id": "p", "text": "proxies: [{name: Entry, type: socks5, server: entry.test, port: 1080}, {name: Exit, type: socks5, server: exit.test, port: 1080, dialer-proxy: Entry}]\nrules: ['MATCH,DIRECT']\n", "metadata": { "extendType": "standard" } },
+        "settings": {},
+        "authoring": { "proxyChains": [{ "id": 1, "profileId": "p", "name": "Two", "hops": ["Entry", "Exit"] }] }
+      },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "dialer-proxy" } }
+    },
+    {
+      "name": "naiveproxy_forbids_udp",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "n-udp", "text": "proxies: [{name: N, type: naiveproxy, server: example.com, port: 443, username: u, password: p, udp: true}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "UDP" } }
+    },
+    {
+      "name": "byedpi_forbids_manual_strategy_with_strategies",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "b-mix", "text": "proxies: [{name: B, type: byedpi, strategy: '-d1', strategies: ['-d2']}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "manual strategy cannot be combined" } }
+    },
+    {
+      "name": "byedpi_forbids_sni_placeholder_in_manual",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "b-sni", "text": "proxies: [{name: B, type: byedpi, strategy: '-n {sni} -d1'}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "{sni}" } }
+    },
+    {
+      "name": "olcrtc_vkcalls_rejects_provider_token",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "o-vk", "text": "proxies: [{name: VK, type: olcrtc, provider: vkcalls, room: 'https://vk.ru/call/join/example', provider-token: tok, encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "provider-token" } }
+    },
+    {
+      "name": "olcrtc_max_requires_provider_token",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "o-max", "text": "proxies: [{name: Max, type: olcrtc, provider: max, room: 'https://max.ru/joincall/example', encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "provider-token" } }
+    },
+    {
+      "name": "stormdns_forbids_socks5_auth",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "s-auth", "text": "proxies: [{name: S, type: stormdns, domains: [example.com], encryption: chacha20, encryption-key: k, socks5-auth: false}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "socks5-auth" } }
+    },
+    {
+      "name": "qwdtt_rejects_workers_not_multiple_of_9",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "q-workers", "text": "proxies: [{name: Qw, type: qwdtt, server: vpn.example.com, port: 56003, password: secret, workers: 28}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "9" } }
+    },
+    {
+      "name": "soar_rejects_short_pubkey",
+      "capabilities": { "platform": "android", "homeDir": "/home/test", "profilesDir": "/home/test/profiles", "selfPackages": ["com.makriq.flclash"] },
+      "generation": 1,
+      "input": { "version": 1, "profile": { "id": "soar-key", "text": "proxies: [{name: Soar, type: soar, zone: t.example.com, pubkey: 'c2hvcnQ='}]\n", "metadata": {} }, "settings": {} },
+      "expect": { "error": { "errorCode": "profile_invalid", "messageContains": "Ed25519" } }
+    }
+  ]
+}

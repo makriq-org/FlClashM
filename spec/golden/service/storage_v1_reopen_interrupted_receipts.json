@@ -1,0 +1,169 @@
+{
+  "schemaVersion": 1,
+  "id": "service_storage_v1_reopen_interrupted_receipts",
+  "description": "Opening an existing StorageVersion=1 directory (profiles.json, application-v1.json, backend-v1.json) hydrates accepted/pending receipts into interrupted status while preserving catalog profiles, applied generation, and subscription notices.",
+  "seed": {
+    "profilesJson": {
+      "version": 1,
+      "revision": 3,
+      "migrated": true,
+      "settings": {
+        "currentProfileId": "p1",
+        "patchClashConfig": {
+          "mode": "rule"
+        }
+      },
+      "profiles": [
+        {
+          "metadata": {
+            "id": "p1",
+            "label": "Seeded Profile"
+          },
+          "revision": 3,
+          "digest": "d8eb6788c0f69f155898b9dfdcd2fbc534379c16a7c72b9a937c4946a56d4664"
+        }
+      ]
+    },
+    "sources": {
+      "d8eb6788c0f69f155898b9dfdcd2fbc534379c16a7c72b9a937c4946a56d4664": "rules: ['MATCH,DIRECT']\n"
+    },
+    "applicationV1Json": {
+      "noticesMigrated": true,
+      "subscriptionNotices": {
+        "subscription_notified_p1_3d": 1765300000
+      },
+      "version": 1,
+      "bootstrapComplete": true,
+      "legacyResume": false,
+      "legacyTimeZone": "UTC",
+      "legacyUtcOffset": 0,
+      "receipts": [
+        {
+          "operationId": "app-inflight-1",
+          "fingerprint": "fp-app-1",
+          "method": "settings.patch",
+          "status": "accepted"
+        }
+      ]
+    },
+    "backendV1Json": {
+      "version": 1,
+      "generation": 2,
+      "sequence": 9,
+      "desired": {
+        "running": true,
+        "input": {
+          "version": 1,
+          "settings": {}
+        }
+      },
+      "applied": {
+        "plan": {
+          "version": 1,
+          "generation": 2,
+          "digest": "f2210f1ec5c75a13bbd122376685fc45be06debc9e4fe5330a65224f16863ef3",
+          "payload": {
+            "profileId": "p1"
+          }
+        },
+        "input": {
+          "version": 1,
+          "settings": {}
+        },
+        "running": true,
+        "nodes": {
+          "byedpi-1": {
+            "awake": true
+          }
+        }
+      },
+      "pending": {
+        "fingerprint": "fp-rt-pending",
+        "operationId": "rt-pending-1",
+        "method": "connect",
+        "generation": 2
+      },
+      "receipts": [
+        {
+          "operationId": "rt-accepted-1",
+          "fingerprint": "fp-rt-acc",
+          "method": "apply",
+          "status": "accepted",
+          "generation": 2
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "catalogRevision": 3,
+        "profileIds": ["p1"],
+        "appliedGeneration": 2,
+        "appliedRunning": true,
+        "desiredRunning": true
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "q-app-int",
+      "method": "operation.get",
+      "params": {
+        "operationId": "app-inflight-1"
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "app-inflight-1",
+          "status": "interrupted"
+        },
+        "errorContains": "interrupted"
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "q-rt-pending",
+      "method": "operation.get",
+      "params": {
+        "operationId": "rt-pending-1"
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "rt-pending-1",
+          "status": "interrupted"
+        },
+        "errorContains": "interrupted"
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "q-rt-accepted",
+      "method": "operation.get",
+      "params": {
+        "operationId": "rt-accepted-1"
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "rt-accepted-1",
+          "status": "interrupted"
+        },
+        "errorContains": "interrupted"
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "q-profile-get",
+      "method": "profile.get",
+      "params": {
+        "profileId": "p1"
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "source": "rules: ['MATCH,DIRECT']\n",
+          "revision": 3,
+          "digest": "d8eb6788c0f69f155898b9dfdcd2fbc534379c16a7c72b9a937c4946a56d4664"
+        }
+      }
+    }
+  ]
+}

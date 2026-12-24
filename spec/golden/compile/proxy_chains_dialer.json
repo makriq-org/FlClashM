@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_proxy_chains_dialer",
+  "description": "Authored proxy chains: 2-hop/3-hop exit cloning with dialer-proxy, hidden middle group, group/selector exit types, include-all pinning, GLOBAL exclusion of clones, collision suffixing, rule/match targets, and disabled chain no-op.",
+  "cases": [
+    {
+      "name": "two_three_group_and_select_exit_chains",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 7,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p",
+          "text": "proxies:\n  - {name: Entry, type: socks5, server: entry.test, port: 1080}\n  - {name: Middle, type: socks5, server: middle.test, port: 1080}\n  - {name: Exit, type: socks5, server: exit.test, port: 1080}\nproxy-groups:\n  - {name: Auto, type: url-test, proxies: [Exit], url: 'http://test'}\n  - {name: All, type: select, include-all: true, proxies: [Auto]}\nrules: ['DOMAIN,keep.test,DIRECT', 'MATCH,All']\n",
+          "metadata": {
+            "extendType": "standard"
+          }
+        },
+        "settings": {},
+        "authoring": {
+          "proxyChains": [
+            { "id": 1, "profileId": "p", "name": "Two", "enabled": true, "hops": ["Entry", "Exit"] },
+            { "id": 2, "profileId": "p", "name": "Three", "hops": ["Entry", "Auto", "Exit"] },
+            { "id": 3, "profileId": "p", "name": "GroupExit", "hops": ["Entry", "Exit", "Auto"] },
+            { "id": 4, "profileId": "p", "name": "SelectExit", "hops": ["Entry", "Exit", "All"] }
+          ]
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 7,
+          "securityVersion": 4,
+          "profileId": "p",
+          "configChecks": [
+            { "path": ["rules"], "equals": ["DOMAIN,keep.test,DIRECT", "MATCH,All"] }
+          ],
+          "proxyChecks": [
+            { "name": "Exit · Two", "fieldEquals": { "dialer-proxy": "Entry", "server": "exit.test" } },
+            { "name": "Exit · Three 1", "fieldEquals": { "dialer-proxy": "Entry" } },
+            { "name": "Exit · Three", "fieldEquals": { "dialer-proxy": "Three · 1" } },
+            { "name": "Exit · GroupExit", "fieldEquals": { "dialer-proxy": "Exit · GroupExit 1" } }
+          ],
+          "groupChecks": [
+            { "name": "Two", "fieldEquals": { "type": "select", "proxies": ["Exit · Two"] } },
+            { "name": "Three · 1", "fieldEquals": { "hidden": true, "type": "url-test", "proxies": ["Exit · Three 1"] } },
+            { "name": "GroupExit", "fieldEquals": { "type": "url-test", "url": "http://test" }, "absentFields": ["default-selected"] },
+            { "name": "SelectExit", "fieldEquals": { "type": "select", "default-selected": "Exit · SelectExit" } },
+            { "name": "All", "fieldEquals": { "proxies": ["Auto", "Entry", "Exit", "Middle"] }, "absentFields": ["include-all", "include-all-proxies"] },
+            { "name": "GLOBAL", "fieldEquals": { "proxies": ["DIRECT", "REJECT", "Entry", "Middle", "Exit", "Auto", "All", "Two", "Three", "GroupExit", "SelectExit"] } }
+          ]
+        }
+      }
+    },
+    {
+      "name": "chain_as_rule_and_match_target",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 8,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p",
+          "text": "proxies:\n  - {name: Entry, type: socks5, server: entry.test, port: 1080}\n  - {name: Exit, type: socks5, server: exit.test, port: 1080}\nrules: ['MATCH,REJECT']\n",
+          "metadata": {
+            "extendType": "standard",
+            "matchTarget": "Two"
+          }
+        },
+        "settings": {},
+        "authoring": {
+          "proxyChains": [
+            { "id": 1, "profileId": "p", "name": "Two", "enabled": true, "hops": ["Entry", "Exit"] }
+          ],
+          "rules": [
+            { "id": 9, "profileId": "p", "ruleAction": "DOMAIN", "content": "chain.test", "ruleTarget": "Two" }
+          ]
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 8,
+          "securityVersion": 4,
+          "profileId": "p",
+          "configChecks": [
+            { "path": ["rules"], "equals": ["DOMAIN,chain.test,Two", "MATCH,Two"] }
+          ],
+          "groupChecks": [
+            { "name": "Two", "fieldEquals": { "type": "select", "proxies": ["Exit · Two"] } }
+          ]
+        }
+      }
+    },
+    {
+      "name": "disabled_chain_leaves_config_untouched",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 9,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p",
+          "text": "proxies:\n  - {name: Entry, type: socks5, server: entry.test, port: 1080}\n  - {name: Exit, type: socks5, server: exit.test, port: 1080}\nproxy-groups:\n  - {name: All, type: select, include-all: true}\nrules: ['MATCH,All']\n",
+          "metadata": {
+            "extendType": "standard"
+          }
+        },
+        "settings": {},
+        "authoring": {
+          "proxyChains": [
+            { "id": 1, "profileId": "p", "name": "Two", "enabled": false, "hops": ["Entry", "Exit"] }
+          ]
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 9,
+          "securityVersion": 4,
+          "profileId": "p",
+          "configChecks": [
+            { "path": ["proxy-groups"], "len": 1 }
+          ],
+          "groupChecks": [
+            { "name": "All", "fieldEquals": { "include-all": true } }
+          ]
+        }
+      }
+    }
+  ]
+}

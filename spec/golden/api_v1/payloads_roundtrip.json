@@ -1,0 +1,276 @@
+{
+  "schemaVersion": 1,
+  "id": "api_v1_payloads_roundtrip",
+  "description": "Lossless wire-format golden payloads for every core API v1 DTO, including receipts across all 5 statuses, snapshots, presentation, backend/platform events, and Go-null compatibility edge cases.",
+  "capabilities": {
+    "apiVersion": 1,
+    "storageVersion": 1,
+    "platform": "android",
+    "transports": [
+      "naiveproxy",
+      "olcrtc",
+      "byedpi",
+      "stormdns",
+      "qwdtt",
+      "soar"
+    ]
+  },
+  "snapshot": {
+    "apiVersion": 1,
+    "seq": 12,
+    "runtime": {
+      "instanceId": "inst-golden-1",
+      "apiVersion": 1,
+      "seq": 12,
+      "nodes": [
+        {
+          "nodeId": "byedpi-0123456789abcdef0123456789abcdef",
+          "name": "ByeDPI",
+          "type": "byedpi",
+          "state": "running",
+          "awake": true,
+          "strategyVerified": true
+        }
+      ],
+      "nodesGeneration": 2,
+      "generation": 4,
+      "appliedGeneration": 4,
+      "desiredRunning": true,
+      "appliedRunning": true,
+      "networkSsid": "HomeWiFi",
+      "networkTransport": "wifi",
+      "observed": {
+        "state": "running"
+      },
+      "operationId": "op-connect-4",
+      "startedAt": 1765300000
+    },
+    "catalog": {
+      "version": 1,
+      "revision": 7,
+      "migrated": true,
+      "settings": {
+        "currentProfileId": "p1",
+        "patchClashConfig": {
+          "mode": "rule"
+        }
+      },
+      "profiles": [
+        {
+          "metadata": {
+            "id": "p1",
+            "label": "Main"
+          },
+          "revision": 7,
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    }
+  },
+  "presentation": {
+    "requiresVpn": true,
+    "hasActiveProfile": true,
+    "mode": "rule",
+    "globalModeEnabled": false,
+    "notificationTitle": "Main / Auto",
+    "appliedGeneration": 4,
+    "themeMode": "dark",
+    "pureBlack": true,
+    "runtime": {
+      "instanceId": "inst-golden-1",
+      "apiVersion": 1,
+      "seq": 12,
+      "generation": 4,
+      "appliedGeneration": 4,
+      "desiredRunning": true,
+      "appliedRunning": true,
+      "observed": {
+        "state": "running"
+      },
+      "startedAt": 1765300000
+    }
+  },
+  "receipts": {
+    "accepted": {
+      "operationId": "op-acc",
+      "method": "runtime.start",
+      "status": "accepted",
+      "generation": 3
+    },
+    "succeeded": {
+      "operationId": "op-ok",
+      "fingerprint": "fp-1",
+      "method": "backup.export",
+      "status": "succeeded",
+      "revision": 5,
+      "profileId": "p1",
+      "runtimeOperationId": "rt-op-5",
+      "blob": {
+        "token": "blob-abc",
+        "size": 4096
+      }
+    },
+    "failed": {
+      "operationId": "op-fail",
+      "method": "subscription.refresh",
+      "status": "failed",
+      "error": "HTTP 403",
+      "errorCode": "subscription_http_error",
+      "errorDetails": {
+        "status": 403
+      }
+    },
+    "cancelledSuperseded": {
+      "operationId": "op-sup",
+      "method": "apply",
+      "status": "cancelled",
+      "generation": 2,
+      "error": "operation superseded",
+      "errorCode": "superseded"
+    },
+    "interrupted": {
+      "operationId": "op-int",
+      "fingerprint": "fp-int",
+      "method": "settings.patch",
+      "status": "interrupted",
+      "error": "operation interrupted before acknowledgement"
+    }
+  },
+  "backendEvents": {
+    "stateChanged": {
+      "apiVersion": 1,
+      "seq": 15,
+      "runtime": {
+        "instanceId": "inst-golden-1",
+        "apiVersion": 1,
+        "seq": 15,
+        "generation": 5,
+        "appliedGeneration": 5,
+        "desiredRunning": false,
+        "appliedRunning": false,
+        "observed": {
+          "state": "stopped"
+        }
+      },
+      "catalogRevision": 8
+    },
+    "resyncRequired": {
+      "apiVersion": 1,
+      "seq": 16,
+      "runtime": {
+        "instanceId": "inst-golden-1",
+        "apiVersion": 1,
+        "seq": 16,
+        "generation": 5,
+        "appliedGeneration": 5,
+        "desiredRunning": false,
+        "appliedRunning": false,
+        "observed": {
+          "state": "stopped"
+        }
+      },
+      "catalogRevision": 8,
+      "resyncRequired": true
+    }
+  },
+  "platformEvents": [
+    {
+      "seq": 1,
+      "kind": "network",
+      "dns": ["1.1.1.1", "8.8.8.8"],
+      "scope": "wifi:home",
+      "ssid": "HomeWiFi",
+      "transport": "wifi",
+      "networkHandle": 42,
+      "available": true,
+      "validated": true,
+      "screenOn": true,
+      "dozing": false
+    },
+    {
+      "seq": 2,
+      "kind": "screen",
+      "available": true,
+      "validated": true,
+      "screenOn": false,
+      "dozing": true
+    },
+    {
+      "seq": 3,
+      "kind": "service",
+      "available": true,
+      "validated": true,
+      "screenOn": true,
+      "dozing": false
+    },
+    {
+      "seq": 4,
+      "kind": "revoked",
+      "available": true,
+      "validated": true,
+      "screenOn": true,
+      "dozing": false
+    }
+  ],
+  "goNullCompat": {
+    "catalogWithNulls": {
+      "revision": 3,
+      "settings": null,
+      "profiles": null
+    },
+    "platformEventWithNullDnsAndZeroHandle": {
+      "seq": 9,
+      "kind": "network",
+      "dns": null,
+      "networkHandle": 0,
+      "available": true,
+      "validated": false,
+      "screenOn": true,
+      "dozing": false
+    }
+  },
+  "profileGet": {
+    "metadata": {
+      "id": "p1",
+      "label": "Main"
+    },
+    "source": "rules: ['MATCH,DIRECT']\n",
+    "revision": 4,
+    "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "providerInspect": [
+    {
+      "format": "text",
+      "size": 256,
+      "editable": true
+    },
+    {
+      "format": "mrs",
+      "size": 1024,
+      "editable": false
+    },
+    {
+      "format": "binary",
+      "size": 512,
+      "editable": false
+    }
+  ],
+  "linkSession": {
+    "sessionId": "sess-1",
+    "url": "http://192.168.1.20:43210/send/token",
+    "link": "https://example.com/sub",
+    "expiresAt": "2026-12-09T19:00:00Z"
+  },
+  "ipQuality": {
+    "quality": {
+      "ip": "8.8.8.8",
+      "org": "AS15169 Google LLC",
+      "type": "hosting"
+    },
+    "checkedAt": "2026-11-01T00:00:00Z"
+  },
+  "engineCommand": {
+    "method": "dns.clear",
+    "params": {}
+  }
+}

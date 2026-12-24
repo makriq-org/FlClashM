@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "id": "coordinator_lifecycle_apply_start_stop_restart_recover",
+  "description": "Sequential coordinator lifecycle: apply while stopped, start, restart, process reopen (new instanceId, observed=unknown), recover to running, stop, and recover while stopped (never resurrects).",
+  "kind": "state_machine",
+  "steps": [
+    {
+      "action": "submitAndAwait",
+      "operationId": "op-apply-1",
+      "method": "apply",
+      "input": { "profile": "one" },
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": false,
+        "appliedRunning": false,
+        "observedState": "stopped",
+        "appliedGenerationGt": 0
+      }
+    },
+    {
+      "action": "submitAndAwait",
+      "operationId": "op-start-1",
+      "method": "start",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": true,
+        "appliedRunning": true,
+        "observedState": "running",
+        "startedAtGt": 0
+      }
+    },
+    {
+      "action": "submitAndAwait",
+      "operationId": "op-restart-1",
+      "method": "restart",
+      "input": { "profile": "two" },
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": true,
+        "appliedRunning": true,
+        "observedState": "running"
+      }
+    },
+    {
+      "action": "assertAppliedPayload",
+      "equals": { "profile": "two" }
+    },
+    {
+      "action": "reopen",
+      "expectNewInstanceId": true
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": true,
+        "observedState": "unknown"
+      }
+    },
+    {
+      "action": "submitAndAwait",
+      "operationId": "op-recover-1",
+      "method": "recover",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": true,
+        "appliedRunning": true,
+        "observedState": "running"
+      }
+    },
+    {
+      "action": "submitAndAwait",
+      "operationId": "op-stop-1",
+      "method": "stop",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": false,
+        "appliedRunning": false,
+        "observedState": "stopped"
+      }
+    },
+    {
+      "action": "submitAndAwait",
+      "operationId": "op-recover-stopped",
+      "method": "recover",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": false,
+        "appliedRunning": false,
+        "observedState": "stopped"
+      }
+    }
+  ]
+}

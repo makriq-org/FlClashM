@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_js_override_script",
+  "description": "JavaScript profile override script executes async main(config), mutates rules/proxy-providers, and takes precedence over overrideData rules.",
+  "cases": [
+    {
+      "name": "js_script_is_authoritative_over_override_data",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 7,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-js",
+          "text": "rules: ['DOMAIN,orig.test,DIRECT', 'MATCH,DIRECT']\n",
+          "metadata": {
+            "overrideData": {
+              "enable": true,
+              "rule": {
+                "type": "added",
+                "addedRules": [
+                  { "value": "DOMAIN,ignored.test,REJECT" }
+                ]
+              }
+            }
+          }
+        },
+        "settings": {
+          "scriptProps": {
+            "currentId": "js-1",
+            "scripts": [
+              {
+                "id": "js-1",
+                "content": "async function main(config) { config.rules = ['DOMAIN,from-script.test,DIRECT', 'MATCH,DIRECT']; delete config['proxy-providers']; return config; }"
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 7,
+          "securityVersion": 4,
+          "profileId": "p-js",
+          "configChecks": [
+            { "path": ["rules"], "equals": ["DOMAIN,from-script.test,DIRECT", "MATCH,DIRECT"] },
+            { "path": ["proxy-providers"], "absent": true }
+          ]
+        }
+      }
+    }
+  ]
+}

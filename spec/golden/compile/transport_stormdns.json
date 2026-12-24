@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_transport_stormdns",
+  "description": "StormDNS external transport compilation: domain normalization/length sorting, chacha20 encryption code, bulk preset, verified startup mode, builtin:ru + system resolver deduplication, and cache fingerprint metadata.",
+  "cases": [
+    {
+      "name": "stormdns_bulk_verified_with_builtin_resolvers",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "serviceKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      },
+      "generation": 1,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-storm",
+          "text": "proxies:\n  - {name: Storm, type: stormdns, domains: ['V.EXAMPLE.COM.', 'example.com'], encryption: chacha20, encryption-key: secretkey, preset: bulk, startup-mode: verified, resolvers: ['system', '77.88.8.8:5353', 'builtin:ru']}\nrules: ['MATCH,Storm']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 1,
+          "securityVersion": 4,
+          "profileId": "p-storm",
+          "nodeChecks": [
+            {
+              "type": "stormdns",
+              "name": "Storm",
+              "host": "127.0.0.1",
+              "portRange": [36200, 36455],
+              "udp": false,
+              "alwaysOn": false,
+              "requireAuthMetadata": true,
+              "metadataEquals": {
+                "depends-on-system-dns": "true"
+              },
+              "fileChecks": [
+                {
+                  "suffix": "client_config.toml",
+                  "contains": [
+                    "PROTOCOL_TYPE = \"SOCKS5\"",
+                    "SOCKS5_AUTH = true",
+                    "DOMAINS = [\"v.example.com\", \"example.com\"]",
+                    "DATA_ENCRYPTION_METHOD = 2",
+                    "UPLOAD_COMPRESSION_TYPE = 1",
+                    "LOG_BASED_MTU_VERIFY = true"
+                  ]
+                },
+                {
+                  "suffix": "client_resolvers.template",
+                  "contains": [
+                    "# @flclashm:system-dns",
+                    "77.88.8.8:5353",
+                    "77.88.8.1"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

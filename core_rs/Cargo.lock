@@ -125,6 +125,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "flclashm-golden"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "flclashm-api",
+ "flclashm-compiler",
+ "flclashm-coordinator",
+ "flclashm-engine",
+ "flclashm-platform",
+ "flclashm-service",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "flclashm-platform"
 version = "0.1.0"
 dependencies = [

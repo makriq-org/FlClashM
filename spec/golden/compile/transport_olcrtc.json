@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_transport_olcrtc",
+  "description": "OlcRTC external transport compilation: provider default transports (jitsi->datachannel, vkcalls->vp8channel, max with provider-token), system DNS placeholder, and always-on flag.",
+  "cases": [
+    {
+      "name": "olcrtc_jitsi_default_datachannel_system_dns",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "serviceKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      },
+      "generation": 1,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-olcrtc-jitsi",
+          "text": "proxies:\n  - {name: Olc, type: olcrtc, provider: jitsi, room: 'https://meet.example.org/room', encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}\nrules: ['MATCH,Olc']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 1,
+          "securityVersion": 4,
+          "profileId": "p-olcrtc-jitsi",
+          "nodeChecks": [
+            {
+              "type": "olcrtc",
+              "name": "Olc",
+              "host": "127.0.0.1",
+              "portRange": [35900, 36155],
+              "udp": false,
+              "alwaysOn": false,
+              "requireAuthMetadata": true,
+              "metadataEquals": {
+                "display-provider": "jitsi",
+                "display-transport": "datachannel",
+                "depends-on-system-dns": "true"
+              },
+              "fileChecks": [
+                {
+                  "suffix": "config.yaml",
+                  "contains": [
+                    "\"mode\":\"cnc\"",
+                    "\"provider\":\"jitsi\"",
+                    "\"transport\":\"datachannel\"",
+                    "@flclashm-system-dns@"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "olcrtc_vkcalls_default_vp8channel_and_custom_dns",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "serviceKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      },
+      "generation": 2,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-olcrtc-vk",
+          "text": "proxies:\n  - {name: OlcVK, type: olcrtc, provider: vkcalls, room: 'https://vk.ru/call/join/example', encryption-key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', dns-server: '1.1.1.1', always-on: true, transport-options: {fps: 25, batch-size: 32}}\nrules: ['MATCH,OlcVK']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 2,
+          "securityVersion": 4,
+          "profileId": "p-olcrtc-vk",
+          "nodeChecks": [
+            {
+              "type": "olcrtc",
+              "name": "OlcVK",
+              "host": "127.0.0.1",
+              "portRange": [35900, 36155],
+              "udp": false,
+              "alwaysOn": true,
+              "requireAuthMetadata": true,
+              "metadataEquals": {
+                "display-provider": "vkcalls",
+                "display-transport": "vp8channel"
+              },
+              "fileChecks": [
+                {
+                  "suffix": "config.yaml",
+                  "contains": [
+                    "\"provider\":\"vkcalls\"",
+                    "\"transport\":\"vp8channel\"",
+                    "\"dns\":\"1.1.1.1:53\"",
+                    "\"batch_size\":32",
+                    "\"fps\":25"
+                  ],
+                  "notContains": ["@flclashm-system-dns@"]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

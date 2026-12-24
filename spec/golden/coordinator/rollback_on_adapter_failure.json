@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "coordinator_rollback_on_adapter_failure",
+  "description": "Failure at compile, transports.prepare, engine.apply, engine.start, or platform.start rolls back cleanly to the last committed plan and running state, surviving reopen + recover.",
+  "kind": "rollback_matrix",
+  "initialInput": { "profile": "old" },
+  "failingInput": { "profile": "new" },
+  "failureSteps": [
+    "compile",
+    "transports.prepare",
+    "transports.start",
+    "engine.apply",
+    "engine.start",
+    "platform.start"
+  ],
+  "expectAfterFailure": {
+    "observedState": "running",
+    "appliedPayload": { "profile": "old" },
+    "keepOldGeneration": true
+  },
+  "expectAfterReopenRecover": {
+    "appliedInput": { "profile": "old" },
+    "pendingCleared": true
+  }
+}

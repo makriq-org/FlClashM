@@ -1,0 +1,253 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_self_bypass_and_app_isolation",
+  "description": "Android selfBypass enforcement across disabled/acceptSelected/rejectSelected modes, tun.app-isolation precedence & ownership, hasAppRules detection, and profile include-package/exclude-package ownership.",
+  "cases": [
+    {
+      "name": "self_bypass_when_access_control_disabled_and_default_isolation",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash", "com.makriq.flclash.dev"]
+      },
+      "generation": 1,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "iso-default",
+          "text": "rules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 1,
+          "securityVersion": 4,
+          "profileId": "iso-default",
+          "configChecks": [
+            { "path": ["tun", "app-isolation"], "absent": true }
+          ],
+          "patchChecks": [
+            { "path": ["tun", "app-isolation"], "absent": true }
+          ],
+          "coreStateChecks": [
+            { "path": ["vpn-props", "accessControl", "enable"], "equals": true },
+            { "path": ["vpn-props", "accessControl", "mode"], "equals": "rejectSelected" },
+            { "path": ["vpn-props", "accessControl", "rejectList"], "equals": ["com.makriq.flclash", "com.makriq.flclash.dev"] },
+            { "path": ["app-isolation", "mode"], "equals": "balanced" },
+            { "path": ["app-isolation", "source"], "equals": "default" },
+            { "path": ["app-isolation", "hasAppRules"], "equals": false },
+            { "path": ["app-isolation", "profileId"], "equals": "iso-default" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "self_bypass_accept_selected_empty_falls_back_to_reject_selected",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 2,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "iso-fallback",
+          "text": "rules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {
+          "vpnProps": {
+            "accessControl": {
+              "enable": true,
+              "mode": "acceptSelected",
+              "acceptList": ["com.makriq.flclash"]
+            }
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 2,
+          "securityVersion": 4,
+          "profileId": "iso-fallback",
+          "coreStateChecks": [
+            { "path": ["vpn-props", "accessControl", "enable"], "equals": true },
+            { "path": ["vpn-props", "accessControl", "mode"], "equals": "rejectSelected" },
+            { "path": ["vpn-props", "accessControl", "rejectList"], "equals": ["com.makriq.flclash"] },
+            { "path": ["app-isolation", "hasAppRules"], "equals": true }
+          ]
+        }
+      }
+    },
+    {
+      "name": "app_isolation_profile_strict_wins_by_default",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 3,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "iso-profile",
+          "text": "tun: {enable: true, app-isolation: ' Strict '}\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {
+          "patchClashConfig": {
+            "tun": {
+              "app-isolation": "off"
+            }
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 3,
+          "securityVersion": 4,
+          "profileId": "iso-profile",
+          "configChecks": [
+            { "path": ["tun", "app-isolation"], "absent": true }
+          ],
+          "coreStateChecks": [
+            { "path": ["app-isolation", "mode"], "equals": "strict" },
+            { "path": ["app-isolation", "source"], "equals": "profile" },
+            { "path": ["app-isolation", "profileId"], "equals": "iso-profile" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "app_isolation_user_owned_overrides_profile",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 4,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "iso-owned",
+          "text": "tun: {enable: true, app-isolation: strict}\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {
+          "appSetting": {
+            "ownedSettings": ["clash.tun.app-isolation"]
+          },
+          "patchClashConfig": {
+            "tun": {
+              "app-isolation": "off"
+            }
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 4,
+          "securityVersion": 4,
+          "profileId": "iso-owned",
+          "coreStateChecks": [
+            { "path": ["app-isolation", "mode"], "equals": "off" },
+            { "path": ["app-isolation", "source"], "equals": "user" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "profile_exclude_package_vs_user_access_control_ownership",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "installedPackages": ["com.bank.app", "com.browser"]
+      },
+      "generation": 5,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "pkg-split",
+          "text": "tun: {exclude-package: [com.bank.app]}\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 5,
+          "securityVersion": 4,
+          "profileId": "pkg-split",
+          "configChecks": [
+            { "path": ["tun", "exclude-package"], "equals": ["com.bank.app", "com.makriq.flclash"] },
+            { "path": ["tun", "include-package"], "absent": true }
+          ],
+          "coreStateChecks": [
+            { "path": ["app-isolation", "hasAppRules"], "equals": true },
+            { "path": ["vpn-props", "accessControl", "mode"], "equals": "rejectSelected" },
+            { "path": ["vpn-props", "accessControl", "rejectList"], "equals": ["com.bank.app", "com.makriq.flclash"] }
+          ]
+        }
+      }
+    },
+    {
+      "name": "user_owned_access_control_strips_profile_package_rules",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 6,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "pkg-owned",
+          "text": "tun: {include-package: [com.profile.app]}\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {
+          "appSetting": {
+            "ownedSettings": ["vpn.access-control"]
+          },
+          "vpnProps": {
+            "accessControl": {
+              "enable": true,
+              "mode": "rejectSelected",
+              "rejectList": ["com.manual.app"]
+            }
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 6,
+          "securityVersion": 4,
+          "profileId": "pkg-owned",
+          "configChecks": [
+            { "path": ["tun", "include-package"], "absent": true }
+          ],
+          "coreStateChecks": [
+            { "path": ["vpn-props", "accessControl", "mode"], "equals": "rejectSelected" },
+            { "path": ["vpn-props", "accessControl", "rejectList"], "equals": ["com.manual.app", "com.makriq.flclash"] }
+          ]
+        }
+      }
+    }
+  ]
+}
