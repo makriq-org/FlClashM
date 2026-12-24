@@ -2317,7 +2317,7 @@ rule-providers:
     payload:
       - example.net
 rules:
-  - AND,((RULE-SET,ads),(RULE-SET,ads_extra),(NETWORK,udp)),REJECT
+  - AND,((DOMAIN,пример.рф),(RULE-SET,ads),(RULE-SET,ads_extra),(NETWORK,udp)),REJECT
   - NOT,((RULE-SET,ads,no-resolve)),DIRECT
   - MATCH,P1
 "#;
@@ -2364,8 +2364,10 @@ rules:
             .filter_map(|r| r.get("content").and_then(Value::as_str))
             .collect();
         assert!(
-            contents.contains(&"((RULE-SET,ads(1)),(RULE-SET,ads_extra),(NETWORK,udp))"),
-            "AND rule must rewrite exact `ads` to `ads(1)` without corrupting `ads_extra`: {contents:?}"
+            contents.contains(
+                &"((DOMAIN,пример.рф),(RULE-SET,ads(1)),(RULE-SET,ads_extra),(NETWORK,udp))"
+            ),
+            "AND rule must rewrite exact `ads` to `ads(1)` without panicking on UTF-8 or corrupting `ads_extra`: {contents:?}"
         );
         assert!(
             contents.contains(&"((RULE-SET,ads(1),no-resolve))"),

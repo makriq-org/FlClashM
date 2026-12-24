@@ -4150,7 +4150,10 @@ fn rename_logical_rule_set_refs(content: &str, rule_names: &BTreeMap<String, Str
         }
         out.push_str(&content[ws_start..i]);
         let rest = &content[i..];
-        if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("RULE-SET") {
+        if rest
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("RULE-SET"))
+        {
             let after_kw = i + 8;
             let mut comma_pos = after_kw;
             while comma_pos < bytes.len() && bytes[comma_pos].is_ascii_whitespace() {
