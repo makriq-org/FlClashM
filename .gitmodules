@@ -1,0 +1,3 @@
+[submodule "third_party/concord"]
+	path = third_party/concord
+	url = https://github.com/concord-net/concord.git
