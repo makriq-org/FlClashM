@@ -134,6 +134,7 @@
         "Olc": {
           "needed": true,
           "explicit": true,
+          "probes": [{ "proxy": "Olc", "testUrl": "https://cp.cloudflare.com/generate_204" }],
           "pins": { "Auto": "Olc" }
         }
       }

@@ -1,5 +1,5 @@
 use flclashm_compiler::{DefaultProfileCompiler, SecurityPolicy};
-use flclashm_golden::GoldenSuite;
+use flclashm_golden::{CoordinatorFixtureKind, GoldenSuite};
 
 #[test]
 fn golden_suite_schema_integrity_and_coverage() {
@@ -10,6 +10,15 @@ fn golden_suite_schema_integrity_and_coverage() {
     assert!(suite.compile.len() >= 10);
     assert!(suite.service.len() >= 7);
     assert!(suite.coordinator.len() >= 6);
+    let rollback = suite
+        .coordinator
+        .iter()
+        .find(|f| f.kind == CoordinatorFixtureKind::RollbackMatrix)
+        .expect("rollback_matrix fixture");
+    assert!(rollback.initial_input.is_some());
+    assert!(rollback.failing_input.is_some());
+    assert!(rollback.expect_after_failure.is_some());
+    assert!(rollback.expect_after_reopen_recover.is_some());
 }
 
 #[test]

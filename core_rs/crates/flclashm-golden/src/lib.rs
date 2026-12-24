@@ -451,6 +451,21 @@ pub enum CoordinatorFixtureKind {
     PlatformEvents,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackExpectAfterFailure {
+    pub observed_state: RuntimeState,
+    pub applied_payload: Value,
+    pub keep_old_generation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackExpectAfterReopenRecover {
+    pub applied_input: Value,
+    pub pending_cleared: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoordinatorFixture {
@@ -461,7 +476,15 @@ pub struct CoordinatorFixture {
     #[serde(default)]
     pub steps: Vec<Value>,
     #[serde(default)]
+    pub initial_input: Option<Value>,
+    #[serde(default)]
+    pub failing_input: Option<Value>,
+    #[serde(default)]
     pub failure_steps: Vec<String>,
+    #[serde(default)]
+    pub expect_after_failure: Option<RollbackExpectAfterFailure>,
+    #[serde(default)]
+    pub expect_after_reopen_recover: Option<RollbackExpectAfterReopenRecover>,
     #[serde(default)]
     pub vectors: Vec<NodeDemandVector>,
     #[serde(default)]
@@ -623,6 +646,18 @@ impl GoldenSuite {
                 }
                 if let Some(ok) = &tc.expect.ok {
                     for node in &ok.node_checks {
+                        if !node.port_range.is_empty()
+                            && (node.port_range.len() != 2
+                                || node.port_range[0] > node.port_range[1])
+                        {
+                            return Err(schema_err(
+                                &file.id,
+                                format!(
+                                    "node `{}` has invalid portRange {:?}",
+                                    node.name, node.port_range
+                                ),
+                            ));
+                        }
                         covered_transports.insert(node.kind.as_str());
                     }
                 }
@@ -665,6 +700,38 @@ impl GoldenSuite {
         let mut coord_kinds = BTreeSet::new();
         for fixture in &self.coordinator {
             register_id(&fixture.id, fixture.schema_version)?;
+            if fixture.kind == CoordinatorFixtureKind::RollbackMatrix {
+                if fixture.initial_input.is_none() {
+                    return Err(schema_err(
+                        &fixture.id,
+                        "rollback_matrix fixture missing initialInput",
+                    ));
+                }
+                if fixture.failing_input.is_none() {
+                    return Err(schema_err(
+                        &fixture.id,
+                        "rollback_matrix fixture missing failingInput",
+                    ));
+                }
+                if fixture.failure_steps.is_empty() {
+                    return Err(schema_err(
+                        &fixture.id,
+                        "rollback_matrix fixture has empty failureSteps",
+                    ));
+                }
+                if fixture.expect_after_failure.is_none() {
+                    return Err(schema_err(
+                        &fixture.id,
+                        "rollback_matrix fixture missing expectAfterFailure",
+                    ));
+                }
+                if fixture.expect_after_reopen_recover.is_none() {
+                    return Err(schema_err(
+                        &fixture.id,
+                        "rollback_matrix fixture missing expectAfterReopenRecover",
+                    ));
+                }
+            }
             coord_kinds.insert(fixture.kind);
         }
         for required in [
@@ -1352,7 +1419,8 @@ impl GoldenSuite {
     }
 }
 
-fn verify_compiled_plan(
+/// Verifies every declared expectation in [`CompileExpectOk`] against a compiled [`RuntimePlan`].
+pub fn verify_compiled_plan(
     case_id: &str,
     plan: &RuntimePlan,
     ok: &CompileExpectOk,
@@ -1368,6 +1436,81 @@ fn verify_compiled_plan(
     if payload["profileId"] != json!(ok.profile_id) {
         return Err(assert_err(case_id, "profileId mismatch"));
     }
+    if let Some(want_url) = &ok.test_url {
+        let got = payload.get("test-url").and_then(Value::as_str);
+        if got != Some(want_url.as_str()) {
+            return Err(assert_err(
+                case_id,
+                format!("test-url = {got:?}, want {want_url:?}"),
+            ));
+        }
+    }
+    if let Some(want_close) = ok.close_connections_on_select {
+        let got = payload
+            .get("closeConnectionsOnSelect")
+            .and_then(Value::as_bool);
+        if got != Some(want_close) {
+            return Err(assert_err(
+                case_id,
+                format!("closeConnectionsOnSelect = {got:?}, want {want_close}"),
+            ));
+        }
+    }
+    if let Some(want_diags) = &ok.diagnostics {
+        let got = extract_string_array(
+            case_id,
+            "diagnostics",
+            payload.get("diagnostics"),
+            want_diags.is_empty(),
+        )?;
+        if &got != want_diags {
+            return Err(assert_err(
+                case_id,
+                format!("diagnostics = {got:?}, want {want_diags:?}"),
+            ));
+        }
+    }
+    if let Some(want_selected) = &ok.selected_map {
+        let got = payload.get("selected-map").and_then(Value::as_object);
+        if got != Some(want_selected) {
+            return Err(assert_err(
+                case_id,
+                format!("selected-map = {got:?}, want {want_selected:?}"),
+            ));
+        }
+    }
+    if let Some(want_ssids) = &ok.exclude_ssids {
+        let got = extract_string_array(
+            case_id,
+            "excludeSSIDs",
+            payload.get("excludeSSIDs"),
+            want_ssids.is_empty(),
+        )?;
+        if &got != want_ssids {
+            return Err(assert_err(
+                case_id,
+                format!("excludeSSIDs = {got:?}, want {want_ssids:?}"),
+            ));
+        }
+    }
+    if let Some(want_rules) = &ok.suspend_rules {
+        let got: &[Value] = match payload.get("suspendRules") {
+            Some(Value::Array(arr)) => arr.as_slice(),
+            Some(Value::Null) | None if want_rules.is_empty() => &[],
+            other => {
+                return Err(assert_err(
+                    case_id,
+                    format!("suspendRules = {other:?}, want {want_rules:?}"),
+                ));
+            }
+        };
+        if got != want_rules.as_slice() {
+            return Err(assert_err(
+                case_id,
+                format!("suspendRules = {got:?}, want {want_rules:?}"),
+            ));
+        }
+    }
     for check in &ok.config_checks {
         verify_path_check(case_id, "config", &payload["config"], check)?;
     }
@@ -1377,17 +1520,252 @@ fn verify_compiled_plan(
     for check in &ok.core_state_checks {
         verify_path_check(case_id, "coreState", &payload["coreState"], check)?;
     }
-    if !ok.node_checks.is_empty() && plan.transports().len() != ok.node_checks.len() {
-        return Err(assert_err(
-            case_id,
-            format!(
-                "nodes count = {}, want {}",
-                plan.transports().len(),
-                ok.node_checks.len()
-            ),
-        ));
+    for check in &ok.proxy_checks {
+        verify_named_entry_check(case_id, &payload["config"], "proxies", check)?;
+    }
+    for check in &ok.group_checks {
+        verify_named_entry_check(case_id, &payload["config"], "proxy-groups", check)?;
+    }
+    if !ok.node_checks.is_empty() {
+        let nodes = plan.transports();
+        if nodes.len() != ok.node_checks.len() {
+            return Err(assert_err(
+                case_id,
+                format!(
+                    "nodes count = {}, want {}",
+                    nodes.len(),
+                    ok.node_checks.len()
+                ),
+            ));
+        }
+        for (idx, (got, want)) in nodes.iter().zip(&ok.node_checks).enumerate() {
+            if got.kind != want.kind
+                || got.name != want.name
+                || got.host != want.host
+                || got.udp != want.udp
+                || got.always_on != want.always_on
+            {
+                return Err(assert_err(
+                    case_id,
+                    format!("node[{idx}] = {got:?}, want {want:?}"),
+                ));
+            }
+            let want_id = format!("{}-{}", want.kind.as_str(), md5_hex(want.name.as_bytes()));
+            if got.node_id != want_id {
+                return Err(assert_err(
+                    case_id,
+                    format!("node[{idx}].nodeId = {:?}, want {:?}", got.node_id, want_id),
+                ));
+            }
+            if want.port_range.len() == 2
+                && (got.port < want.port_range[0] || got.port > want.port_range[1])
+            {
+                return Err(assert_err(
+                    case_id,
+                    format!(
+                        "node[{idx}].port = {} outside [{}, {}]",
+                        got.port, want.port_range[0], want.port_range[1]
+                    ),
+                ));
+            }
+            if want.require_auth_metadata {
+                let has_user = got
+                    .metadata
+                    .get("service-auth-user")
+                    .is_some_and(|v| !v.is_empty());
+                let has_pass = got
+                    .metadata
+                    .get("service-auth-password")
+                    .is_some_and(|v| !v.is_empty());
+                if !has_user || !has_pass {
+                    return Err(assert_err(
+                        case_id,
+                        format!("node[{idx}] missing auth metadata: {:?}", got.metadata),
+                    ));
+                }
+            }
+            for (k, want_val) in &want.metadata_equals {
+                let actual = got.metadata.get(k).map(String::as_str);
+                if actual != Some(want_val.as_str()) {
+                    return Err(assert_err(
+                        case_id,
+                        format!("node[{idx}].metadata[{k:?}] = {actual:?}, want {want_val:?}"),
+                    ));
+                }
+            }
+            for fc in &want.file_checks {
+                let key = format!(
+                    "built-in-proxies/{}/{}/{}",
+                    got.kind.as_str(),
+                    got.node_id,
+                    fc.suffix
+                );
+                let content = got.files.get(&key).ok_or_else(|| {
+                    assert_err(
+                        case_id,
+                        format!(
+                            "node[{idx}] missing artifact file {key:?} (have: {:?})",
+                            got.files.keys().collect::<Vec<_>>()
+                        ),
+                    )
+                })?;
+                for sub in &fc.contains {
+                    if !content.contains(sub) {
+                        return Err(assert_err(
+                            case_id,
+                            format!("artifact {key} missing {sub:?}"),
+                        ));
+                    }
+                }
+                for sub in &fc.not_contains {
+                    if content.contains(sub) {
+                        return Err(assert_err(
+                            case_id,
+                            format!("artifact {key} unexpectedly contains {sub:?}"),
+                        ));
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+fn extract_string_array(
+    case_id: &str,
+    field: &str,
+    value: Option<&Value>,
+    allow_empty_null: bool,
+) -> Result<Vec<String>, GoldenError> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| assert_err(case_id, format!("{field} entry is not a string")))
+            })
+            .collect(),
+        Some(Value::Null) | None if allow_empty_null => Ok(Vec::new()),
+        other => Err(assert_err(
+            case_id,
+            format!("{field} expected string array, got {other:?}"),
+        )),
+    }
+}
+
+fn verify_named_entry_check(
+    case_id: &str,
+    config: &Value,
+    section: &str,
+    check: &NamedEntryCheck,
+) -> Result<(), GoldenError> {
+    let entries = config
+        .get(section)
+        .and_then(Value::as_array)
+        .ok_or_else(|| assert_err(case_id, format!("config.{section} missing or not an array")))?;
+    let found = entries
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|obj| obj.get("name").and_then(Value::as_str) == Some(check.name.as_str()))
+        .ok_or_else(|| {
+            assert_err(
+                case_id,
+                format!("config.{section} entry {:?} not found", check.name),
+            )
+        })?;
+    for (k, want) in &check.field_equals {
+        if found.get(k) != Some(want) {
+            return Err(assert_err(
+                case_id,
+                format!(
+                    "config.{section}[{:?}].{k} = {:?}, want {want}",
+                    check.name,
+                    found.get(k)
+                ),
+            ));
+        }
+    }
+    for k in &check.absent_fields {
+        if found.contains_key(k) {
+            return Err(assert_err(
+                case_id,
+                format!(
+                    "config.{section}[{:?}].{k} expected absent, got {:?}",
+                    check.name,
+                    found.get(k)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pure RFC 1321 MD5 hex digest matching Go `md5Text` used for deterministic transport `nodeId`s.
+fn md5_hex(data: &[u8]) -> String {
+    const SHIFT: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*word);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(SHIFT[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    hex::encode(digest)
 }
 
 fn verify_path_check(
@@ -1626,4 +2004,353 @@ fn read_json_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> Result<Vec<T>, G
         out.push(read_json(&path)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use flclashm_api::RuntimeState;
+    use flclashm_compiler::{RuntimePlan, TransportKind, TransportSpec};
+    use serde_json::{Map, Value, json};
+
+    use super::{
+        CompileExpectOk, CoordinatorFixtureKind, FileCheck, GoldenError, GoldenSuite,
+        NamedEntryCheck, NodeCheck, md5_hex, verify_compiled_plan,
+    };
+
+    fn full_sample_expect_and_plan() -> (CompileExpectOk, Value, TransportSpec) {
+        let node_id = format!("naiveproxy-{}", md5_hex(b"Naive"));
+        let artifact_key = format!("built-in-proxies/naiveproxy/{node_id}/config.json");
+        let mut files = BTreeMap::new();
+        files.insert(
+            artifact_key,
+            r#"{"proxy":"https://u:p@example.com:443","no-post-quantum":true}"#.to_owned(),
+        );
+        let mut metadata = BTreeMap::new();
+        metadata.insert("service-auth-user".to_owned(), "u1".to_owned());
+        metadata.insert("service-auth-password".to_owned(), "p1".to_owned());
+        metadata.insert("custom-tag".to_owned(), "v1".to_owned());
+
+        let transport = TransportSpec {
+            node_id,
+            kind: TransportKind::Naiveproxy,
+            name: "Naive".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 35010,
+            udp: false,
+            always_on: false,
+            files,
+            metadata,
+        };
+
+        let payload = json!({
+            "securityVersion": 4,
+            "profileId": "p1",
+            "test-url": "https://www.gstatic.com/generate_204",
+            "closeConnectionsOnSelect": true,
+            "diagnostics": ["warn-1"],
+            "selected-map": { "Main": "Naive" },
+            "excludeSSIDs": ["OfficeWiFi"],
+            "suspendRules": [{ "transport": "wifi", "ssid": "OfficeWiFi" }],
+            "config": {
+                "proxies": [
+                    { "name": "Naive", "type": "socks5", "server": "127.0.0.1", "udp": false }
+                ],
+                "proxy-groups": [
+                    { "name": "Main", "type": "select", "proxies": ["Naive"] }
+                ]
+            },
+            "patch": {},
+            "coreState": {}
+        });
+
+        let mut selected_map = Map::new();
+        selected_map.insert("Main".to_owned(), json!("Naive"));
+
+        let mut proxy_fields = BTreeMap::new();
+        proxy_fields.insert("type".to_owned(), json!("socks5"));
+        proxy_fields.insert("udp".to_owned(), json!(false));
+
+        let mut group_fields = BTreeMap::new();
+        group_fields.insert("type".to_owned(), json!("select"));
+
+        let mut meta_eq = BTreeMap::new();
+        meta_eq.insert("custom-tag".to_owned(), "v1".to_owned());
+
+        let expect = CompileExpectOk {
+            plan_version: 1,
+            generation: 3,
+            security_version: 4,
+            profile_id: "p1".to_owned(),
+            test_url: Some("https://www.gstatic.com/generate_204".to_owned()),
+            close_connections_on_select: Some(true),
+            diagnostics: Some(vec!["warn-1".to_owned()]),
+            selected_map: Some(selected_map),
+            exclude_ssids: Some(vec!["OfficeWiFi".to_owned()]),
+            suspend_rules: Some(vec![json!({ "transport": "wifi", "ssid": "OfficeWiFi" })]),
+            config_checks: Vec::new(),
+            patch_checks: Vec::new(),
+            core_state_checks: Vec::new(),
+            proxy_checks: vec![NamedEntryCheck {
+                name: "Naive".to_owned(),
+                field_equals: proxy_fields,
+                absent_fields: vec!["flclashm-udp-token".to_owned()],
+            }],
+            group_checks: vec![NamedEntryCheck {
+                name: "Main".to_owned(),
+                field_equals: group_fields,
+                absent_fields: vec!["hidden".to_owned()],
+            }],
+            node_checks: vec![NodeCheck {
+                kind: TransportKind::Naiveproxy,
+                name: "Naive".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port_range: vec![35000, 35511],
+                udp: false,
+                always_on: false,
+                require_auth_metadata: true,
+                metadata_equals: meta_eq,
+                file_checks: vec![FileCheck {
+                    suffix: "config.json".to_owned(),
+                    contains: vec!["\"no-post-quantum\":true".to_owned()],
+                    not_contains: vec!["forbidden-token".to_owned()],
+                }],
+            }],
+        };
+
+        (expect, payload, transport)
+    }
+
+    #[test]
+    fn md5_hex_matches_rfc1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
+
+    #[test]
+    fn rollback_matrix_fixture_preserves_inputs_and_expectations_and_validates_schema() {
+        let suite = GoldenSuite::from_workspace().expect("load workspace golden suite");
+        let rollback = suite
+            .coordinator
+            .iter()
+            .find(|f| f.kind == CoordinatorFixtureKind::RollbackMatrix)
+            .expect("rollback_matrix fixture");
+        assert_eq!(rollback.initial_input, Some(json!({ "profile": "old" })));
+        assert_eq!(rollback.failing_input, Some(json!({ "profile": "new" })));
+        let after_failure = rollback
+            .expect_after_failure
+            .as_ref()
+            .expect("expectAfterFailure");
+        assert_eq!(after_failure.observed_state, RuntimeState::Running);
+        assert_eq!(after_failure.applied_payload, json!({ "profile": "old" }));
+        assert!(after_failure.keep_old_generation);
+        let after_recover = rollback
+            .expect_after_reopen_recover
+            .as_ref()
+            .expect("expectAfterReopenRecover");
+        assert_eq!(after_recover.applied_input, json!({ "profile": "old" }));
+        assert!(after_recover.pending_cleared);
+
+        // Removing any of the four required rollback fields must fail schema validation.
+        for missing in [
+            "initialInput",
+            "failingInput",
+            "expectAfterFailure",
+            "expectAfterReopenRecover",
+        ] {
+            let mut mutated = suite.clone();
+            let target = mutated
+                .coordinator
+                .iter_mut()
+                .find(|f| f.kind == CoordinatorFixtureKind::RollbackMatrix)
+                .unwrap();
+            match missing {
+                "initialInput" => target.initial_input = None,
+                "failingInput" => target.failing_input = None,
+                "expectAfterFailure" => target.expect_after_failure = None,
+                "expectAfterReopenRecover" => target.expect_after_reopen_recover = None,
+                _ => unreachable!(),
+            }
+            let err = mutated
+                .validate_schema()
+                .expect_err("missing rollback field must fail schema validation");
+            assert!(
+                matches!(err, GoldenError::Schema { ref message, .. } if message.contains(missing)),
+                "unexpected error for {missing}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_compiled_plan_accepts_exact_match_and_rejects_every_field_mismatch() {
+        let (expect, base_payload, base_node) = full_sample_expect_and_plan();
+        let valid = RuntimePlan::seal(3, &base_payload, vec![base_node.clone()]).unwrap();
+        verify_compiled_plan("valid", &valid, &expect).expect("exact plan must pass");
+
+        let assert_rejects = |label: &str, payload: Value, nodes: Vec<TransportSpec>| {
+            let plan = RuntimePlan::seal(3, &payload, nodes).unwrap();
+            let err = verify_compiled_plan(label, &plan, &expect)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                matches!(err, GoldenError::Assertion { .. }),
+                "{label}: unexpected error variant {err:?}"
+            );
+        };
+
+        // Top-level Prepared fields.
+        let mut p = base_payload.clone();
+        p["test-url"] = json!("https://wrong.example/204");
+        assert_rejects("wrong_test_url", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["closeConnectionsOnSelect"] = json!(false);
+        assert_rejects("wrong_close_connections", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["diagnostics"] = json!(["different-diag"]);
+        assert_rejects("wrong_diagnostics", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["selected-map"] = json!({ "Main": "Other" });
+        assert_rejects("wrong_selected_map", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["excludeSSIDs"] = json!(["OtherWiFi"]);
+        assert_rejects("wrong_exclude_ssids", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["suspendRules"] = json!([]);
+        assert_rejects("wrong_suspend_rules", p, vec![base_node.clone()]);
+
+        // Proxy & group checks.
+        let mut p = base_payload.clone();
+        p["config"]["proxies"][0]["type"] = json!("http");
+        assert_rejects("wrong_proxy_field", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["config"]["proxies"][0]["flclashm-udp-token"] = json!("leaked");
+        assert_rejects("unexpected_absent_proxy_field", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["config"]["proxy-groups"][0]["type"] = json!("fallback");
+        assert_rejects("wrong_group_field", p, vec![base_node.clone()]);
+
+        let mut p = base_payload.clone();
+        p["config"]["proxy-groups"] = json!([]);
+        assert_rejects("missing_group_entry", p, vec![base_node.clone()]);
+
+        // Node checks: transport kind, nodeId, portRange, auth metadata, metadataEquals, files.
+        let mut n = base_node.clone();
+        n.kind = TransportKind::Byedpi;
+        assert_rejects("wrong_node_kind", base_payload.clone(), vec![n]);
+
+        let mut n = base_node.clone();
+        n.node_id = "naiveproxy-deadbeef".to_owned();
+        assert_rejects("wrong_node_id", base_payload.clone(), vec![n]);
+
+        let mut n = base_node.clone();
+        n.port = 1080;
+        assert_rejects("port_out_of_range", base_payload.clone(), vec![n]);
+
+        let mut n = base_node.clone();
+        n.metadata.remove("service-auth-password");
+        assert_rejects("missing_auth_metadata", base_payload.clone(), vec![n]);
+
+        let mut n = base_node.clone();
+        n.metadata.insert("custom-tag".to_owned(), "v2".to_owned());
+        assert_rejects("wrong_metadata_equals", base_payload.clone(), vec![n]);
+
+        let mut n = base_node.clone();
+        n.files.clear();
+        assert_rejects("missing_node_artifact_file", base_payload.clone(), vec![n]);
+
+        let mut n = base_node.clone();
+        for content in n.files.values_mut() {
+            *content = r#"{"proxy":"https://u:p@example.com:443"}"#.to_owned();
+        }
+        assert_rejects("missing_file_contains", base_payload.clone(), vec![n]);
+
+        let mut n = base_node.clone();
+        for content in n.files.values_mut() {
+            content.push_str(" forbidden-token");
+        }
+        assert_rejects(
+            "unexpected_file_not_contains",
+            base_payload.clone(),
+            vec![n],
+        );
+    }
+
+    #[test]
+    fn verify_compiled_plan_rejects_mismatches_against_real_golden_fixtures() {
+        let suite = GoldenSuite::from_workspace().expect("load workspace golden suite");
+
+        // Case 1: transport_naiveproxy.json with matching node count but wrong transport & empty files.
+        let naive_case = suite
+            .compile
+            .iter()
+            .find(|f| f.id == "compile_transport_naiveproxy")
+            .and_then(|f| f.cases.first())
+            .expect("naiveproxy case");
+        let naive_ok = naive_case.expect.ok.as_ref().expect("expect.ok");
+        let wrong_node = TransportSpec {
+            node_id: format!("byedpi-{}", md5_hex(b"Naive")),
+            kind: TransportKind::Byedpi,
+            name: "Naive".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 35001,
+            udp: false,
+            always_on: false,
+            files: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        };
+        let naive_plan = RuntimePlan::seal(
+            1,
+            &json!({
+                "securityVersion": 4,
+                "profileId": "p-naive",
+                "config": {
+                    "proxies": [{ "name": "Naive", "type": "socks5", "server": "127.0.0.1", "udp": false }]
+                },
+                "patch": {},
+                "coreState": {}
+            }),
+            vec![wrong_node],
+        )
+        .unwrap();
+        assert!(verify_compiled_plan(&naive_case.name, &naive_plan, naive_ok).is_err());
+
+        // Case 2: yaml_normalization_and_merges.json explicit empty testUrl with non-empty test-url.
+        let yaml_case = suite
+            .compile
+            .iter()
+            .find(|f| f.id == "compile_yaml_normalization_and_merges")
+            .and_then(|f| {
+                f.cases
+                    .iter()
+                    .find(|c| c.name == "explicit_empty_test_url_retained")
+            })
+            .expect("explicit_empty_test_url_retained case");
+        let yaml_ok = yaml_case.expect.ok.as_ref().expect("expect.ok");
+        let wrong_url_plan = RuntimePlan::seal(
+            2,
+            &json!({
+                "securityVersion": 4,
+                "profileId": "empty-test-url",
+                "test-url": "https://www.gstatic.com/generate_204",
+                "closeConnectionsOnSelect": false,
+                "config": {},
+                "patch": {},
+                "coreState": { "current-profile-name": "empty-test-url" }
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(verify_compiled_plan(&yaml_case.name, &wrong_url_plan, yaml_ok).is_err());
+    }
 }

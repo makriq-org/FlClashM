@@ -73,6 +73,6 @@ spec/golden/
    - `#[ignore = "Wave 2: flclashm-coordinator full parity (rollback, node-demand, platform-policy)"]`
 4. При реализации соответствующего крейта в Волне 2 подключите его в `flclashm-golden/tests/suite.rs`, снимите соответствующий `#[ignore]` и проверьте 100% совпадение:
    ```bash
-   nix develop -c bash -c 'cd core_rs && cargo test --locked -p flclashm-golden -- --ignored'
+   nix develop -c bash -c 'cd core_rs && cargo test --locked -p flclashm-golden'
    ```
 5. Не изменяйте существующие golden-фикстуры для «подгонки» под Rust-реализацию: расхождение с фикстурой означает расхождение с Go-эталоном и должно устраняться в Rust (либо осознанно согласовываться и обновляться одновременно в Go и `spec/golden/`).

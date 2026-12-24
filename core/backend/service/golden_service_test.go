@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,7 +307,7 @@ func TestGoldenAPIv1Suite(t *testing.T) {
 			t.Fatalf("read receipt_lifecycle_and_conflicts.json: %v", err)
 		}
 		var file goldenLifecycleFile
-		if err := json.Unmarshal(raw, &file); err != nil {
+		if err := decodeJSONUseNumber(raw, &file); err != nil {
 			t.Fatalf("decode receipt_lifecycle_and_conflicts.json: %v", err)
 		}
 		app := openTestApp(t, options(t, t.TempDir(), &testEngine{}, make(chan time.Time)))
@@ -337,7 +338,7 @@ func TestGoldenServiceSuite(t *testing.T) {
 			t.Fatalf("read %s: %v", path, err)
 		}
 		var fixture goldenServiceFixture
-		if err := json.Unmarshal(raw, &fixture); err != nil {
+		if err := decodeJSONUseNumber(raw, &fixture); err != nil {
 			t.Fatalf("decode %s: %v", path, err)
 		}
 		if fixture.SchemaVersion != 1 {
@@ -527,11 +528,11 @@ func runGoldenServiceFixture(t *testing.T, fixture goldenServiceFixture) {
 
 		case "assertSnapshot":
 			snap := app.Snapshot()
-			if rev, ok := step.Expect["catalogRevision"].(float64); ok && snap.Catalog.Revision != uint64(rev) {
-				t.Fatalf("step %d catalogRevision = %d, want %d", idx, snap.Catalog.Revision, uint64(rev))
+			if rev, ok := jsonUint64(step.Expect["catalogRevision"]); ok && snap.Catalog.Revision != rev {
+				t.Fatalf("step %d catalogRevision = %d, want %d", idx, snap.Catalog.Revision, rev)
 			}
-			if ag, ok := step.Expect["appliedGeneration"].(float64); ok && snap.Runtime.AppliedGeneration != uint64(ag) {
-				t.Fatalf("step %d appliedGeneration = %d, want %d", idx, snap.Runtime.AppliedGeneration, uint64(ag))
+			if ag, ok := jsonUint64(step.Expect["appliedGeneration"]); ok && snap.Runtime.AppliedGeneration != ag {
+				t.Fatalf("step %d appliedGeneration = %d, want %d", idx, snap.Runtime.AppliedGeneration, ag)
 			}
 			if ar, ok := step.Expect["appliedRunning"].(bool); ok && snap.Runtime.AppliedRunning != ar {
 				t.Fatalf("step %d appliedRunning = %v, want %v", idx, snap.Runtime.AppliedRunning, ar)
@@ -606,8 +607,8 @@ func runGoldenServiceFixture(t *testing.T, fixture goldenServiceFixture) {
 				if v, ok := step.FirstNotice["title"].(string); ok && first.Title != v {
 					t.Fatalf("step %d notice title = %q, want %q", idx, first.Title, v)
 				}
-				if v, ok := step.FirstNotice["days"].(float64); ok && first.Days != int(v) {
-					t.Fatalf("step %d notice days = %d, want %d", idx, first.Days, int(v))
+				if v, ok := jsonInt(step.FirstNotice["days"]); ok && first.Days != v {
+					t.Fatalf("step %d notice days = %d, want %d", idx, first.Days, v)
 				}
 				if v, ok := step.FirstNotice["locale"].(string); ok && first.Locale != v {
 					t.Fatalf("step %d notice locale = %q, want %q", idx, first.Locale, v)
@@ -723,7 +724,7 @@ func assertGoldenAPIResponse(t *testing.T, raw []byte, expectOk *goldenOkCheck, 
 		return
 	}
 	var decoded any
-	if err := json.Unmarshal(env.Result, &decoded); err != nil {
+	if err := decodeJSONUseNumber(env.Result, &decoded); err != nil {
 		t.Fatalf("decode result: %v", err)
 	}
 	if expectOk.Exact != nil && !reflect.DeepEqual(decoded, expectOk.Exact) {
@@ -813,12 +814,58 @@ func walkDotPath(obj map[string]any, dotPath string) any {
 	return cur
 }
 
+func decodeJSONUseNumber(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+func jsonUint64(v any) (uint64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		u, err := strconv.ParseUint(n.String(), 10, 64)
+		return u, err == nil
+	case float64:
+		return uint64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func jsonInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := strconv.Atoi(n.String())
+		return i, err == nil
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
 func cloneMap(in map[string]any) map[string]any {
 	if in == nil {
 		return nil
 	}
 	raw, _ := json.Marshal(in)
 	var out map[string]any
-	_ = json.Unmarshal(raw, &out)
+	_ = decodeJSONUseNumber(raw, &out)
 	return out
+}
+
+func TestGoldenServicePreservesLargeNumericIDs(t *testing.T) {
+	raw := []byte(`{"id":9007199254740993,"nested":{"id":9007199254740993}}`)
+	var decoded map[string]any
+	if err := decodeJSONUseNumber(raw, &decoded); err != nil {
+		t.Fatalf("decodeJSONUseNumber: %v", err)
+	}
+	cloned := cloneMap(decoded)
+	reencoded, err := json.Marshal(cloned)
+	if err != nil {
+		t.Fatalf("marshal cloned: %v", err)
+	}
+	if !bytes.Contains(reencoded, []byte(`9007199254740993`)) {
+		t.Fatalf("expected exact large integer 9007199254740993 after cloneMap, got %s", string(reencoded))
+	}
 }

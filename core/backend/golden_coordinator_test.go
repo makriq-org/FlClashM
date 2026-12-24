@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -189,7 +190,18 @@ func runGoldenStateMachine(t *testing.T, fixture goldenCoordinatorFile) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var releaseOnce *sync.Once
+	var releaseCh chan struct{}
+	releaseActiveBlock := func() {
+		if releaseOnce != nil && releaseCh != nil {
+			ch := releaseCh
+			releaseOnce.Do(func() {
+				close(ch)
+			})
+		}
+	}
 	defer func() {
+		releaseActiveBlock()
 		if b != nil {
 			_ = b.Close()
 		}
@@ -252,10 +264,14 @@ func runGoldenStateMachine(t *testing.T, fixture goldenCoordinatorFile) {
 			}
 
 		case "armBlock":
+			releaseActiveBlock()
+			ch := make(chan struct{})
+			releaseCh = ch
+			releaseOnce = &sync.Once{}
 			h.mu.Lock()
 			h.block = step.Step
 			h.entered = make(chan struct{})
-			h.release = make(chan struct{})
+			h.release = ch
 			h.mu.Unlock()
 
 		case "waitBlockEntered":
@@ -266,7 +282,7 @@ func runGoldenStateMachine(t *testing.T, fixture goldenCoordinatorFile) {
 			}
 
 		case "releaseBlock":
-			close(h.release)
+			releaseActiveBlock()
 
 		case "recordCompileCount":
 			h.mu.Lock()
@@ -308,6 +324,9 @@ func runGoldenStateMachine(t *testing.T, fixture goldenCoordinatorFile) {
 
 		case "reopen":
 			prevID := b.Snapshot().InstanceID
+			releaseActiveBlock()
+			releaseCh = nil
+			releaseOnce = nil
 			if err := b.Close(); err != nil {
 				t.Fatalf("step %d close: %v", idx, err)
 			}
@@ -417,16 +436,26 @@ func runGoldenNodeDemand(t *testing.T, fixture goldenCoordinatorFile) {
 				if actual.Needed != want.Needed || actual.Explicit != want.Explicit {
 					t.Fatalf("demand[%q] needed/explicit = (%v,%v), want (%v,%v)", name, actual.Needed, actual.Explicit, want.Needed, want.Explicit)
 				}
-				if len(want.Probes) > 0 {
-					wantProbes := make([]GroupProbe, len(want.Probes))
-					for i, p := range want.Probes {
-						wantProbes[i] = GroupProbe{Proxy: p.Proxy, TestURL: p.TestURL, ExpectedStatus: p.ExpectedStatus}
-					}
-					if !reflect.DeepEqual(actual.Probes, wantProbes) {
-						t.Fatalf("demand[%q].Probes = %+v, want %+v", name, actual.Probes, wantProbes)
-					}
+				wantProbes := make([]GroupProbe, len(want.Probes))
+				for i, p := range want.Probes {
+					wantProbes[i] = GroupProbe{Proxy: p.Proxy, TestURL: p.TestURL, ExpectedStatus: p.ExpectedStatus}
 				}
-				if len(want.Pins) > 0 && !reflect.DeepEqual(actual.Pins, want.Pins) {
+				gotProbes := actual.Probes
+				if gotProbes == nil {
+					gotProbes = []GroupProbe{}
+				}
+				if !reflect.DeepEqual(gotProbes, wantProbes) {
+					t.Fatalf("demand[%q].Probes = %+v, want %+v", name, actual.Probes, wantProbes)
+				}
+				gotPins := actual.Pins
+				if gotPins == nil {
+					gotPins = map[string]string{}
+				}
+				wantPins := want.Pins
+				if wantPins == nil {
+					wantPins = map[string]string{}
+				}
+				if !reflect.DeepEqual(gotPins, wantPins) {
 					t.Fatalf("demand[%q].Pins = %+v, want %+v", name, actual.Pins, want.Pins)
 				}
 			}
