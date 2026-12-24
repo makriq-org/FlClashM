@@ -707,12 +707,20 @@ impl ConcordEngineAdapter {
             let mut state = self.state.lock().await;
             state.tun_active = false;
             state.initialized = false;
+            state.applied_generation = None;
+            state.applied_digest = None;
+            state.dns_servers.clear();
             state.controller_config = None;
             (
                 std::mem::take(&mut state.udp_bridges),
                 state.controller.take(),
             )
         };
+        self.platform.set_dns_override(Vec::new());
+        self.last_dns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         if let Some(ctrl) = controller {
             ctrl.stop().await;
         }
@@ -884,6 +892,11 @@ impl EngineAdapter for ConcordEngineAdapter {
         let mut state = self.state.lock().await;
         state.tun_active = false;
         self.running.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn forget(&self) -> Result<(), EngineError> {
+        self.shutdown().await;
         Ok(())
     }
 

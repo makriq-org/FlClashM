@@ -1221,14 +1221,19 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
             final_receipt.error_code = Some(code);
             final_receipt.error = Some(msg);
 
-            if !already_closed {
-                // Persist failure/cancellation receipt while retaining `pending` on failure
-                // (so reopen + recover knows an interrupted/failed switch occurred).
+            let needs_persist = !st.document.receipts.iter().any(|r| {
+                r.operation_id == exec.operation_id && r.status != ReceiptStatus::Accepted
+            });
+            if needs_persist {
+                // Persist failure/cancellation receipt (including during shutdown so reopen
+                // sees `Cancelled/Closed` rather than `Interrupted`), while retaining `pending`
+                // on failure so reopen + recover knows an interrupted/failed switch occurred.
                 let mut next_doc = st.document.clone();
                 if exec.epoch > next_doc.generation {
                     next_doc.generation = exec.epoch;
                 }
-                if exec.cancel.is_cancelled()
+                if !already_closed
+                    && exec.cancel.is_cancelled()
                     && st.epoch == exec.epoch
                     && exec.method != "stop"
                     && exec.method != "forget"
@@ -1345,7 +1350,8 @@ async fn perform_runtime_operation(
 
     // STOP and FORGET never compile!
     if exec.method == "stop" || exec.method == "forget" {
-        cleanup_runtime(env).await?;
+        let is_forget = exec.method == "forget";
+        cleanup_runtime_inner(env, is_forget).await?;
         check_current(env, exec)?;
         let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.epoch != exec.epoch || exec.cancel.is_cancelled() {
@@ -1356,7 +1362,7 @@ async fn perform_runtime_operation(
             ));
         }
         let mut committed = st.document.clone();
-        if exec.method == "forget" {
+        if is_forget {
             committed.desired = DesiredDocument::default();
             committed.applied = None;
         } else if let Some(applied) = committed.applied.as_mut() {
@@ -1369,6 +1375,9 @@ async fn perform_runtime_operation(
         committed.upsert_receipt(ok_receipt);
         st.save_document(committed)
             .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err.to_string()))?;
+        if is_forget {
+            st.nodes = NodePolicyTable::default();
+        }
         st.suspended = false;
         return Ok(());
     }
@@ -1426,44 +1435,86 @@ async fn perform_runtime_operation(
         });
     let effective_running = next_doc.desired.running && !suspended;
 
+    // Pre-flight validation of the final persisted document size before mutating the live
+    // engine/runtime, so oversized inputs cannot diverge live runtime from persisted state.
+    {
+        let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut candidate = st.document.clone();
+        if let Some(plan) = &compiled_plan {
+            let input_for_applied = next_doc
+                .desired
+                .input
+                .clone()
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            candidate.applied = Some(AppliedDocument {
+                plan: plan.to_plan_data(),
+                input: input_for_applied,
+                running: effective_running,
+                nodes: st.nodes.persisted(),
+            });
+        } else if let Some(applied) = candidate.applied.as_mut() {
+            applied.running = effective_running;
+            applied.nodes = st.nodes.persisted();
+        }
+        candidate.pending = None;
+        let mut ok_receipt = exec.receipt.clone();
+        ok_receipt.status = ReceiptStatus::Succeeded;
+        candidate.upsert_receipt(ok_receipt);
+        if let Err(err) = candidate
+            .validate()
+            .and_then(|()| candidate.check_serialized_size())
+        {
+            return Err((ReceiptStatus::Failed, ErrorCode::Failed, err.to_string()));
+        }
+    }
+
     if let Err(err) = install_plan(env, exec, compiled_plan.as_deref(), effective_running).await {
         return rollback_and_fail(env, exec, &previous_doc, err).await;
     }
 
     check_current(env, exec)?;
 
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
-    if st.epoch != exec.epoch || exec.cancel.is_cancelled() {
-        return Err((
-            ReceiptStatus::Cancelled,
-            ErrorCode::Superseded,
-            "operation superseded".to_owned(),
-        ));
+    let save_err = {
+        let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.epoch != exec.epoch || exec.cancel.is_cancelled() {
+            return Err((
+                ReceiptStatus::Cancelled,
+                ErrorCode::Superseded,
+                "operation superseded".to_owned(),
+            ));
+        }
+        let mut committed = st.document.clone();
+        if let Some(plan) = compiled_plan {
+            let input_for_applied = next_doc
+                .desired
+                .input
+                .take()
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            committed.applied = Some(AppliedDocument {
+                plan: plan.to_plan_data(),
+                input: input_for_applied,
+                running: effective_running,
+                nodes: st.nodes.persisted(),
+            });
+        } else if let Some(applied) = committed.applied.as_mut() {
+            applied.running = effective_running;
+            applied.nodes = st.nodes.persisted();
+        }
+        committed.pending = None;
+        let mut ok_receipt = exec.receipt.clone();
+        ok_receipt.status = ReceiptStatus::Succeeded;
+        committed.upsert_receipt(ok_receipt);
+        match st.save_document(committed) {
+            Ok(()) => {
+                st.suspended = suspended;
+                None
+            }
+            Err(err) => Some((ReceiptStatus::Failed, ErrorCode::Failed, err.to_string())),
+        }
+    };
+    if let Some(err) = save_err {
+        return rollback_and_fail(env, exec, &previous_doc, err).await;
     }
-    let mut committed = st.document.clone();
-    if let Some(plan) = compiled_plan {
-        let input_for_applied = next_doc
-            .desired
-            .input
-            .take()
-            .unwrap_or_else(|| Value::Object(Map::new()));
-        committed.applied = Some(AppliedDocument {
-            plan: plan.to_plan_data(),
-            input: input_for_applied,
-            running: effective_running,
-            nodes: st.nodes.persisted(),
-        });
-    } else if let Some(applied) = committed.applied.as_mut() {
-        applied.running = effective_running;
-        applied.nodes = st.nodes.persisted();
-    }
-    committed.pending = None;
-    let mut ok_receipt = exec.receipt.clone();
-    ok_receipt.status = ReceiptStatus::Succeeded;
-    committed.upsert_receipt(ok_receipt);
-    st.save_document(committed)
-        .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err.to_string()))?;
-    st.suspended = suspended;
     Ok(())
 }
 
@@ -1568,8 +1619,19 @@ async fn install_plan(
 }
 
 async fn cleanup_runtime(env: &RuntimeEnv) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
+    cleanup_runtime_inner(env, false).await
+}
+
+async fn cleanup_runtime_inner(
+    env: &RuntimeEnv,
+    forget_engine: bool,
+) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
     let platform_res = env.platform.stop().await;
-    let engine_res = env.engine.stop().await;
+    let engine_res = if forget_engine {
+        env.engine.forget().await
+    } else {
+        env.engine.stop().await
+    };
     let transport_res = env.transports.stop_all().await;
 
     let mut errors = Vec::new();
@@ -1751,7 +1813,12 @@ async fn execute_engine_command(
         }
     }
 
-    if !already_closed {
+    let needs_persist = !st
+        .document
+        .receipts
+        .iter()
+        .any(|r| r.operation_id == exec.operation_id && r.status != ReceiptStatus::Accepted);
+    if needs_persist {
         let mut next_doc = st.document.clone();
         next_doc.upsert_receipt(final_receipt.clone());
         let _ = st.save_document(next_doc);
@@ -2361,5 +2428,266 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn forget_clears_node_table_and_invokes_engine_forget() {
+        let host = Arc::new(MockPlatformHost::new("/tmp/coord-forget-nodes"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let engine = Arc::new(MockEngineAdapter::new());
+        let transports = Arc::new(NoopTransportSupervisor);
+
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "inst-forget-nodes".to_owned(),
+            host,
+            compiler,
+            engine: engine.clone(),
+            transports,
+            channel_capacity: 16,
+        });
+
+        let input = CompileInput {
+            version: 1,
+            profile: Some(flclashm_compiler::RawProfile {
+                id: "p-byedpi".to_owned(),
+                text: "proxies:\n  - {name: DPI, type: byedpi, strategy: '-s1'}\nrules: ['MATCH,DPI']\n"
+                    .to_owned(),
+                ..flclashm_compiler::RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-apply-dpi".to_owned(),
+                method: RuntimeCommandMethod::Apply,
+                input: Some(input),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-apply-dpi").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        let node_name = handle
+            .snapshot()
+            .nodes
+            .first()
+            .expect("compiled node must appear in snapshot")
+            .name
+            .clone();
+        assert!(handle.inspect_node(&node_name).is_some());
+        assert_eq!(engine.applied_generation(), Some(1));
+
+        // `stop` must preserve the node table and applied plan.
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-stop-dpi".to_owned(),
+                method: RuntimeCommandMethod::Stop,
+                input: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-stop-dpi").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(handle.snapshot().nodes.len(), 1);
+        assert_eq!(engine.applied_generation(), Some(1));
+
+        // `forget` must clear the node table and invoke `engine.forget()`.
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: "op-forget-dpi".to_owned(),
+                method: "forget".to_owned(),
+                input_raw: None,
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle
+                .await_operation("op-forget-dpi")
+                .await
+                .unwrap()
+                .status,
+            ReceiptStatus::Succeeded
+        );
+        assert!(handle.snapshot().nodes.is_empty());
+        assert!(handle.inspect_node(&node_name).is_none());
+        assert_eq!(engine.applied_generation(), None);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_persists_cancelled_closed_receipt_for_inflight_operation() {
+        let dir = std::env::temp_dir().join(format!(
+            "flclashm-coord-shutdown-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let engine = Arc::new(BlockingEngine {
+            entered: entered.clone(),
+            release: release.clone(),
+            running: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store = Arc::new(super::FileCoordinatorStore::new(&dir).unwrap());
+        let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
+            instance_id: Some("inst-shutdown-persist".to_owned()),
+            host: Arc::new(MockPlatformHost::new(&dir)),
+            store: store.clone(),
+            compiler: Arc::new(super::SyncCompilerAdapter {
+                inner: Arc::new(DefaultProfileCompiler::default()),
+            }),
+            engine,
+            transports: Arc::new(NoopTransportSupervisor),
+            platform: Arc::new(super::NoopPlatformLifecycle::default()),
+            effects: Arc::new(super::NoopPlatformEffects),
+            clock: Arc::new(super::SystemClock),
+            channel_capacity: 16,
+        })
+        .unwrap();
+
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-inflight-shutdown".to_owned(),
+                method: RuntimeCommandMethod::Apply,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("apply entered");
+
+        // Start shutdown while `apply_config` is blocked, then release the engine.
+        let shutdown_handle = handle.clone();
+        let shutdown_task = tokio::spawn(async move { shutdown_handle.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release.notify_one();
+        shutdown_task.await.unwrap().unwrap();
+
+        // Reopen from disk and verify the receipt was persisted as `Cancelled/Closed`,
+        // not recovered as `Interrupted`.
+        let reopened = RuntimeCoordinator::open(super::CoordinatorConfig {
+            instance_id: Some("inst-shutdown-reopen".to_owned()),
+            host: Arc::new(MockPlatformHost::new(&dir)),
+            store: Arc::new(super::FileCoordinatorStore::new(&dir).unwrap()),
+            compiler: Arc::new(super::SyncCompilerAdapter {
+                inner: Arc::new(DefaultProfileCompiler::default()),
+            }),
+            engine: Arc::new(MockEngineAdapter::new()),
+            transports: Arc::new(NoopTransportSupervisor),
+            platform: Arc::new(super::NoopPlatformLifecycle::default()),
+            effects: Arc::new(super::NoopPlatformEffects),
+            clock: Arc::new(super::SystemClock),
+            channel_capacity: 16,
+        })
+        .unwrap();
+        let rc = reopened.operation("op-inflight-shutdown").await.unwrap();
+        assert_eq!(rc.status, ReceiptStatus::Cancelled);
+        assert_eq!(rc.error_code, Some(ErrorCode::Closed));
+        reopened.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FailCommitOnceStore {
+        inner: super::InMemoryCoordinatorStore,
+        fail_generation: std::sync::atomic::AtomicU64,
+    }
+
+    impl super::CoordinatorStore for FailCommitOnceStore {
+        fn load(&self) -> Result<super::CoordinatorDocument, super::StoreError> {
+            self.inner.load()
+        }
+
+        fn save(&self, doc: &super::CoordinatorDocument) -> Result<(), super::StoreError> {
+            let target = self
+                .fail_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if target != 0 && doc.generation == target && doc.pending.is_none() {
+                self.fail_generation
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                return Err(super::StoreError::InvalidDocument(
+                    "simulated commit persistence failure".to_owned(),
+                ));
+            }
+            self.inner.save(doc)
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_save_failure_rolls_back_live_runtime_and_size_check_enforces_limit() {
+        let mut doc = super::CoordinatorDocument::default();
+        doc.desired.input = Some(serde_json::json!({ "blob": "x".repeat(4096) }));
+        assert!(doc.check_serialized_size_within(1024).is_err());
+        assert!(doc.check_serialized_size_within(16 * 1024).is_ok());
+
+        let store = Arc::new(FailCommitOnceStore {
+            inner: super::InMemoryCoordinatorStore::new(),
+            fail_generation: std::sync::atomic::AtomicU64::new(0),
+        });
+        let engine = Arc::new(MockEngineAdapter::new());
+        let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
+            instance_id: Some("inst-commit-rollback".to_owned()),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-commit-rollback")),
+            store: store.clone(),
+            compiler: Arc::new(super::SyncCompilerAdapter {
+                inner: Arc::new(DefaultProfileCompiler::default()),
+            }),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            platform: Arc::new(super::NoopPlatformLifecycle::default()),
+            effects: Arc::new(super::NoopPlatformEffects),
+            clock: Arc::new(super::SystemClock),
+            channel_capacity: 16,
+        })
+        .unwrap();
+
+        // Generation 1: connect and verify running.
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: "op-connect-1".to_owned(),
+                method: "connect".to_owned(),
+                input_raw: Some(serde_json::to_string(&CompileInput::default()).unwrap()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-connect-1").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert!(engine.is_running());
+        assert_eq!(engine.applied_generation(), Some(1));
+
+        // Generation 2: fail final commit save; live runtime must roll back to generation 1.
+        store
+            .fail_generation
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-apply-2".to_owned(),
+                method: RuntimeCommandMethod::Apply,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+        let rc2 = handle.await_operation("op-apply-2").await.unwrap();
+        assert_eq!(rc2.status, ReceiptStatus::Failed);
+        assert!(engine.is_running(), "live engine must roll back to running");
+        assert_eq!(
+            engine.applied_generation(),
+            Some(1),
+            "live engine must roll back to generation 1 plan"
+        );
+
+        handle.shutdown().await.unwrap();
     }
 }

@@ -944,3 +944,76 @@ async fn concord_controller_retries_after_bind_error_and_drops_without_arc_cycle
     .await;
     assert!(rebound.is_ok(), "controller port must be released on drop");
 }
+
+#[tokio::test]
+async fn concord_forget_stops_controller_and_allows_reapply() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host: Arc<dyn PlatformHost> = Arc::new(MockPlatformHost::new(tmp.path()));
+    let adapter = Arc::new(ConcordEngineAdapter::new(Arc::clone(&host)));
+
+    let ctrl_addr = adapter
+        .configure_controller(Some(ControllerConfig {
+            external_controller: "127.0.0.1:0".to_owned(),
+            secret: "forget-secret".to_owned(),
+            cors: ControllerCorsConfig::default(),
+        }))
+        .await
+        .expect("configure controller")
+        .expect("controller addr");
+
+    let cfg = serde_json::json!({
+        "mode": "rule",
+        "mixed-port": 0,
+        "rules": ["MATCH,DIRECT"]
+    });
+    adapter
+        .apply_config(&flclashm_engine::EngineConfig {
+            generation: 1,
+            digest: "d-forget-1".to_owned(),
+            payload_json: cfg.to_string(),
+        })
+        .await
+        .expect("initial apply_config");
+    adapter.start().await.expect("initial start");
+    assert_eq!(
+        adapter.diagnose().await.unwrap().state,
+        RuntimeState::Running
+    );
+
+    adapter.forget().await.expect("forget succeeds");
+    let diag = adapter.diagnose().await.unwrap();
+    assert_eq!(diag.state, RuntimeState::Stopped);
+    assert_eq!(diag.applied_generation, None);
+    assert_eq!(diag.applied_digest, None);
+
+    // Controller listener must be closed and its port rebindable after forget().
+    let rebound = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ln) = TcpListener::bind(ctrl_addr).await {
+                break ln;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        rebound.is_ok(),
+        "controller port must be released on forget()"
+    );
+    drop(rebound);
+
+    // Subsequent apply_config + start must succeed cleanly after forget().
+    adapter
+        .apply_config(&flclashm_engine::EngineConfig {
+            generation: 2,
+            digest: "d-forget-2".to_owned(),
+            payload_json: cfg.to_string(),
+        })
+        .await
+        .expect("reapply after forget");
+    adapter.start().await.expect("restart after forget");
+    let diag2 = adapter.diagnose().await.unwrap();
+    assert_eq!(diag2.state, RuntimeState::Running);
+    assert_eq!(diag2.applied_generation, Some(2));
+    adapter.shutdown().await;
+}

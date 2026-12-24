@@ -455,7 +455,10 @@ fn authorize_request(secret: &str, req: &ParsedHttpRequest) -> bool {
         .get("authorization")
         .and_then(|v| {
             let trimmed = v.trim();
-            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            if trimmed
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            {
                 Some(trimmed[7..].trim())
             } else {
                 None
@@ -1326,6 +1329,34 @@ mod tests {
         .await
         .unwrap();
         assert!(got_pong, "expected Pong frame after fragmented Ping");
+
+        controller.stop().await;
+    }
+
+    #[tokio::test]
+    async fn controller_rejects_multibyte_authorization_header_without_panic() {
+        let backend = Arc::new(StubControllerBackend::new());
+        let controller = EmbeddedController::start(
+            ControllerConfig {
+                external_controller: "127.0.0.1:0".to_owned(),
+                secret: "top-secret".to_owned(),
+                cors: ControllerCorsConfig::default(),
+            },
+            backend,
+        )
+        .await
+        .unwrap();
+
+        // "aaaaaaé" is 8 UTF-8 bytes with 'é' straddling byte index 7.
+        let mut s = TcpStream::connect(controller.addr()).await.unwrap();
+        s.write_all(
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nAuthorization: aaaaaaé\r\n\r\n".as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 401"), "got: {resp}");
 
         controller.stop().await;
     }

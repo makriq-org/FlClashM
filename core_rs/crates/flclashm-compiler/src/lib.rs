@@ -1662,4 +1662,22 @@ mod tests {
             .expect_err("offset > 28000 must fail");
         assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
     }
+
+    #[test]
+    fn byedpi_sni_with_unicode_whitespace_is_rejected() {
+        let input = CompileInput {
+            version: 1,
+            profile: Some(RawProfile {
+                id: "p-byedpi-sni".to_owned(),
+                text: "proxies:\n  - name: DPI\n    type: byedpi\n    sni: \"example.org\u{2003}--ip=0.0.0.0\"\nrules: ['MATCH,DPI']\n"
+                    .to_owned(),
+                ..RawProfile::default()
+            }),
+            ..CompileInput::default()
+        };
+        let err = DefaultProfileCompiler::new(SecurityPolicy)
+            .compile(&input, 1)
+            .expect_err("Unicode whitespace in ByeDPI sni must be rejected");
+        assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
+    }
 }

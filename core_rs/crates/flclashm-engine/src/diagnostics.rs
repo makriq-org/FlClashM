@@ -504,6 +504,13 @@ mod tests {
             )
             .await;
             assert_eq!(res.error.as_deref(), Some("failed"), "url={bad_url}");
+            assert!(
+                res.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("unsupported or invalid HTTP URL")),
+                "expected URL validation failure for {bad_url}, got: {:?}",
+                res.message
+            );
         }
 
         let mut bad_headers = std::collections::BTreeMap::new();
@@ -521,5 +528,9 @@ mod tests {
         )
         .await;
         assert_eq!(res.error.as_deref(), Some("failed"));
+        assert_eq!(
+            res.message.as_deref(),
+            Some("invalid HTTP method or header")
+        );
     }
 }

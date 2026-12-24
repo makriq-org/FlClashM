@@ -310,43 +310,51 @@ impl ProcessTransportSupervisor {
                         message: "ByeDPI requires service credentials".to_owned(),
                     });
                 }
-                let strategy = if let Some(s) = strategy_override.filter(|s| !s.is_empty()) {
-                    s.to_owned()
-                } else {
-                    let cfg_path = dir.join("config.json");
-                    if cfg_path.exists() {
-                        let raw = std::fs::read_to_string(&cfg_path).map_err(|err| {
-                            SupervisorError::StartFailed {
-                                node_id: spec.node_id.clone(),
-                                message: err.to_string(),
-                            }
-                        })?;
-                        let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
-                            SupervisorError::StartFailed {
-                                node_id: spec.node_id.clone(),
-                                message: err.to_string(),
-                            }
-                        })?;
-                        let mut resolved = parsed
-                            .get("args")
-                            .and_then(Value::as_str)
-                            .or_else(|| parsed.get("fallbackArgs").and_then(Value::as_str))
-                            .unwrap_or("")
-                            .to_owned();
-                        if let Some(sni) = parsed
-                            .get("strategyTest")
-                            .and_then(Value::as_object)
-                            .and_then(|st| st.get("sni"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            resolved = resolved.replace("{sni}", sni);
-                        }
-                        resolved
+                let (strategy, sni_override) =
+                    if let Some(s) = strategy_override.filter(|s| !s.is_empty()) {
+                        (s.to_owned(), None)
                     } else {
-                        String::new()
-                    }
-                };
+                        let cfg_path = dir.join("config.json");
+                        if cfg_path.exists() {
+                            let raw = std::fs::read_to_string(&cfg_path).map_err(|err| {
+                                SupervisorError::StartFailed {
+                                    node_id: spec.node_id.clone(),
+                                    message: err.to_string(),
+                                }
+                            })?;
+                            let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+                                SupervisorError::StartFailed {
+                                    node_id: spec.node_id.clone(),
+                                    message: err.to_string(),
+                                }
+                            })?;
+                            let resolved = parsed
+                                .get("args")
+                                .and_then(Value::as_str)
+                                .or_else(|| parsed.get("fallbackArgs").and_then(Value::as_str))
+                                .unwrap_or("")
+                                .to_owned();
+                            let sni = parsed
+                                .get("strategyTest")
+                                .and_then(Value::as_object)
+                                .and_then(|st| st.get("sni"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            (resolved, sni)
+                        } else {
+                            (String::new(), None)
+                        }
+                    };
+                if let Some(sni) = &sni_override
+                    && (sni.chars().any(|c| c.is_control() || c.is_whitespace())
+                        || sni.contains(['/', '@', ':', '\\']))
+                {
+                    return Err(SupervisorError::StartFailed {
+                        node_id: spec.node_id.clone(),
+                        message: "invalid ByeDPI SNI hostname".to_owned(),
+                    });
+                }
                 let auth_file = dir.join("auth.txt");
                 write_private(&auth_file, format!("{user}\n{pass}\n").as_bytes()).map_err(
                     |err| SupervisorError::StartFailed {
@@ -365,7 +373,17 @@ impl ProcessTransportSupervisor {
                 if !spec.udp {
                     args.push("--no-udp".to_owned());
                 }
-                args.extend(split_cli_args(&strategy));
+                // Split the trusted strategy template FIRST, then substitute `{sni}` inside
+                // each individual argv token without re-splitting to prevent CLI injection.
+                let mut strategy_args = split_cli_args(&strategy);
+                if let Some(sni) = &sni_override {
+                    for arg in &mut strategy_args {
+                        if arg.contains("{sni}") {
+                            *arg = arg.replace("{sni}", sni);
+                        }
+                    }
+                }
+                args.extend(strategy_args);
                 Ok(args)
             }
         }
@@ -723,20 +741,22 @@ fn spawn_log_drainer<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             };
             if !discarding {
                 let slice = &available[..newline_pos.unwrap_or(consume)];
-                let remaining = MAX_LOG_LINE_BYTES.saturating_sub(line_buf.len());
-                let take = slice.len().min(remaining);
-                line_buf.extend_from_slice(&slice[..take]);
-                if slice.len() > remaining {
+                if line_buf.len().saturating_add(slice.len()) > MAX_LOG_LINE_BYTES {
+                    // Discard oversized lines completely rather than emitting a truncated
+                    // prefix where a secret straddling the cap would escape redaction.
+                    line_buf.clear();
                     discarding = true;
+                } else {
+                    line_buf.extend_from_slice(slice);
                 }
             }
             reader.consume(consume);
 
             if newline_pos.is_some() {
-                if line_buf.ends_with(b"\r") {
-                    line_buf.pop();
-                }
-                if let Some(sink) = &sink {
+                if !discarding && let Some(sink) = &sink {
+                    if line_buf.ends_with(b"\r") {
+                        line_buf.pop();
+                    }
                     let mut line = String::from_utf8_lossy(&line_buf).into_owned();
                     if !user.is_empty() {
                         line = line.replace(&user, "[redacted]");
@@ -750,7 +770,8 @@ fn spawn_log_drainer<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 discarding = false;
             }
         }
-        if !line_buf.is_empty()
+        if !discarding
+            && !line_buf.is_empty()
             && let Some(sink) = &sink
         {
             if line_buf.ends_with(b"\r") {
@@ -1255,5 +1276,139 @@ mod tests {
         assert_eq!(observed, RuntimeState::Degraded);
         sup.stop_all().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn byedpi_sni_substitution_runs_after_split_and_rejects_unicode_whitespace() {
+        let dir = std::env::temp_dir().join(format!(
+            "flclashm-transport-byedpi-sni-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Arc::new(MockPlatformHost::new(&dir));
+        let sup = ProcessTransportSupervisor::new(ProcessSupervisorConfig::for_host(
+            host,
+            HashMap::new(),
+        ));
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "built-in-proxies/byedpi/byedpi-sni1/config.json".to_owned(),
+            serde_json::json!({
+                "mode": "auto",
+                "fallbackArgs": "--tls={sni} -n {sni} -s1",
+                "strategyTest": { "sni": "example.org\u{2003}--ip=0.0.0.0" }
+            })
+            .to_string(),
+        );
+        let mut metadata = BTreeMap::new();
+        metadata.insert("service-auth-user".to_owned(), "u".to_owned());
+        metadata.insert("service-auth-password".to_owned(), "p".to_owned());
+        let mut spec = TransportSpec {
+            node_id: "byedpi-sni1".to_owned(),
+            kind: TransportKind::Byedpi,
+            name: "DPI".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 35612,
+            udp: true,
+            always_on: true,
+            files,
+            metadata,
+        };
+        sup.prepare(std::slice::from_ref(&spec)).await.unwrap();
+        let node_dir = sup.node_directory(&spec).unwrap();
+
+        let err = sup
+            .build_arguments(&spec, &node_dir, None)
+            .expect_err("Unicode whitespace in ByeDPI SNI must be rejected");
+        assert!(err.to_string().contains("invalid ByeDPI SNI"), "err={err}");
+
+        // Valid SNI is substituted into each already-split argv token without re-splitting.
+        spec.files.insert(
+            "built-in-proxies/byedpi/byedpi-sni1/config.json".to_owned(),
+            serde_json::json!({
+                "mode": "auto",
+                "fallbackArgs": "--tls={sni} -n {sni} -s1",
+                "strategyTest": { "sni": "valid.example.org" }
+            })
+            .to_string(),
+        );
+        sup.prepare(std::slice::from_ref(&spec)).await.unwrap();
+        let args = sup.build_arguments(&spec, &node_dir, None).unwrap();
+        assert!(
+            args.iter().any(|a| a == "--tls=valid.example.org"),
+            "args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-n", "valid.example.org"]),
+            "args={args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn log_drainer_drops_oversized_lines_without_leaking_straddling_secret() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(32 * 1024);
+        let collected = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let collected_cb = Arc::clone(&collected);
+        let sink: super::TransportLogSink = Arc::new(move |_kind, line| {
+            collected_cb
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(line.to_owned());
+        });
+
+        let secret = "SUPER_SECRET_PASSWORD_12345";
+        super::spawn_log_drainer(
+            reader,
+            "byedpi".to_owned(),
+            Some(sink),
+            "svcuser".to_owned(),
+            secret.to_owned(),
+        );
+
+        // 1. Normal line with secret -> redacted.
+        writer
+            .write_all(format!("ok auth=svcuser:{secret}\n").as_bytes())
+            .await
+            .unwrap();
+        // 2. Oversized line (>8 KiB) with secret straddling byte 8192 -> dropped completely.
+        let mut oversized_nl = "a".repeat(super::MAX_LOG_LINE_BYTES - 8);
+        oversized_nl.push_str(secret);
+        oversized_nl.push('\n');
+        writer.write_all(oversized_nl.as_bytes()).await.unwrap();
+        // 3. Normal line after oversized line -> still delivered and redacted.
+        writer.write_all(b"after-oversized\n").await.unwrap();
+        // 4. Oversized line ending at EOF without newline -> also dropped completely.
+        let mut oversized_eof = "b".repeat(super::MAX_LOG_LINE_BYTES - 8);
+        oversized_eof.push_str(secret);
+        writer.write_all(oversized_eof.as_bytes()).await.unwrap();
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if collected.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("log drainer delivered expected normal lines");
+        // Give drainer a moment to finish draining EOF line.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let lines = collected.lock().unwrap().clone();
+        assert_eq!(
+            lines,
+            vec!["ok auth=[redacted]:[redacted]", "after-oversized"]
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("SUPER_SECRET")),
+            "no secret fragment may leak: {lines:?}"
+        );
     }
 }

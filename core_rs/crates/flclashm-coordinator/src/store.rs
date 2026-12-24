@@ -170,6 +170,47 @@ impl CoordinatorDocument {
         Ok(())
     }
 
+    /// Validates that the serialized JSON representation fits within [`MAX_RUNTIME_BYTES`].
+    pub fn check_serialized_size(&self) -> Result<(), StoreError> {
+        self.check_serialized_size_within(MAX_RUNTIME_BYTES)
+    }
+
+    /// Validates that the serialized JSON representation fits within `max_bytes` without
+    /// buffering the full encoded JSON in memory.
+    pub fn check_serialized_size_within(&self, max_bytes: usize) -> Result<(), StoreError> {
+        struct CountingWriter {
+            written: usize,
+            limit: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written = self.written.saturating_add(buf.len());
+                if self.written > self.limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "coordinator document exceeds size limit",
+                    ));
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = CountingWriter {
+            written: 0,
+            limit: max_bytes,
+        };
+        match serde_json::to_writer_pretty(&mut writer, self) {
+            Ok(()) => Ok(()),
+            Err(_) if writer.written > max_bytes => Err(StoreError::InvalidDocument(
+                "coordinator document exceeds size limit".to_owned(),
+            )),
+            Err(err) => Err(StoreError::Json(err)),
+        }
+    }
+
     /// Upserts `receipt` while keeping the bounded receipt history within [`MAX_RETAINED_RECEIPTS`].
     pub fn upsert_receipt(&mut self, receipt: Receipt) {
         if let Some(existing) = self
