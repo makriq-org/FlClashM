@@ -382,8 +382,8 @@ func encodeHysteria2(f proxyFields) string {
 		return ""
 	}
 	host := hostPort(f)
-	if ports := f.str("ports"); ports != "" && !strings.Contains(f.str("server"), ":") {
-		host = f.str("server") + ":" + ports
+	if ports := f.str("ports"); ports != "" {
+		host = net.JoinHostPort(f.str("server"), ports)
 	}
 	var user *url.Userinfo
 	if password := f.str("password"); password != "" {

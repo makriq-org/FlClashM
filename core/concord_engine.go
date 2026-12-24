@@ -408,6 +408,7 @@ func toClashTrackerInfo(c concordConnectionInfo) clashTrackerInfo {
 
 // concordEngine owns the active Concord RPC session and live stream projections.
 type concordEngine struct {
+	initMu         sync.Mutex
 	mu             sync.RWMutex
 	rpc            *concordRPC
 	driver         concordDriver
@@ -491,6 +492,9 @@ func (e *concordEngine) client() (*concordRPC, error) {
 }
 
 func (e *concordEngine) Init(ctx context.Context, homeDir string, sdkInt int) error {
+	e.initMu.Lock()
+	defer e.initMu.Unlock()
+
 	driver := activeConcordDriver()
 	e.mu.Lock()
 	e.homeDir = homeDir
@@ -523,6 +527,12 @@ func (e *concordEngine) Init(ctx context.Context, homeDir string, sdkInt int) er
 	}
 
 	e.mu.Lock()
+	if e.rpc != nil && !e.rpc.closed.Load() && e.driver == driver {
+		existing := e.rpc
+		e.mu.Unlock()
+		rpc.Close()
+		return e.initCore(ctx, existing, homeDir, sdkInt)
+	}
 	e.closeLocked()
 	e.rpc = rpc
 	e.driver = driver

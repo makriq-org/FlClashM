@@ -2094,7 +2094,16 @@ fn verify_response_envelope(
         if let Some(want_count) = ok.collection_count {
             let actual_count = match result {
                 Value::Array(arr) => arr.len(),
-                Value::Object(map) => map.len(),
+                Value::Object(map) => map
+                    .get("collections")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        assert_err(
+                            step_name,
+                            "expected object result to contain `collections` map for collectionCount",
+                        )
+                    })?
+                    .len(),
                 other => {
                     return Err(assert_err(
                         step_name,
@@ -2542,6 +2551,32 @@ mod tests {
         assert!(
             verify_response_envelope("count_bad", &non_obj_resp, Some(&check_count_bad), None)
                 .is_err()
+        );
+
+        // For object results, collectionCount counts entries in `result.collections` (matching Go).
+        let collections_resp = ResponseEnvelope::ok(
+            "op-cols",
+            json!({ "collections": { "a": {}, "b": {} }, "other": 1 }),
+        );
+        verify_response_envelope(
+            "collections_count_ok",
+            &collections_resp,
+            Some(&check_count_ok),
+            None,
+        )
+        .expect("object collections count=2 must pass");
+        let check_count_one = OkCheck {
+            collection_count: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            verify_response_envelope(
+                "collections_count_bad",
+                &collections_resp,
+                Some(&check_count_one),
+                None,
+            )
+            .is_err()
         );
 
         // pathEquals and errorContains are enforced strictly.

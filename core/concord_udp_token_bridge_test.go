@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -283,14 +284,20 @@ func TestUDPTokenBridgeIdleTimeoutAndClientPinning(t *testing.T) {
 	if _, err := ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := readSOCKS5Reply(ctrl); err != nil {
-		t.Fatal(err)
+	replyBytes, relayAddr, err := readSOCKS5Reply(ctrl)
+	if err != nil || len(replyBytes) < 2 || replyBytes[1] != 0x00 || relayAddr == nil {
+		t.Fatalf("UDP ASSOCIATE failed: reply=%v relay=%v err=%v", replyBytes, relayAddr, err)
 	}
 
 	// With no UDP traffic, the idle watchdog must close the control socket promptly.
 	_ = ctrl.SetReadDeadline(time.Now().Add(time.Second))
 	var b [1]byte
-	if _, err := ctrl.Read(b[:]); err == nil {
+	_, err = ctrl.Read(b[:])
+	if err == nil {
 		t.Fatal("expected idle UDP association to close after idleTimeout")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("timed out waiting for idle UDP association to close: %v", err)
 	}
 }

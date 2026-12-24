@@ -439,6 +439,7 @@ func TestRoutingGraphConcurrentWithLiveUpdateHasNoDataRace(t *testing.T) {
 		for range 50 {
 			graph, err := (backendInspection{}).RoutingGraph(context.Background())
 			if err != nil {
+				t.Errorf("RoutingGraph failed: %v", err)
 				return
 			}
 			if graph.DialerProxies["Exit"] != "Entry" {
@@ -448,4 +449,63 @@ func TestRoutingGraphConcurrentWithLiveUpdateHasNoDataRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestConcordEngineConcurrentInitDoesNotDestroyAppliedResources(t *testing.T) {
+	driver := newMockConcordDriver(func(method string, _ json.RawMessage, _ *mockConcordSession) (any, error) {
+		if method == "core.hello" {
+			time.Sleep(15 * time.Millisecond)
+		}
+		return nil, nil
+	})
+	restore := setConcordDriverForTest(driver)
+	t.Cleanup(func() {
+		engine.Close()
+		restore()
+	})
+	engine.Close()
+
+	homeDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- engine.Init(ctx, homeDir, 35)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent engine.Init failed: %v", err)
+		}
+	}
+
+	driver.mu.Lock()
+	openedSessions := len(driver.sessions)
+	driver.mu.Unlock()
+	if openedSessions != 1 {
+		t.Fatalf("concurrent Init opened %d sessions, want 1", openedSessions)
+	}
+
+	if err := engine.ApplyConfig(ctx, defaultRawConfigMap(), nil, ""); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
+	portBefore := engine.internalSocksPort.Load()
+	if portBefore <= 0 {
+		t.Fatalf("expected positive internalSocksPort after ApplyConfig, got %d", portBefore)
+	}
+
+	// A follow-up Init on the same live driver must reuse the session and keep applied resources intact.
+	if err := engine.Init(ctx, homeDir, 35); err != nil {
+		t.Fatalf("second Init failed: %v", err)
+	}
+	if portAfter := engine.internalSocksPort.Load(); portAfter != portBefore {
+		t.Fatalf("internalSocksPort changed after re-Init: got %d, want %d", portAfter, portBefore)
+	}
 }

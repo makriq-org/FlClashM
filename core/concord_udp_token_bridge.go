@@ -262,10 +262,10 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 		if idleTimeout <= 0 {
 			idleTimeout = defaultUDPBridgeIdleTimeout
 		}
-		var lastActivity atomic.Int64
-		lastActivity.Store(time.Now().UnixNano())
+		assocStart := time.Now()
+		var lastActivityNs atomic.Int64
 		touch := func() {
-			lastActivity.Store(time.Now().UnixNano())
+			lastActivityNs.Store(int64(time.Since(assocStart)))
 		}
 
 		assocDone := make(chan struct{})
@@ -293,7 +293,7 @@ func (b *udpTokenBridge) handleConn(client net.Conn) {
 				case <-assocDone:
 					return
 				case <-ticker.C:
-					if time.Since(time.Unix(0, lastActivity.Load())) >= idleTimeout {
+					if time.Since(assocStart)-time.Duration(lastActivityNs.Load()) >= idleTimeout {
 						closeAll()
 						return
 					}

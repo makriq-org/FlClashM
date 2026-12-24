@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -241,14 +242,30 @@ func TestControllerWSRejectsUnmaskedAndOversizedControlFrames(t *testing.T) {
 	server := httptest.NewServer(router)
 	defer server.Close()
 
+	assertClosedOrCloseFrame := func(label string, conn net.Conn, r *bufio.Reader) {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		var head [2]byte
+		_, err := io.ReadFull(r, head[:])
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				t.Fatalf("%s: timed out waiting for server to close WebSocket: %v", label, err)
+			}
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("%s: unexpected read error: %v", label, err)
+			}
+			return
+		}
+		if (head[0] & 0x0f) != 0x8 {
+			t.Fatalf("%s: expected close frame (0x8), got opcode 0x%x", label, head[0]&0x0f)
+		}
+	}
+
 	// Unmasked client ping must close the connection per RFC 6455 section 5.1.
 	conn, reader := dialTestControllerWS(t, server.URL, "/logs?token=tok")
 	_, _ = conn.Write([]byte{0x89, 0x02, 'h', 'i'})
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	var closeHead [2]byte
-	if _, err := io.ReadFull(reader, closeHead[:]); err == nil && (closeHead[0]&0x0f) != 0x8 {
-		t.Fatalf("expected close frame for unmasked client frame, got opcode 0x%x", closeHead[0]&0x0f)
-	}
+	assertClosedOrCloseFrame("unmasked frame", conn, reader)
 	_ = conn.Close()
 
 	// Oversized masked ping (>125 bytes) must close the connection per RFC 6455 section 5.5.
@@ -258,10 +275,7 @@ func TestControllerWSRejectsUnmaskedAndOversizedControlFrames(t *testing.T) {
 	oversized[1] = 0x80 | 126
 	binary.BigEndian.PutUint16(oversized[2:4], 126)
 	_, _ = conn2.Write(oversized)
-	_ = conn2.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := io.ReadFull(reader2, closeHead[:]); err == nil && (closeHead[0]&0x0f) != 0x8 {
-		t.Fatalf("expected close frame for oversized control frame, got opcode 0x%x", closeHead[0]&0x0f)
-	}
+	assertClosedOrCloseFrame("oversized control frame", conn2, reader2)
 	_ = conn2.Close()
 
 	// Concurrent closeControllerWebSockets epoch change rejects stale registration.

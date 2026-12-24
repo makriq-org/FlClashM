@@ -404,7 +404,8 @@ func TestDecodeShareLinksEdgeCases(t *testing.T) {
 		t.Fatalf("ssr IPv6 fields = %v", ssrProxies[0])
 	}
 
-	// Hysteria2 with IPv6 host and port hopping decodes server, first port, and ports list.
+	// Hysteria2 with IPv6 host and port hopping decodes server, first port, and ports list,
+	// and preserves ports on re-export via EncodeLinks.
 	hy2V6 := "hy2://pw@[2001:db8::1]:443,8443-8450?sni=v6.example#hy2-v6"
 	hy2Proxies, err := decodeV2RaySubscription([]byte(hy2V6))
 	if err != nil || len(hy2Proxies) != 1 {
@@ -412,5 +413,13 @@ func TestDecodeShareLinksEdgeCases(t *testing.T) {
 	}
 	if hy2Proxies[0]["server"] != "2001:db8::1" || hy2Proxies[0]["port"] != "443" || hy2Proxies[0]["ports"] != "443,8443-8450" {
 		t.Fatalf("hy2 IPv6 fields = %v", hy2Proxies[0])
+	}
+	reencoded := EncodeLinks(hy2Proxies)
+	if len(reencoded) != 1 || !strings.Contains(reencoded[0], "[2001:db8::1]:443,8443-8450") {
+		t.Fatalf("hy2 IPv6 re-export lost ports: got %v", reencoded)
+	}
+	redecoded, err := decodeV2RaySubscription([]byte(reencoded[0]))
+	if err != nil || len(redecoded) != 1 || redecoded[0]["ports"] != "443,8443-8450" || redecoded[0]["server"] != "2001:db8::1" {
+		t.Fatalf("hy2 IPv6 round-trip failed: %v, err=%v", redecoded, err)
 	}
 }
