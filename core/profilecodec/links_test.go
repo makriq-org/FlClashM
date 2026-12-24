@@ -1,6 +1,7 @@
 package profilecodec
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
@@ -377,5 +378,39 @@ func TestDecodeShareLinksEdgeCases(t *testing.T) {
 	}
 	if got := fmt.Sprint(lookupField(realmProxies[0], "realm-opts.token")); got != "a/b" {
 		t.Errorf("realm-opts.token = %q, want a/b", got)
+	}
+
+	// Malformed ss:// must not pollute duplicate name counters for subsequent valid links.
+	badThenGood := "ss://not-valid-base64!!!#Shared\ntrojan://pw@good.example:443#Shared"
+	cleanProxies, err := decodeV2RaySubscription([]byte(badThenGood))
+	if err != nil || len(cleanProxies) != 1 || cleanProxies[0]["name"] != "Shared" {
+		t.Fatalf("malformed ss polluted names: got %v, err=%v", cleanProxies, err)
+	}
+
+	// Empty-host / empty-port broken links must be skipped.
+	for _, broken := range []string{"trojan://#empty", "tuic://#empty", "hysteria://#empty", "hy2://#empty", "ss://#empty"} {
+		if got := DecodeLinks([]string{broken}); len(got[0]) != 0 {
+			t.Fatalf("broken link %q decoded to %v, want empty", broken, got[0])
+		}
+	}
+
+	// SSR with IPv6 host decodes cleanly.
+	ssrBody := base64.RawURLEncoding.EncodeToString([]byte("[2001:db8::1]:443:origin:aes-256-cfb:plain:cGFzcw/?remarks=djY"))
+	ssrProxies, err := decodeV2RaySubscription([]byte("ssr://" + ssrBody))
+	if err != nil || len(ssrProxies) != 1 {
+		t.Fatalf("ssr IPv6 decoded as %v, err=%v", ssrProxies, err)
+	}
+	if ssrProxies[0]["server"] != "2001:db8::1" || ssrProxies[0]["port"] != "443" || ssrProxies[0]["name"] != "v6" {
+		t.Fatalf("ssr IPv6 fields = %v", ssrProxies[0])
+	}
+
+	// Hysteria2 with IPv6 host and port hopping decodes server, first port, and ports list.
+	hy2V6 := "hy2://pw@[2001:db8::1]:443,8443-8450?sni=v6.example#hy2-v6"
+	hy2Proxies, err := decodeV2RaySubscription([]byte(hy2V6))
+	if err != nil || len(hy2Proxies) != 1 {
+		t.Fatalf("hy2 IPv6 port hopping decoded as %v, err=%v", hy2Proxies, err)
+	}
+	if hy2Proxies[0]["server"] != "2001:db8::1" || hy2Proxies[0]["port"] != "443" || hy2Proxies[0]["ports"] != "443,8443-8450" {
+		t.Fatalf("hy2 IPv6 fields = %v", hy2Proxies[0])
 	}
 }

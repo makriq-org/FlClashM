@@ -173,9 +173,9 @@ func decodeSS(scheme, line string, names map[string]int, out *[]map[string]any) 
 	if err != nil {
 		return
 	}
-	name := uniqueProxyName(names, u.Fragment)
+	fragment := u.Fragment
 	if u.Port() == "" {
-		decoded, ok := decodeBase64Std(strings.TrimRight(u.Host, "="))
+		decoded, ok := decodeBase64Any(strings.TrimRight(u.Host, "="))
 		if !ok {
 			return
 		}
@@ -184,6 +184,9 @@ func decodeSS(scheme, line string, names map[string]int, out *[]map[string]any) 
 			return
 		}
 		u = reparsed
+	}
+	if u.Hostname() == "" || u.Port() == "" {
+		return
 	}
 	var cipher, password string
 	if u.User != nil {
@@ -209,6 +212,10 @@ func decodeSS(scheme, line string, names map[string]int, out *[]map[string]any) 
 			}
 		}
 	}
+	if cipher == "" {
+		return
+	}
+	name := uniqueProxyName(names, fragment)
 	m := map[string]any{
 		"name":     name,
 		"type":     scheme,
@@ -263,7 +270,15 @@ func decodeSSR(scheme, body string, names map[string]int, out *[]map[string]any)
 		return
 	}
 	parts := strings.Split(before, ":")
-	if len(parts) != 6 {
+	if len(parts) < 6 {
+		return
+	}
+	// Parse the last 5 fields from the right so IPv6 addresses containing ':'
+	// remain intact as the server field.
+	n := len(parts)
+	server := strings.TrimPrefix(strings.TrimSuffix(strings.Join(parts[:n-5], ":"), "]"), "[")
+	port, protocol, cipher, obfs, passEnc := parts[n-5], parts[n-4], parts[n-3], parts[n-2], parts[n-1]
+	if server == "" || port == "" {
 		return
 	}
 	urlSafe := func(s string) string {
@@ -284,12 +299,12 @@ func decodeSSR(scheme, body string, names map[string]int, out *[]map[string]any)
 	m := map[string]any{
 		"name":     uniqueProxyName(names, decodeURLSafe(query.Get("remarks"))),
 		"type":     scheme,
-		"server":   parts[0],
-		"port":     parts[1],
-		"protocol": parts[2],
-		"cipher":   parts[3],
-		"obfs":     parts[4],
-		"password": decodeURLSafe(parts[5]),
+		"server":   server,
+		"port":     port,
+		"protocol": protocol,
+		"cipher":   cipher,
+		"obfs":     obfs,
+		"password": decodeURLSafe(passEnc),
 		"udp":      true,
 	}
 	setNonEmpty(m, "obfs-param", decodeURLSafe(query.Get("obfsparam")))
@@ -610,7 +625,7 @@ func decodeVmess(scheme, body, line string, names map[string]int, out *[]map[str
 
 func decodeTrojan(scheme, line string, names map[string]int, out *[]map[string]any) {
 	u, err := url.Parse(line)
-	if err != nil {
+	if err != nil || u.Hostname() == "" || u.Port() == "" {
 		return
 	}
 	q := u.Query()
@@ -649,7 +664,7 @@ func decodeTrojan(scheme, line string, names map[string]int, out *[]map[string]a
 
 func decodeHysteria(scheme, line string, names map[string]int, out *[]map[string]any) {
 	u, err := url.Parse(line)
-	if err != nil {
+	if err != nil || u.Hostname() == "" || u.Port() == "" {
 		return
 	}
 	q := u.Query()
@@ -693,14 +708,20 @@ func splitHysteria2Ports(line string) (string, string) {
 	if atUser := strings.LastIndexByte(auth, '@'); atUser >= 0 {
 		userinfo, auth = auth[:atUser+1], auth[atUser+1:]
 	}
-	if strings.ContainsRune(auth, ']') {
-		return line, ""
+	var host, ports string
+	if strings.HasPrefix(auth, "[") {
+		closeBracket := strings.IndexByte(auth, ']')
+		if closeBracket < 0 || closeBracket+1 >= len(auth) || auth[closeBracket+1] != ':' {
+			return line, ""
+		}
+		host, ports = auth[:closeBracket+1], auth[closeBracket+2:]
+	} else {
+		colon := strings.LastIndexByte(auth, ':')
+		if colon < 0 {
+			return line, ""
+		}
+		host, ports = auth[:colon], auth[colon+1:]
 	}
-	colon := strings.LastIndexByte(auth, ':')
-	if colon < 0 {
-		return line, ""
-	}
-	host, ports := auth[:colon], auth[colon+1:]
 	if !strings.ContainsAny(ports, ",-") {
 		return line, ""
 	}
@@ -716,7 +737,7 @@ func decodeHysteria2(scheme, line string, names map[string]int, out *[]map[strin
 	realm := strings.HasSuffix(scheme, "+realm")
 	hopLine, ports := splitHysteria2Ports(line)
 	u, err := url.Parse(hopLine)
-	if err != nil {
+	if err != nil || u.Hostname() == "" {
 		return
 	}
 	q := u.Query()
@@ -771,7 +792,7 @@ func decodeHysteria2(scheme, line string, names map[string]int, out *[]map[strin
 
 func decodeTuic(scheme, line string, names map[string]int, out *[]map[string]any) {
 	u, err := url.Parse(line)
-	if err != nil {
+	if err != nil || u.Hostname() == "" || u.Port() == "" {
 		return
 	}
 	q := u.Query()
