@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "id": "service_ip_quality_cache",
+  "description": "ipQuality.get caches ipinfo.io responses for 72h, classifies hosting orgs, bypasses cache on refresh=true, refetches after TTL expiry, and rejects loopback/private IPs.",
+  "seed": {
+    "nowRfc3339": "2026-11-01T00:00:00Z",
+    "httpStub": {
+      "status": 200,
+      "body": "{\"ip\":\"8.8.8.8\",\"org\":\"AS15169 Google LLC\"}"
+    }
+  },
+  "steps": [
+    {
+      "action": "request",
+      "operationId": "ipq-1",
+      "method": "ipQuality.get",
+      "params": { "ip": "8.8.8.8", "refresh": false },
+      "expectOk": {
+        "pathEquals": {
+          "quality.ip": "8.8.8.8",
+          "quality.type": "hosting"
+        }
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "ipq-2-cached",
+      "method": "ipQuality.get",
+      "params": { "ip": "8.8.8.8", "refresh": false },
+      "expectOk": {
+        "pathEquals": {
+          "quality.type": "hosting"
+        }
+      }
+    },
+    {
+      "action": "assertHttpCalls",
+      "expectCount": 1
+    },
+    {
+      "action": "request",
+      "operationId": "ipq-3-refresh",
+      "method": "ipQuality.get",
+      "params": { "ip": "8.8.8.8", "refresh": true },
+      "expectOk": {
+        "pathEquals": {
+          "quality.type": "hosting"
+        }
+      }
+    },
+    {
+      "action": "assertHttpCalls",
+      "expectCount": 2
+    },
+    {
+      "action": "advanceSeconds",
+      "seconds": 259200
+    },
+    {
+      "action": "request",
+      "operationId": "ipq-4-expired",
+      "method": "ipQuality.get",
+      "params": { "ip": "8.8.8.8", "refresh": false },
+      "expectOk": {
+        "pathEquals": {
+          "quality.type": "hosting"
+        }
+      }
+    },
+    {
+      "action": "assertHttpCalls",
+      "expectCount": 3
+    },
+    {
+      "action": "request",
+      "operationId": "ipq-5-loopback",
+      "method": "ipQuality.get",
+      "params": { "ip": "127.0.0.1", "refresh": false },
+      "expectError": {
+        "code": "command_rejected",
+        "errorCode": "failed"
+      }
+    }
+  ]
+}

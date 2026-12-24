@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "id": "coordinator_superseding_and_cancellation",
+  "description": "Newer runtime command (stop) supersedes an in-flight blocked apply with errorCode=superseded without compiling during stop; explicit cancel marks an in-flight operation cancelled with errorCode=cancelled.",
+  "kind": "state_machine",
+  "steps": [
+    {
+      "action": "submitAndAwait",
+      "operationId": "init-apply",
+      "method": "apply",
+      "input": { "profile": "old" },
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "submitAndAwait",
+      "operationId": "init-start",
+      "method": "start",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "armBlock",
+      "step": "engine.apply"
+    },
+    {
+      "action": "submit",
+      "operationId": "slow-apply",
+      "method": "apply",
+      "input": { "profile": "late" },
+      "expectReceipt": { "status": "accepted" }
+    },
+    {
+      "action": "waitBlockEntered"
+    },
+    {
+      "action": "submit",
+      "operationId": "preempt-stop",
+      "method": "stop",
+      "expectReceipt": { "status": "accepted" }
+    },
+    {
+      "action": "recordCompileCount",
+      "as": "beforeRelease"
+    },
+    {
+      "action": "releaseBlock"
+    },
+    {
+      "action": "await",
+      "operationId": "slow-apply",
+      "expectReceipt": { "status": "cancelled", "errorCode": "superseded" }
+    },
+    {
+      "action": "await",
+      "operationId": "preempt-stop",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertCompileCountEquals",
+      "ref": "beforeRelease"
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "desiredRunning": false,
+        "appliedRunning": false,
+        "observedState": "stopped"
+      }
+    },
+    {
+      "action": "armBlock",
+      "step": "compile"
+    },
+    {
+      "action": "submit",
+      "operationId": "cancel-me",
+      "method": "apply",
+      "input": { "profile": "cancelled-profile" },
+      "expectReceipt": { "status": "accepted" }
+    },
+    {
+      "action": "waitBlockEntered"
+    },
+    {
+      "action": "cancel",
+      "operationId": "cancel-me",
+      "expectCancelled": true
+    },
+    {
+      "action": "releaseBlock"
+    },
+    {
+      "action": "await",
+      "operationId": "cancel-me",
+      "expectReceipt": { "status": "cancelled", "errorCode": "cancelled" }
+    }
+  ]
+}

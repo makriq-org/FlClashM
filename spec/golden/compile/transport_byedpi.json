@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_transport_byedpi",
+  "description": "ByeDPI external transport compilation: manual strategy with default UDP+udp-token, auto strategy list with explicit udp=false and custom SNI/test-urls.",
+  "cases": [
+    {
+      "name": "byedpi_manual_default_udp_true",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "serviceKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      },
+      "generation": 1,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-byedpi-manual",
+          "text": "proxies:\n  - {name: Bye, type: byedpi, strategy: '-d1 -s2'}\nrules: ['MATCH,Bye']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 1,
+          "securityVersion": 4,
+          "profileId": "p-byedpi-manual",
+          "proxyChecks": [
+            {
+              "name": "Bye",
+              "fieldEquals": {
+                "type": "socks5",
+                "server": "127.0.0.1",
+                "udp": true,
+                "flclashm-udp-token": true
+              }
+            }
+          ],
+          "nodeChecks": [
+            {
+              "type": "byedpi",
+              "name": "Bye",
+              "host": "127.0.0.1",
+              "portRange": [35600, 35855],
+              "udp": true,
+              "alwaysOn": false,
+              "requireAuthMetadata": true,
+              "fileChecks": [
+                {
+                  "suffix": "config.json",
+                  "contains": ["\"mode\":\"manual\"", "\"args\":\"-d1 -s2\""]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "byedpi_auto_udp_false_custom_strategies",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "serviceKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      },
+      "generation": 2,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-byedpi-auto",
+          "text": "proxies:\n  - {name: ByeAuto, type: byedpi, udp: false, strategies: ['-d1 -s2', '-o1 -r2'], sni: 'example.org', test-urls: ['https://example.org/204']}\nrules: ['MATCH,ByeAuto']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 2,
+          "securityVersion": 4,
+          "profileId": "p-byedpi-auto",
+          "proxyChecks": [
+            {
+              "name": "ByeAuto",
+              "fieldEquals": {
+                "type": "socks5",
+                "server": "127.0.0.1",
+                "udp": false
+              },
+              "absentFields": ["flclashm-udp-token"]
+            }
+          ],
+          "nodeChecks": [
+            {
+              "type": "byedpi",
+              "name": "ByeAuto",
+              "host": "127.0.0.1",
+              "portRange": [35600, 35855],
+              "udp": false,
+              "alwaysOn": false,
+              "requireAuthMetadata": true,
+              "fileChecks": [
+                {
+                  "suffix": "config.json",
+                  "contains": [
+                    "\"mode\":\"auto\"",
+                    "\"-d1 -s2\"",
+                    "\"-o1 -r2\"",
+                    "\"https://example.org/204\"",
+                    "\"example.org\""
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

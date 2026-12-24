@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "id": "service_profiles_and_settings_crud",
+  "description": "Profile CRUD (put, get, CAS revision conflict, reorder, select, delete) and settings.patch (presentation-only patch does not trigger runtime update; network/clash patch schedules runtime apply).",
+  "steps": [
+    {
+      "action": "request",
+      "operationId": "put-p1",
+      "method": "profile.put",
+      "params": {
+        "metadata": { "id": "p1", "label": "Primary" },
+        "source": "rules: ['MATCH,DIRECT']\n",
+        "select": true
+      },
+      "awaitDomain": true,
+      "captureRevisionAs": "revP1",
+      "expectReceipt": { "status": "succeeded", "profileId": "p1" }
+    },
+    {
+      "action": "request",
+      "operationId": "put-p2",
+      "method": "profile.put",
+      "params": {
+        "metadata": { "id": "p2", "label": "Secondary" },
+        "source": "rules: ['MATCH,REJECT']\n"
+      },
+      "awaitDomain": true,
+      "captureRevisionAs": "revAfterP2",
+      "expectReceipt": { "status": "succeeded", "profileId": "p2" }
+    },
+    {
+      "action": "request",
+      "operationId": "reorder-1",
+      "method": "profile.reorder",
+      "params": {
+        "profileIds": ["p2", "p1"],
+        "expectedRevisionRef": "revAfterP2"
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "profileIds": ["p2", "p1"],
+        "currentProfileId": "p1"
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "select-p2",
+      "method": "profile.select",
+      "params": { "profileId": "p2" },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded", "profileId": "p2" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "currentProfileId": "p2"
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "stale-put-p1",
+      "method": "profile.put",
+      "params": {
+        "metadata": { "id": "p1", "label": "Stale Update" },
+        "expectedRevision": 1
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "failed", "errorCode": "conflict" }
+    },
+    {
+      "action": "request",
+      "operationId": "start-rt",
+      "method": "runtime.start",
+      "params": {},
+      "awaitRuntime": true,
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "request",
+      "operationId": "ui-only-patch",
+      "method": "settings.patch",
+      "params": {
+        "patch": {
+          "appSetting": { "openLogs": true, "autoCheckUpdate": true }
+        }
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded", "hasRuntimeOperationId": false }
+    },
+    {
+      "action": "request",
+      "operationId": "clash-patch",
+      "method": "settings.patch",
+      "params": {
+        "patch": {
+          "patchClashConfig": { "log-level": "info" }
+        }
+      },
+      "awaitDomain": true,
+      "awaitLinkedRuntime": true,
+      "expectReceipt": { "status": "succeeded", "hasRuntimeOperationId": true }
+    },
+    {
+      "action": "request",
+      "operationId": "delete-p1",
+      "method": "profile.delete",
+      "params": {
+        "profileId": "p1",
+        "expectedRevisionRef": "revP1"
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "assertSnapshot",
+      "expect": {
+        "profileIds": ["p2"]
+      }
+    }
+  ]
+}

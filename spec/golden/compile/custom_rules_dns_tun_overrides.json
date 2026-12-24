@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_custom_rules_dns_tun_overrides",
+  "description": "Custom rules via overrideData (added and override modes), overrideDns + appendSystemDns, bypassPrivate TUN route-address & auto-route=false, authentication, excludeSSIDs deduplication, and networkRules suspend rules.",
+  "cases": [
+    {
+      "name": "added_rules_bypass_private_dns_auth_and_network_rules",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 10,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-rules",
+          "text": "dns:\n  enable: true\n  nameserver: ['https://dns.quad9.net/dns-query']\nrules:\n  - 'DOMAIN,existing.example,DIRECT'\n  - 'MATCH,DIRECT'\n",
+          "metadata": {
+            "overrideData": {
+              "enable": true,
+              "rule": {
+                "type": "added",
+                "addedRules": [
+                  { "value": "DOMAIN,added.example,REJECT" }
+                ]
+              }
+            }
+          }
+        },
+        "settings": {
+          "overrideDns": true,
+          "patchClashConfig": {
+            "dns": {
+              "enable": true,
+              "enhanced-mode": "fake-ip",
+              "nameserver": ["https://1.1.1.1/dns-query"]
+            }
+          },
+          "networkProps": {
+            "routeMode": "bypassPrivate",
+            "appendSystemDns": true,
+            "authentication": {
+              "enable": true,
+              "username": "alice",
+              "password": "secret"
+            }
+          },
+          "excludeSSIDs": ["OfficeWiFi", "", "OfficeWiFi", "HomeWiFi"],
+          "networkRules": [
+            { "enabled": true, "action": "suspend", "ssid": "TrustedLAN" },
+            { "enabled": false, "action": "suspend", "transport": "cellular" },
+            { "enabled": true, "action": "suspend", "transport": "ethernet" }
+          ]
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 10,
+          "securityVersion": 4,
+          "profileId": "p-rules",
+          "excludeSsids": ["OfficeWiFi", "HomeWiFi"],
+          "suspendRules": [
+            { "transport": "wifi", "ssid": "TrustedLAN" },
+            { "transport": "ethernet" }
+          ],
+          "configChecks": [
+            { "path": ["rules"], "equals": ["DOMAIN,added.example,REJECT", "DOMAIN,existing.example,DIRECT", "MATCH,DIRECT"] },
+            { "path": ["dns", "nameserver"], "equals": ["https://1.1.1.1/dns-query", "system://"] },
+            { "path": ["tun", "auto-route"], "equals": false },
+            { "path": ["tun", "route-address"], "contains": "1.0.0.0/8" },
+            { "path": ["authentication"], "equals": ["alice:secret"] }
+          ]
+        }
+      }
+    },
+    {
+      "name": "override_rules_replaces_profile_rules",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 11,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-override",
+          "text": "rules:\n  - 'DOMAIN,old.example,DIRECT'\n  - 'MATCH,DIRECT'\n",
+          "metadata": {
+            "overrideData": {
+              "enable": true,
+              "rule": {
+                "type": "override",
+                "overrideRules": [
+                  { "value": "MATCH,REJECT" }
+                ]
+              }
+            }
+          }
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 11,
+          "securityVersion": 4,
+          "profileId": "p-override",
+          "configChecks": [
+            { "path": ["rules"], "equals": ["MATCH,REJECT"] }
+          ]
+        }
+      }
+    }
+  ]
+}

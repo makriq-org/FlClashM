@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "id": "coordinator_idempotency_and_operation_id_conflict",
+  "description": "Idempotent retry with canonically equivalent JSON returns original succeeded receipt with zero side effects; reusing operationId with a different payload or method is rejected with zero side effects.",
+  "kind": "state_machine",
+  "steps": [
+    {
+      "action": "submitAndAwait",
+      "operationId": "same-op",
+      "method": "apply",
+      "inputRaw": "{\"a\":1,\"b\":2}",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "recordCallCount",
+      "as": "afterFirst"
+    },
+    {
+      "action": "submit",
+      "operationId": "same-op",
+      "method": "apply",
+      "inputRaw": "{ \"b\": 2, \"a\": 1 }",
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "submitExpectError",
+      "operationId": "same-op",
+      "method": "apply",
+      "inputRaw": "{\"a\":2}",
+      "expectErrorContains": "operation"
+    },
+    {
+      "action": "submitExpectError",
+      "operationId": "same-op",
+      "method": "stop",
+      "expectErrorContains": "operation"
+    },
+    {
+      "action": "submitExpectError",
+      "apiVersion": 2,
+      "operationId": "same-op",
+      "method": "apply",
+      "inputRaw": "{\"a\":1,\"b\":2}",
+      "expectErrorContains": "version"
+    },
+    {
+      "action": "assertCallCountEquals",
+      "ref": "afterFirst"
+    }
+  ]
+}

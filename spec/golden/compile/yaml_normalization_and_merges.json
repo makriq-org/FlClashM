@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_yaml_normalization_and_merges",
+  "description": "YAML merge keys (legacy last-merge-wins), scalar/numeric keys, sniffer port stringification, hosts splitting, nameserver-policy declaration order preservation, and explicit empty vs default testUrl.",
+  "cases": [
+    {
+      "name": "yaml_merges_order_sniffer_hosts_and_default_test_url",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 7,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "yaml-1",
+          "textFile": "profiles/yaml_merges.yaml",
+          "metadata": {
+            "label": "YAML Profile"
+          }
+        },
+        "settings": {
+          "patchClashConfig": {
+            "hosts": {
+              "multi.example.com": "1.1.1.1, 8.8.8.8",
+              "single.example.com": "9.9.9.9"
+            }
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 7,
+          "securityVersion": 4,
+          "profileId": "yaml-1",
+          "testUrl": "https://www.gstatic.com/generate_204",
+          "closeConnectionsOnSelect": true,
+          "configChecks": [
+            { "path": ["proxies", "0", "name"], "equals": "yes" },
+            { "path": ["proxies", "0", "port"], "equals": 82 },
+            { "path": ["proxies", "0", "keep"], "equals": true },
+            { "path": ["proxies", "0", "10"], "equals": "ten" },
+            { "path": ["merged-order", "port"], "equals": 81 },
+            { "path": ["sniffer", "sniff", "TLS", "ports"], "equals": ["443", "8443"] },
+            { "path": ["hosts", "multi.example.com"], "equals": ["1.1.1.1", "8.8.8.8"] },
+            { "path": ["hosts", "single.example.com"], "equals": "9.9.9.9" },
+            { "path": ["profile", "store-selected"], "equals": false },
+            { "path": ["dns", "nameserver-policy"], "keyOrder": ["zeta.example.com", "alpha.example.com", "mid.example.com"] },
+            { "path": ["rules"], "equals": ["MATCH,DIRECT"] }
+          ],
+          "coreStateChecks": [
+            { "path": ["current-profile-name"], "equals": "YAML Profile" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "explicit_empty_test_url_retained",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 2,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "empty-test-url",
+          "text": "rules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {
+          "appSetting": {
+            "testUrl": "",
+            "closeConnections": false
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 2,
+          "securityVersion": 4,
+          "profileId": "empty-test-url",
+          "testUrl": "",
+          "closeConnectionsOnSelect": false,
+          "coreStateChecks": [
+            { "path": ["current-profile-name"], "equals": "empty-test-url" }
+          ]
+        }
+      }
+    }
+  ]
+}

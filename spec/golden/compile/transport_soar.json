@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_transport_soar",
+  "description": "Soar external transport compilation: zone normalization, Ed25519 base64 pubkey, small direct resolvers (discover=false) vs builtin:ru+global (discover=true), tcp modes, and always-on.",
+  "cases": [
+    {
+      "name": "soar_explicit_small_resolvers_skip_discovery",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "serviceKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      },
+      "generation": 1,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-soar-small",
+          "text": "proxies:\n  - {name: Soar, type: soar, zone: 'T.Example.COM.', pubkey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', tcp: only, always-on: true, resolvers: ['1.1.1.1', '8.8.8.8:5353']}\nrules: ['MATCH,Soar']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 1,
+          "securityVersion": 4,
+          "profileId": "p-soar-small",
+          "nodeChecks": [
+            {
+              "type": "soar",
+              "name": "Soar",
+              "host": "127.0.0.1",
+              "portRange": [36800, 37055],
+              "udp": false,
+              "alwaysOn": true,
+              "requireAuthMetadata": true,
+              "metadataEquals": {
+                "depends-on-system-dns": "false",
+                "soar-discover": "false",
+                "display-tcp": "only"
+              },
+              "fileChecks": [
+                {
+                  "suffix": "config.template.json",
+                  "contains": [
+                    "\"zone\":\"t.example.com\"",
+                    "\"tcp\":\"only\"",
+                    "\"discover\":false",
+                    "\"1.1.1.1:53\"",
+                    "\"8.8.8.8:5353\""
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "soar_builtin_resolvers_enable_discovery",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"],
+        "serviceKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+      },
+      "generation": 2,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "p-soar-discover",
+          "text": "proxies:\n  - {name: SoarAuto, type: soar, zone: t.example.com, pubkey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', resolvers: ['system', '1.1.1.1:5353', 'builtin:ru', 'builtin:global']}\nrules: ['MATCH,SoarAuto']\n",
+          "metadata": {}
+        },
+        "settings": {}
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 2,
+          "securityVersion": 4,
+          "profileId": "p-soar-discover",
+          "nodeChecks": [
+            {
+              "type": "soar",
+              "name": "SoarAuto",
+              "host": "127.0.0.1",
+              "portRange": [36800, 37055],
+              "udp": false,
+              "alwaysOn": false,
+              "requireAuthMetadata": true,
+              "metadataEquals": {
+                "depends-on-system-dns": "true",
+                "soar-discover": "true",
+                "display-tcp": "auto"
+              },
+              "fileChecks": [
+                {
+                  "suffix": "config.template.json",
+                  "contains": [
+                    "\"discover\":true",
+                    "@flclashm-system-dns@",
+                    "\"77.88.8.8:53\""
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

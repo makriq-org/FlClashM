@@ -1,0 +1,243 @@
+{
+  "schemaVersion": 1,
+  "id": "compile_security_policy_android",
+  "description": "Android SecurityPolicy: provider special headers (flclashm/flclashx precedence, noglobal, androidsecure, onlytun), mixed-port opt-in/ownership, external-ui sandboxing + diagnostic, HTTP provider path sandboxing, secret trimming, and overrideNetworkSettings ordering.",
+  "cases": [
+    {
+      "name": "androidsecure_noglobal_onlytun_and_provider_hints",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 7,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "profile-sec-1",
+          "text": "mixed-port: 9091\nipv6: false\nfind-process-mode: invalid\nlog-level: warning\ntun: {enable: false, stack: system}\ndns: {enable: false}\nsecret: '  token  '\nexternal-ui: /private/path\nproxy-groups: [{name: Auto, description: Description, type: url-test, lazy: false}]\nproxy-providers: {one: {type: http, url: 'https://example.com/p.yaml', path: /unsafe}}\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {
+            "providerHeaders": {
+              "flclashm-special": "NOGLOBAL, androidsecure, onlytun"
+            },
+            "selectedMap": {
+              "Auto": "DIRECT"
+            }
+          }
+        },
+        "settings": {
+          "patchClashConfig": {
+            "mode": "global",
+            "find-process-mode": "strict",
+            "tun": {
+              "enable": false
+            }
+          },
+          "vpnProps": {
+            "enable": true,
+            "systemProxy": true,
+            "accessControl": {
+              "enable": true,
+              "mode": "acceptSelected",
+              "acceptList": ["com.makriq.flclash", "com.example.app"]
+            }
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 7,
+          "securityVersion": 4,
+          "profileId": "profile-sec-1",
+          "diagnostics": [
+            "Android ignored unsupported local profile path `external-ui`."
+          ],
+          "selectedMap": {
+            "Auto": "DIRECT"
+          },
+          "configChecks": [
+            { "path": ["mode"], "equals": "rule" },
+            { "path": ["mixed-port"], "equals": 0 },
+            { "path": ["ipv6"], "equals": false },
+            { "path": ["find-process-mode"], "equals": "strict" },
+            { "path": ["log-level"], "equals": "warning" },
+            { "path": ["secret"], "equals": "token" },
+            { "path": ["interface-name"], "equals": "" },
+            { "path": ["external-ui"], "equals": "/home/test/zashboard" },
+            { "path": ["tun", "enable"], "equals": false },
+            { "path": ["tun", "stack"], "equals": "system" },
+            { "path": ["proxy-groups", "0", "lazy"], "equals": false },
+            { "path": ["proxy-providers", "one", "path"], "equals": "/home/test/profiles/providers/profile-sec-1/proxies/604fd1832d57d37f9ebf1122c4293ea4" },
+            { "path": ["dns", "nameserver"], "contains": "system://" }
+          ],
+          "coreStateChecks": [
+            { "path": ["vpn-props", "systemProxy"], "equals": false },
+            { "path": ["vpn-props", "accessControl", "mode"], "equals": "acceptSelected" },
+            { "path": ["vpn-props", "accessControl", "acceptList"], "equals": ["com.example.app"] }
+          ]
+        }
+      }
+    },
+    {
+      "name": "modern_empty_special_header_overrides_legacy_flclashx",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 3,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "profile-modern-win",
+          "text": "mixed-port: 17890\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {
+            "providerHeaders": {
+              "flclashm-special": "",
+              "flclashx-special": "noglobal,androidsecure,onlytun",
+              "flclashm-androidsecure": "true"
+            }
+          }
+        },
+        "settings": {
+          "patchClashConfig": {
+            "mode": "global"
+          },
+          "vpnProps": {
+            "enable": true,
+            "systemProxy": true
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 3,
+          "securityVersion": 4,
+          "profileId": "profile-modern-win",
+          "configChecks": [
+            { "path": ["mode"], "equals": "global" },
+            { "path": ["mixed-port"], "equals": 17890 }
+          ],
+          "coreStateChecks": [
+            { "path": ["vpn-props", "systemProxy"], "equals": true }
+          ]
+        }
+      }
+    },
+    {
+      "name": "android_mixed_port_legacy_default_zero_vs_owned",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 4,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "mixed-port-legacy",
+          "text": "proxies: []\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {
+          "patchClashConfig": {
+            "mixed-port": 7890
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 4,
+          "securityVersion": 4,
+          "profileId": "mixed-port-legacy",
+          "configChecks": [
+            { "path": ["mixed-port"], "equals": 0 }
+          ]
+        }
+      }
+    },
+    {
+      "name": "android_mixed_port_user_owned_honored",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 5,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "mixed-port-owned",
+          "text": "proxies: []\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {}
+        },
+        "settings": {
+          "patchClashConfig": {
+            "mixed-port": 7890
+          },
+          "appSetting": {
+            "ownedSettings": ["clash.mixed-port"]
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 5,
+          "securityVersion": 4,
+          "profileId": "mixed-port-owned",
+          "configChecks": [
+            { "path": ["mixed-port"], "equals": 7890 }
+          ]
+        }
+      }
+    },
+    {
+      "name": "override_network_settings_ignores_provider_hints_but_keeps_security",
+      "capabilities": {
+        "platform": "android",
+        "homeDir": "/home/test",
+        "profilesDir": "/home/test/profiles",
+        "selfPackages": ["com.makriq.flclash"]
+      },
+      "generation": 6,
+      "input": {
+        "version": 1,
+        "profile": {
+          "id": "override-hints",
+          "text": "ipv6: false\ntun: {stack: system}\nmixed-port: 9091\nrules: ['MATCH,DIRECT']\n",
+          "metadata": {
+            "providerHeaders": {
+              "flclashm-androidsecure": "true"
+            }
+          }
+        },
+        "settings": {
+          "appSetting": {
+            "overrideNetworkSettings": true
+          }
+        }
+      },
+      "expect": {
+        "ok": {
+          "planVersion": 1,
+          "generation": 6,
+          "securityVersion": 4,
+          "profileId": "override-hints",
+          "configChecks": [
+            { "path": ["ipv6"], "equals": true },
+            { "path": ["tun", "stack"], "equals": "mixed" },
+            { "path": ["mixed-port"], "equals": 0 }
+          ]
+        }
+      }
+    }
+  ]
+}

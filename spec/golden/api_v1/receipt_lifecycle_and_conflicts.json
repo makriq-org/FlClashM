@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 1,
+  "id": "api_v1_receipt_lifecycle_and_conflicts",
+  "description": "Cross-language API v1 dispatcher checks: capabilities, snapshot, settings.get, runtime command idempotency, same-namespace and cross-namespace operationId conflict rejection, and operation.get lookup.",
+  "steps": [
+    {
+      "name": "query_capabilities",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "q-cap",
+        "method": "capabilities",
+        "params": {}
+      },
+      "expectOk": {
+        "exact": {
+          "apiVersion": 1,
+          "storageVersion": 1,
+          "platform": "android",
+          "transports": [
+            "naiveproxy",
+            "olcrtc",
+            "byedpi",
+            "stormdns",
+            "qwdtt",
+            "soar"
+          ]
+        }
+      }
+    },
+    {
+      "name": "query_snapshot_shape",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "q-snap",
+        "method": "snapshot",
+        "params": {}
+      },
+      "expectOk": {
+        "requiredKeys": ["apiVersion", "seq", "runtime", "catalog"],
+        "fieldEquals": {
+          "apiVersion": 1
+        }
+      }
+    },
+    {
+      "name": "query_settings_get_object",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "q-settings",
+        "method": "settings.get",
+        "params": {}
+      },
+      "expectOk": {
+        "isObject": true
+      }
+    },
+    {
+      "name": "runtime_stop_accepts_and_returns_receipt",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "rt-op-1",
+        "method": "runtime.stop",
+        "params": {}
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "rt-op-1"
+        },
+        "statusOneOf": ["accepted", "succeeded"]
+      }
+    },
+    {
+      "name": "runtime_stop_idempotent_retry",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "rt-op-1",
+        "method": "runtime.stop",
+        "params": {}
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "rt-op-1"
+        },
+        "statusOneOf": ["accepted", "succeeded"]
+      }
+    },
+    {
+      "name": "runtime_same_namespace_conflict_rejected",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "rt-op-1",
+        "method": "runtime.apply",
+        "params": {}
+      },
+      "expectError": {
+        "code": "command_rejected",
+        "errorCode": "failed",
+        "messageContains": "operationId reused for a different command"
+      }
+    },
+    {
+      "name": "runtime_cross_namespace_conflict_rejected",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "rt-op-1",
+        "method": "settings.patch",
+        "params": {
+          "patch": {}
+        }
+      },
+      "expectError": {
+        "code": "command_rejected",
+        "errorCode": "failed",
+        "messageContains": "operationId belongs to a runtime command"
+      }
+    },
+    {
+      "name": "operation_get_finds_runtime_receipt",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "q-op-get-rt",
+        "method": "operation.get",
+        "params": {
+          "operationId": "rt-op-1"
+        }
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "rt-op-1"
+        },
+        "statusOneOf": ["accepted", "succeeded"]
+      }
+    },
+    {
+      "name": "app_command_accepts_and_returns_receipt",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "app-op-1",
+        "method": "settings.patch",
+        "params": {
+          "patch": {
+            "appSetting": {
+              "openLogs": true
+            }
+          }
+        }
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "app-op-1"
+        },
+        "statusOneOf": ["accepted", "succeeded"]
+      }
+    },
+    {
+      "name": "app_command_idempotent_retry",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "app-op-1",
+        "method": "settings.patch",
+        "params": {
+          "patch": {
+            "appSetting": {
+              "openLogs": true
+            }
+          }
+        }
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "app-op-1"
+        },
+        "statusOneOf": ["accepted", "succeeded"]
+      }
+    },
+    {
+      "name": "app_same_namespace_conflict_rejected",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "app-op-1",
+        "method": "profile.select",
+        "params": {
+          "profileId": "p1"
+        }
+      },
+      "expectError": {
+        "code": "command_rejected",
+        "errorCode": "failed"
+      }
+    },
+    {
+      "name": "app_cross_namespace_conflict_rejected",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "app-op-1",
+        "method": "runtime.stop",
+        "params": {}
+      },
+      "expectError": {
+        "code": "command_rejected",
+        "errorCode": "failed",
+        "messageContains": "operationId belongs to an application command"
+      }
+    },
+    {
+      "name": "operation_get_finds_app_receipt",
+      "request": {
+        "apiVersion": 1,
+        "operationId": "q-op-get-app",
+        "method": "operation.get",
+        "params": {
+          "operationId": "app-op-1"
+        }
+      },
+      "expectOk": {
+        "fieldEquals": {
+          "operationId": "app-op-1"
+        },
+        "statusOneOf": ["accepted", "succeeded"]
+      }
+    }
+  ]
+}

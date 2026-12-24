@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "coordinator_platform_events_network_revoked_service_loss",
+  "description": "Platform OS events: network change deduplication and stale-seq rejection, Wi-Fi handover reset, screen-off grace and Doze wake lock release, service loss recovery, VPN revocation durable stop (immune to late destroy and cold recovery), and stopped runtime immunity to network changes.",
+  "kind": "platform_events",
+  "networkScenario": [
+    { "action": "connect", "operationId": "connect-1", "input": { "nodes": [] } },
+    { "action": "platformEvent", "operationId": "net-1", "event": { "seq": 2, "kind": "network", "available": true, "validated": true, "dns": ["1.1.1.1"], "scope": "wifi", "networkHandle": 16 } },
+    { "action": "platformEvent", "operationId": "net-dup", "event": { "seq": 3, "kind": "network", "available": true, "validated": true, "dns": ["1.1.1.1"], "scope": "wifi", "networkHandle": 16 } },
+    { "action": "platformEvent", "operationId": "net-stale", "event": { "seq": 1, "kind": "network", "available": true, "dns": ["8.8.8.8"], "scope": "old" } },
+    { "action": "assertCallCounts", "counts": { "network.reset": 1, "health.probe": 1, "dns.8.8.8.8": 0 } },
+    { "action": "advanceSeconds", "seconds": 6 },
+    { "action": "platformEvent", "operationId": "wifi-handover", "event": { "seq": 4, "kind": "network", "available": true, "validated": true, "dns": ["1.1.1.1"], "scope": "wifi", "networkHandle": 17 } },
+    { "action": "assertCallCounts", "counts": { "network.reset": 2, "health.probe": 1 } },
+    { "action": "platformEvent", "operationId": "screen-off", "event": { "seq": 4, "kind": "screen", "screenOn": false } },
+    { "action": "advanceSeconds", "seconds": 121 },
+    { "action": "platformTick", "operationId": "grace-tick" },
+    { "action": "assertCallCounts", "counts": { "awake.false": 1 } },
+    { "action": "platformEvent", "operationId": "doze-on", "event": { "seq": 6, "kind": "screen", "screenOn": true, "dozing": true } },
+    { "action": "assertCallCounts", "counts": { "awake.false": 2 } },
+    { "action": "stop", "operationId": "stop-1" },
+    { "action": "platformEvent", "operationId": "net-while-stopped", "event": { "seq": 7, "kind": "network", "available": true, "validated": true, "dns": ["9.9.9.9"], "scope": "cellular" } },
+    { "action": "assertCallCounts", "counts": { "network.reset": 2 } },
+    { "action": "assertSnapshot", "expect": { "desiredRunning": false, "observedState": "stopped" } }
+  ],
+  "serviceAndRevocationScenario": [
+    { "action": "connect", "operationId": "start-vpn", "input": { "nodes": [] } },
+    { "action": "simulatePlatformDeath" },
+    { "action": "platformLost", "operationId": "lost-service", "revoked": false },
+    { "action": "assertSnapshot", "expect": { "desiredRunning": true, "observedState": "running" } },
+    { "action": "simulatePlatformDeath" },
+    { "action": "platformLost", "operationId": "vpn-revoked", "revoked": true },
+    { "action": "assertSnapshot", "expect": { "desiredRunning": false, "appliedRunning": false, "observedState": "stopped" } },
+    { "action": "platformLost", "operationId": "late-destroy", "revoked": false },
+    { "action": "assertSnapshot", "expect": { "desiredRunning": false, "observedState": "stopped" } },
+    { "action": "reopen" },
+    { "action": "recover", "operationId": "cold-recover-after-revoke" },
+    { "action": "assertSnapshot", "expect": { "desiredRunning": false, "appliedRunning": false, "observedState": "stopped" } }
+  ]
+}

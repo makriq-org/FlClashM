@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "service_backup_export_restore_and_blobs",
+  "description": "Backup export produces compatible ZIP (config.json + profiles/<id>.yaml), round-trips original profile bytes & unknown settings on restore, and rejects path-traversal ZIP without mutating catalog revision.",
+  "steps": [
+    {
+      "action": "request",
+      "operationId": "add-one",
+      "method": "profile.put",
+      "params": {
+        "metadata": { "id": "one", "label": "Original" },
+        "source": "# original\nbase: &base {type: direct}\nproxies: []\nrules: ['MATCH,DIRECT']\n",
+        "select": true
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded", "profileId": "one" }
+    },
+    {
+      "action": "request",
+      "operationId": "patch-future",
+      "method": "settings.patch",
+      "params": {
+        "patch": {
+          "futureSetting": { "value": "preserve" }
+        }
+      },
+      "awaitDomain": true,
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "request",
+      "operationId": "export-backup",
+      "method": "backup.export",
+      "params": {},
+      "awaitDomain": true,
+      "captureBlobAs": "backupZip",
+      "expectReceipt": { "status": "succeeded", "hasBlob": true }
+    },
+    {
+      "action": "inspectBlobZip",
+      "blobRef": "backupZip",
+      "expectEntries": ["config.json", "profiles/one.yaml"]
+    },
+    {
+      "action": "restoreBackupIntoFreshApp",
+      "blobRef": "backupZip",
+      "replace": true,
+      "expectProfileSource": {
+        "profileId": "one",
+        "source": "# original\nbase: &base {type: direct}\nproxies: []\nrules: ['MATCH,DIRECT']\n"
+      },
+      "expectSettingContains": {
+        "key": "futureSetting",
+        "substring": "preserve"
+      }
+    },
+    {
+      "action": "rejectUnsafeZipRestore",
+      "entries": {
+        "config.json": "{\"profiles\":[]}",
+        "../outside": "bad"
+      },
+      "expectStatus": "failed"
+    }
+  ]
+}

@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "id": "api_v1_envelopes_and_errors",
+  "description": "Transport-level validation, version checks, unknown fields, malformed params, unknown commands, size limits, and closed backend error envelopes.",
+  "cases": [
+    {
+      "name": "invalid_json_syntax",
+      "raw": "{not-json",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "",
+        "errorCode": "invalid_request",
+        "message": "invalid backend request"
+      }
+    },
+    {
+      "name": "unknown_top_level_field",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-extra\",\"method\":\"snapshot\",\"extra\":true}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "",
+        "errorCode": "invalid_request",
+        "message": "invalid backend request"
+      }
+    },
+    {
+      "name": "missing_api_version",
+      "raw": "{\"operationId\":\"op-novers\",\"method\":\"snapshot\"}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-novers",
+        "errorCode": "unsupported_version",
+        "message": "unsupported API version"
+      }
+    },
+    {
+      "name": "unsupported_api_version_2",
+      "raw": "{\"apiVersion\":2,\"operationId\":\"op-v2\",\"method\":\"snapshot\"}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-v2",
+        "errorCode": "unsupported_version",
+        "message": "unsupported API version"
+      }
+    },
+    {
+      "name": "empty_operation_id",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"\",\"method\":\"snapshot\"}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "",
+        "errorCode": "invalid_request",
+        "message": "operationId must contain 1..128 bytes"
+      }
+    },
+    {
+      "name": "oversized_operation_id_129_bytes",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"method\":\"snapshot\"}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "errorCode": "invalid_request",
+        "message": "operationId must contain 1..128 bytes"
+      }
+    },
+    {
+      "name": "unknown_application_command",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-unk-app\",\"method\":\"profile.nonexistent\",\"params\":{}}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-unk-app",
+        "errorCode": "command_rejected",
+        "innerErrorCode": "failed",
+        "message": "unsupported application command"
+      }
+    },
+    {
+      "name": "unknown_runtime_command",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-unk-rt\",\"method\":\"runtime.nonexistent\",\"params\":{}}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-unk-rt",
+        "errorCode": "command_rejected",
+        "innerErrorCode": "failed",
+        "message": "unsupported runtime command"
+      }
+    },
+    {
+      "name": "operation_get_missing_target_id",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-get-empty\",\"method\":\"operation.get\",\"params\":{}}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-get-empty",
+        "errorCode": "invalid_request",
+        "message": "target operationId is required"
+      }
+    },
+    {
+      "name": "operation_get_unknown_param_field",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-get-extra\",\"method\":\"operation.get\",\"params\":{\"operationId\":\"x\",\"unexpected\":1}}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-get-extra",
+        "errorCode": "invalid_request",
+        "message": "target operationId is required"
+      }
+    },
+    {
+      "name": "operation_cancel_missing_target_id",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-cancel-empty\",\"method\":\"operation.cancel\",\"params\":{}}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-cancel-empty",
+        "errorCode": "invalid_request",
+        "message": "target operationId is required"
+      }
+    },
+    {
+      "name": "operation_get_unknown_operation",
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-get-missing\",\"method\":\"operation.get\",\"params\":{\"operationId\":\"does-not-exist\"}}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-get-missing",
+        "errorCode": "command_rejected",
+        "innerErrorCode": "failed",
+        "message": "unknown operation"
+      }
+    },
+    {
+      "name": "request_exceeds_16mib_limit",
+      "oversizedBytes": 16777217,
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "",
+        "errorCode": "request_too_large",
+        "message": "request exceeds size limit"
+      }
+    },
+    {
+      "name": "backend_closed_rejects_requests",
+      "closeBefore": true,
+      "raw": "{\"apiVersion\":1,\"operationId\":\"op-closed\",\"method\":\"snapshot\",\"params\":{}}",
+      "expect": {
+        "apiVersion": 1,
+        "operationId": "op-closed",
+        "errorCode": "backend_closed",
+        "innerErrorCode": "closed",
+        "message": "backend is closing"
+      }
+    }
+  ]
+}

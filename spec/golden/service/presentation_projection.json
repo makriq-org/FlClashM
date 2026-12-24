@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "service_presentation_projection",
+  "description": "Presentation projection: themeProps (themeMode/pureBlack), flclashx-special noglobal forces mode=rule and globalModeEnabled=false without losing personal global mode when switching to an unrestricted profile, and notificationTitle formatting.",
+  "steps": [
+    {
+      "action": "request",
+      "operationId": "set-theme-and-global",
+      "method": "settings.patch",
+      "params": {
+        "patch": {
+          "patchClashConfig": { "mode": "global" },
+          "themeProps": { "themeMode": "dark", "pureBlack": true }
+        }
+      },
+      "awaitDomain": true,
+      "awaitLinkedRuntime": true,
+      "expectReceipt": { "status": "succeeded" }
+    },
+    {
+      "action": "request",
+      "operationId": "put-restricted",
+      "method": "profile.put",
+      "params": {
+        "metadata": {
+          "id": "restricted",
+          "label": "Restricted",
+          "providerHeaders": {
+            "flclashx-special": "noglobal"
+          }
+        },
+        "source": "rules: ['MATCH,DIRECT']\n",
+        "select": true
+      },
+      "awaitDomain": true,
+      "awaitLinkedRuntime": true,
+      "expectReceipt": { "status": "succeeded", "profileId": "restricted" }
+    },
+    {
+      "action": "assertPresentation",
+      "expect": {
+        "hasActiveProfile": true,
+        "mode": "rule",
+        "globalModeEnabled": false,
+        "themeMode": "dark",
+        "pureBlack": true,
+        "notificationTitle": "Restricted"
+      }
+    },
+    {
+      "action": "request",
+      "operationId": "put-unrestricted",
+      "method": "profile.put",
+      "params": {
+        "metadata": {
+          "id": "unrestricted",
+          "label": "Unrestricted",
+          "selectedMap": { "GLOBAL": "Manual" }
+        },
+        "source": "proxies: [{name: Manual, type: direct}]\nrules: ['MATCH,DIRECT']\n",
+        "select": true
+      },
+      "awaitDomain": true,
+      "awaitLinkedRuntime": true,
+      "expectReceipt": { "status": "succeeded", "profileId": "unrestricted" }
+    },
+    {
+      "action": "assertPresentation",
+      "expect": {
+        "hasActiveProfile": true,
+        "mode": "global",
+        "globalModeEnabled": true,
+        "themeMode": "dark",
+        "pureBlack": true,
+        "notificationTitle": "Unrestricted / Manual"
+      }
+    }
+  ]
+}

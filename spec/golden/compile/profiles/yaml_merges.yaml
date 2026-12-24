@@ -1,0 +1,30 @@
+a: &a
+  port: 80
+  keep: true
+b: &b
+  port: 81
+proxies:
+  - <<: [*a, *b]
+    name: "yes"
+    type: socks5
+    server: proxy.example.com
+    port: 82
+    10: ten
+merged-order:
+  <<: [*a, *b]
+sniffer:
+  enable: true
+  sniff:
+    TLS:
+      ports: [443, 8443]
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://dns.google/dns-query
+  nameserver-policy:
+    "zeta.example.com": "1.1.1.1"
+    "alpha.example.com": "8.8.8.8"
+    "mid.example.com": "9.9.9.9"
+rules:
+  - MATCH,DIRECT

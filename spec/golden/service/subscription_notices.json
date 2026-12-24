@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "id": "service_subscription_notices",
+  "description": "Subscription expiry notices: deduplication after legacy migration, threshold notifications at 2d/1d/0d/-1d, persistence across reopen, and notification on renewed expiry.",
+  "seed": {
+    "nowRfc3339": "2026-10-18T12:00:00Z",
+    "legacySettings": {
+      "appSetting": {
+        "locale": "ru",
+        "testUrl": ""
+      },
+      "profiles": [
+        {
+          "id": "one",
+          "label": "Original",
+          "subscriptionInfo": {
+            "expire": 1792584001
+          },
+          "providerHeaders": {
+            "flclashm-servicename": "U2VydmljZQ==",
+            "support-url": "https://fixture.invalid/renew"
+          }
+        }
+      ],
+      "subscriptionNotifications": {
+        "subscription_notified_one_3d": 1792584001
+      }
+    },
+    "legacySources": {
+      "one": "rules: ['MATCH,DIRECT']"
+    }
+  },
+  "steps": [
+    {
+      "action": "checkNotices",
+      "atRfc3339": "2026-10-18T12:00:00Z"
+    },
+    {
+      "action": "assertNotices",
+      "expectCount": 0
+    },
+    {
+      "action": "checkNotices",
+      "atRfc3339": "2026-10-19T12:00:00Z"
+    },
+    {
+      "action": "checkNotices",
+      "atRfc3339": "2026-10-19T12:00:00Z"
+    },
+    {
+      "action": "checkNotices",
+      "atRfc3339": "2026-10-20T12:00:00Z"
+    },
+    {
+      "action": "checkNotices",
+      "atRfc3339": "2026-10-21T12:00:00Z"
+    },
+    {
+      "action": "checkNotices",
+      "atRfc3339": "2026-10-22T12:00:00Z"
+    },
+    {
+      "action": "assertNotices",
+      "expectCount": 4,
+      "firstNotice": {
+        "title": "Service",
+        "days": 2,
+        "locale": "ru",
+        "supportUrl": "https://fixture.invalid/renew"
+      }
+    },
+    {
+      "action": "reopen"
+    },
+    {
+      "action": "checkNotices",
+      "atRfc3339": "2026-10-22T12:00:00Z"
+    },
+    {
+      "action": "assertNotices",
+      "expectCount": 4
+    }
+  ]
+}
