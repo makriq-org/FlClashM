@@ -858,3 +858,89 @@ async fn loopback_udp_token_bridge_end_to_end() {
     upstream_cancel.cancel();
     echo_cancel.cancel();
 }
+
+#[tokio::test]
+async fn concord_controller_retries_after_bind_error_and_drops_without_arc_cycle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host: Arc<dyn PlatformHost> = Arc::new(MockPlatformHost::new(tmp.path()));
+    let adapter = Arc::new(ConcordEngineAdapter::new(Arc::clone(&host)));
+
+    // Occupy a loopback port so initial configure_controller fails.
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+    let cfg = ControllerConfig {
+        external_controller: occupied_addr.to_string(),
+        secret: "retry-secret".to_owned(),
+        cors: ControllerCorsConfig::default(),
+    };
+
+    assert!(
+        adapter
+            .configure_controller(Some(cfg.clone()))
+            .await
+            .is_err(),
+        "binding an occupied port must return an error"
+    );
+
+    // Release the port and retry with the exact same ControllerConfig: must succeed!
+    drop(occupied);
+    let bound = adapter
+        .configure_controller(Some(cfg))
+        .await
+        .expect("retry after bind error must succeed")
+        .expect("controller addr");
+    assert_eq!(bound, occupied_addr);
+
+    // Also verify inline proxy-providers with `flclashm-udp-token: true` attach a UdpTokenBridge.
+    let inline_cfg = serde_json::json!({
+        "mode": "rule",
+        "mixed-port": 0,
+        "proxy-providers": {
+            "inline-dpi": {
+                "type": "inline",
+                "payload": [
+                    {
+                        "name": "InlineByeDPI",
+                        "type": "socks5",
+                        "server": "127.0.0.1",
+                        "port": 35699,
+                        "username": "u",
+                        "password": "p",
+                        "udp": true,
+                        "flclashm-udp-token": true
+                    }
+                ]
+            }
+        },
+        "rules": ["MATCH,DIRECT"]
+    });
+    adapter
+        .apply_config(&flclashm_engine::EngineConfig {
+            generation: 1,
+            digest: "d1".to_owned(),
+            payload_json: inline_cfg.to_string(),
+        })
+        .await
+        .expect("apply_config with inline provider udp token must succeed");
+
+    // Verify dropping the last Arc<ConcordEngineAdapter> without calling shutdown()
+    // tears down the WeakControllerBackend without leaking an Arc cycle.
+    let weak = Arc::downgrade(&adapter);
+    drop(adapter);
+    assert!(
+        weak.upgrade().is_none(),
+        "ConcordEngineAdapter must not leak via Arc cycle with EmbeddedController"
+    );
+
+    // Confirm the bound port is released shortly after drop.
+    let rebound = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ln) = TcpListener::bind(bound).await {
+                break ln;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(rebound.is_ok(), "controller port must be released on drop");
+}

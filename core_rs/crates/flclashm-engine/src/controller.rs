@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -32,7 +32,12 @@ use crate::{EngineError, LogLevel, LogRecord, TrafficSnapshot};
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 1 << 20;
+const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_WS_READ_BUFFER_BYTES: usize = MAX_WS_PAYLOAD_BYTES + 16;
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// CORS policy for the embedded HTTP controller.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +162,7 @@ async fn accept_loop(
     cancel: CancellationToken,
     tasks: TaskTracker,
 ) {
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
         tokio::select! {
             biased;
@@ -168,10 +174,15 @@ async fn accept_loop(
                 if cancel.is_cancelled() {
                     return;
                 }
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let cfg = Arc::clone(&config);
                 let b = Arc::clone(&backend);
                 let conn_cancel = cancel.child_token();
                 tasks.spawn(async move {
+                    let _permit = permit;
                     handle_http_connection(stream, cfg, b, conn_cancel).await;
                 });
             }
@@ -442,7 +453,14 @@ fn authorize_request(secret: &str, req: &ParsedHttpRequest) -> bool {
     let header_token = req
         .headers
         .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                Some(trimmed[7..].trim())
+            } else {
+                None
+            }
+        })
         .unwrap_or("");
     let token = if !header_token.is_empty() {
         header_token
@@ -464,7 +482,8 @@ fn build_cors_headers(
         cors.allow_origins.is_empty() || cors.allow_origins.iter().any(|item| item == "*");
     if allow_all {
         out.push(("Access-Control-Allow-Origin".to_owned(), "*".to_owned()));
-    } else if cors.allow_origins.iter().any(|item| item == origin) {
+    } else if !origin.contains(['\r', '\n']) && cors.allow_origins.iter().any(|item| item == origin)
+    {
         out.push(("Access-Control-Allow-Origin".to_owned(), origin.clone()));
         out.push(("Vary".to_owned(), "Origin".to_owned()));
     }
@@ -576,6 +595,29 @@ async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
     writer.flush().await
 }
 
+async fn write_ws_frame_bounded<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+    write_timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    match cancel {
+        Some(token) => {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+                res = timeout(write_timeout, write_ws_frame(writer, opcode, payload)) => {
+                    res.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "websocket write timed out"))?
+                }
+            }
+        }
+        None => timeout(write_timeout, write_ws_frame(writer, opcode, payload))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "websocket write timed out"))?,
+    }
+}
+
 enum ClientWsFrame {
     Ping(Vec<u8>),
     Close,
@@ -583,43 +625,106 @@ enum ClientWsFrame {
     ProtocolError,
 }
 
-async fn read_client_ws_frame<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-) -> io::Result<ClientWsFrame> {
-    let mut head = [0u8; 2];
-    reader.read_exact(&mut head).await?;
-    let fin = (head[0] & 0x80) != 0;
-    let opcode = head[0] & 0x0f;
-    let masked = (head[1] & 0x80) != 0;
-    if !masked {
-        return Ok(ClientWsFrame::ProtocolError);
+/// Cancel-safe RFC 6455 client frame reader that preserves partial bytes across
+/// `tokio::select!` iterations.
+struct WsFrameReader {
+    buf: Vec<u8>,
+}
+
+impl WsFrameReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256),
+        }
     }
-    let mut payload_len = u64::from(head[1] & 0x7f);
-    if payload_len == 126 {
-        let mut ext = [0u8; 2];
-        reader.read_exact(&mut ext).await?;
-        payload_len = u64::from(u16::from_be_bytes(ext));
-    } else if payload_len == 127 {
-        let mut ext = [0u8; 8];
-        reader.read_exact(&mut ext).await?;
-        payload_len = u64::from_be_bytes(ext);
-    }
-    if payload_len > 64 * 1024 || (opcode >= 0x8 && (!fin || payload_len > 125)) {
-        return Ok(ClientWsFrame::ProtocolError);
-    }
-    let mut mask_key = [0u8; 4];
-    reader.read_exact(&mut mask_key).await?;
-    let mut payload = vec![0u8; payload_len as usize];
-    if !payload.is_empty() {
-        reader.read_exact(&mut payload).await?;
+
+    fn try_decode(&mut self) -> Option<ClientWsFrame> {
+        if self.buf.len() < 2 {
+            return None;
+        }
+        let fin = (self.buf[0] & 0x80) != 0;
+        let opcode = self.buf[0] & 0x0f;
+        let masked = (self.buf[1] & 0x80) != 0;
+        if !masked {
+            self.buf.clear();
+            return Some(ClientWsFrame::ProtocolError);
+        }
+        let len_code = self.buf[1] & 0x7f;
+        let (payload_len, mask_offset) = if len_code < 126 {
+            (u64::from(len_code), 2usize)
+        } else if len_code == 126 {
+            if self.buf.len() < 4 {
+                return None;
+            }
+            let len = u64::from(u16::from_be_bytes([self.buf[2], self.buf[3]]));
+            (len, 4usize)
+        } else {
+            if self.buf.len() < 10 {
+                return None;
+            }
+            let len = u64::from_be_bytes([
+                self.buf[2],
+                self.buf[3],
+                self.buf[4],
+                self.buf[5],
+                self.buf[6],
+                self.buf[7],
+                self.buf[8],
+                self.buf[9],
+            ]);
+            (len, 10usize)
+        };
+
+        if payload_len > MAX_WS_PAYLOAD_BYTES as u64
+            || (opcode >= 0x8 && (!fin || payload_len > 125))
+        {
+            self.buf.clear();
+            return Some(ClientWsFrame::ProtocolError);
+        }
+
+        let total_len = mask_offset + 4 + (payload_len as usize);
+        if self.buf.len() < total_len {
+            return None;
+        }
+
+        let mask_key = [
+            self.buf[mask_offset],
+            self.buf[mask_offset + 1],
+            self.buf[mask_offset + 2],
+            self.buf[mask_offset + 3],
+        ];
+        let payload_start = mask_offset + 4;
+        let mut payload = self.buf[payload_start..total_len].to_vec();
         for (i, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask_key[i % 4];
         }
+        self.buf.drain(..total_len);
+
+        match opcode {
+            0x8 => Some(ClientWsFrame::Close),
+            0x9 => Some(ClientWsFrame::Ping(payload)),
+            _ => Some(ClientWsFrame::Ignore),
+        }
     }
-    match opcode {
-        0x8 => Ok(ClientWsFrame::Close),
-        0x9 => Ok(ClientWsFrame::Ping(payload)),
-        _ => Ok(ClientWsFrame::Ignore),
+
+    async fn read_next<R: AsyncReadExt + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<ClientWsFrame> {
+        loop {
+            if let Some(frame) = self.try_decode() {
+                return Ok(frame);
+            }
+            if self.buf.len() >= MAX_WS_READ_BUFFER_BYTES {
+                return Ok(ClientWsFrame::ProtocolError);
+            }
+            // `read_buf` is cancel-safe: if this future is dropped in `tokio::select!`,
+            // any bytes already read remain intact inside `self.buf`.
+            let n = reader.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+        }
     }
 }
 
@@ -633,15 +738,27 @@ async fn serve_periodic_ws<F, Fut>(
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Value>,
 {
-    if upgrade_websocket(&mut stream, headers).await.is_err() {
+    if timeout(HTTP_IO_TIMEOUT, upgrade_websocket(&mut stream, headers))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
         return;
     }
     let (mut reader, mut writer) = stream.into_split();
+    let mut frame_reader = WsFrameReader::new();
 
     let first = sample().await.to_string();
-    if write_ws_frame(&mut writer, 0x1, first.as_bytes())
-        .await
-        .is_err()
+    if write_ws_frame_bounded(
+        &mut writer,
+        0x1,
+        first.as_bytes(),
+        WS_WRITE_TIMEOUT,
+        Some(&cancel),
+    )
+    .await
+    .is_err()
     {
         return;
     }
@@ -654,26 +771,26 @@ async fn serve_periodic_ws<F, Fut>(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
+                let _ = write_ws_frame_bounded(&mut writer, 0x8, &[], WS_CLOSE_TIMEOUT, None).await;
                 return;
             }
-            frame = read_client_ws_frame(&mut reader) => {
+            frame = frame_reader.read_next(&mut reader) => {
                 match frame {
                     Ok(ClientWsFrame::Ping(payload)) => {
-                        if write_ws_frame(&mut writer, 0xA, &payload).await.is_err() {
+                        if write_ws_frame_bounded(&mut writer, 0xA, &payload, WS_WRITE_TIMEOUT, Some(&cancel)).await.is_err() {
                             return;
                         }
                     }
                     Ok(ClientWsFrame::Ignore) => {}
                     Ok(ClientWsFrame::Close | ClientWsFrame::ProtocolError) | Err(_) => {
-                        let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
+                        let _ = write_ws_frame_bounded(&mut writer, 0x8, &[], WS_CLOSE_TIMEOUT, None).await;
                         return;
                     }
                 }
             }
             _ = ticker.tick() => {
                 let payload = sample().await.to_string();
-                if write_ws_frame(&mut writer, 0x1, payload.as_bytes()).await.is_err() {
+                if write_ws_frame_bounded(&mut writer, 0x1, payload.as_bytes(), WS_WRITE_TIMEOUT, Some(&cancel)).await.is_err() {
                     return;
                 }
             }
@@ -688,28 +805,34 @@ async fn serve_logs_ws(
     mut rx: broadcast::Receiver<LogRecord>,
     cancel: CancellationToken,
 ) {
-    if upgrade_websocket(&mut stream, headers).await.is_err() {
+    if timeout(HTTP_IO_TIMEOUT, upgrade_websocket(&mut stream, headers))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
         return;
     }
     let (mut reader, mut writer) = stream.into_split();
+    let mut frame_reader = WsFrameReader::new();
 
     loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
+                let _ = write_ws_frame_bounded(&mut writer, 0x8, &[], WS_CLOSE_TIMEOUT, None).await;
                 return;
             }
-            frame = read_client_ws_frame(&mut reader) => {
+            frame = frame_reader.read_next(&mut reader) => {
                 match frame {
                     Ok(ClientWsFrame::Ping(payload)) => {
-                        if write_ws_frame(&mut writer, 0xA, &payload).await.is_err() {
+                        if write_ws_frame_bounded(&mut writer, 0xA, &payload, WS_WRITE_TIMEOUT, Some(&cancel)).await.is_err() {
                             return;
                         }
                     }
                     Ok(ClientWsFrame::Ignore) => {}
                     Ok(ClientWsFrame::Close | ClientWsFrame::ProtocolError) | Err(_) => {
-                        let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
+                        let _ = write_ws_frame_bounded(&mut writer, 0x8, &[], WS_CLOSE_TIMEOUT, None).await;
                         return;
                     }
                 }
@@ -722,13 +845,13 @@ async fn serve_logs_ws(
                             "payload": rec.payload,
                         })
                         .to_string();
-                        if write_ws_frame(&mut writer, 0x1, body.as_bytes()).await.is_err() {
+                        if write_ws_frame_bounded(&mut writer, 0x1, body.as_bytes(), WS_WRITE_TIMEOUT, Some(&cancel)).await.is_err() {
                             return;
                         }
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {
-                        let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
+                        let _ = write_ws_frame_bounded(&mut writer, 0x8, &[], WS_CLOSE_TIMEOUT, None).await;
                         return;
                     }
                 }
@@ -770,15 +893,23 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHt
     let (path, query) = split_path_and_query(target);
     let mut headers = BTreeMap::new();
     for line in lines {
+        if line.contains(['\r', '\n']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP header line",
+            ));
+        }
         if let Some((name, value)) = line.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
 
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_length = match headers.get("content-length") {
+        None => 0usize,
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+        })?,
+    };
     if content_length > MAX_HTTP_BODY_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -795,7 +926,10 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHt
         let mut chunk = vec![0u8; need.min(4096)];
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            break;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP request body",
+            ));
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -889,11 +1023,15 @@ async fn write_http_response(
         out.push_str("\r\n");
     }
     out.push_str("\r\n");
-    stream.write_all(out.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
+    timeout(HTTP_IO_TIMEOUT, async {
+        stream.write_all(out.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP response write timed out"))?
 }
 
 #[cfg(test)]
@@ -1084,5 +1222,111 @@ mod tests {
         .await
         .unwrap();
         assert!(closed_or_close_frame);
+    }
+
+    #[tokio::test]
+    async fn ws_survives_fragmented_client_ping_across_ticks_and_accepts_lowercase_bearer() {
+        let backend = Arc::new(StubControllerBackend::new());
+        let controller = EmbeddedController::start(
+            ControllerConfig {
+                external_controller: "127.0.0.1:0".to_owned(),
+                secret: "top-secret".to_owned(),
+                cors: ControllerCorsConfig::default(),
+            },
+            backend,
+        )
+        .await
+        .unwrap();
+
+        // Lowercase `bearer` scheme must be accepted per RFC 6750.
+        let mut s = TcpStream::connect(controller.addr()).await.unwrap();
+        s.write_all(
+            b"GET /version HTTP/1.1\r\nHost: localhost\r\nAuthorization: bearer top-secret\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+
+        // Upgrade WebSocket to /traffic with 100ms tick interval.
+        let mut ws = TcpStream::connect(controller.addr()).await.unwrap();
+        let ws_key = BASE64_STANDARD.encode(b"fragmented-nonce");
+        let upgrade = format!(
+            "GET /traffic?token=top-secret&interval=100 HTTP/1.1\r\n\
+            Host: localhost\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: {ws_key}\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(upgrade.as_bytes()).await.unwrap();
+
+        // Read HTTP 101 headers first.
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 256];
+        let hdr_end = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = ws.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&raw[..hdr_end]).contains("101 Switching Protocols"));
+
+        // Send a masked RFC 6455 Ping frame ("hi") split across multiple 100ms server ticks.
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let ping_frame = [
+            0x89u8,
+            0x82,
+            mask[0],
+            mask[1],
+            mask[2],
+            mask[3],
+            b'h' ^ mask[0],
+            b'i' ^ mask[1],
+        ];
+        ws.write_all(&ping_frame[..3]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        ws.write_all(&ping_frame[3..]).await.unwrap();
+
+        // Read frames until we see the Pong (opcode 0xA, payload "hi").
+        let mut ws_buf = raw[hdr_end..].to_vec();
+        let got_pong = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut offset = 0usize;
+                while ws_buf.len() >= offset + 2 {
+                    let opcode = ws_buf[offset] & 0x0f;
+                    let len = usize::from(ws_buf[offset + 1] & 0x7f);
+                    if len < 126 && ws_buf.len() >= offset + 2 + len {
+                        let payload = &ws_buf[offset + 2..offset + 2 + len];
+                        if opcode == 0xA && payload == b"hi" {
+                            return true;
+                        }
+                        offset += 2 + len;
+                    } else {
+                        break;
+                    }
+                }
+                if offset > 0 {
+                    ws_buf.drain(..offset);
+                }
+                let n = ws.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return false;
+                }
+                ws_buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(got_pong, "expected Pong frame after fragmented Ping");
+
+        controller.stop().await;
     }
 }

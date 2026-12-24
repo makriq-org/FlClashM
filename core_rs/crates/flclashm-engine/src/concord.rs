@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -341,18 +341,24 @@ impl ConcordEngineAdapter {
         if let Some(old) = state.controller.take() {
             old.stop().await;
         }
-        state.controller_config.clone_from(&config);
+        state.controller_config = None;
 
         let Some(cfg) = config else {
             return Ok(None);
         };
         if cfg.external_controller.trim().is_empty() {
+            state.controller_config = Some(cfg);
             return Ok(None);
         }
-        let backend: Arc<dyn ControllerBackend> = Arc::clone(self) as Arc<dyn ControllerBackend>;
-        let started = EmbeddedController::start(cfg, backend).await?;
+        // Hold a weak reference to break the Arc cycle between ConcordEngineAdapter
+        // and EmbeddedController's accept_loop task.
+        let backend: Arc<dyn ControllerBackend> = Arc::new(WeakControllerBackend {
+            adapter: Arc::downgrade(self),
+        });
+        let started = EmbeddedController::start(cfg.clone(), backend).await?;
         let addr = started.addr();
         state.controller = Some(started);
+        state.controller_config = Some(cfg);
         Ok(Some(addr))
     }
 
@@ -757,51 +763,36 @@ impl EngineAdapter for ConcordEngineAdapter {
             tun.insert("enable".to_owned(), Value::Bool(false));
         }
 
-        // Start pure-Rust UDP token bridges for any SOCKS5 proxy carrying `flclashm-udp-token: true`.
+        // Start pure-Rust UDP token bridges for any SOCKS5 proxy carrying `flclashm-udp-token: true`
+        // in both top-level `proxies` and inline `proxy-providers.*.payload`.
         let mut new_bridges = Vec::new();
-        if let Some(proxies) = staged.get_mut("proxies").and_then(Value::as_array_mut) {
-            for item in proxies {
-                let Some(proxy) = item.as_object_mut() else {
-                    continue;
-                };
-                let use_token = proxy
-                    .get("flclashm-udp-token")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !use_token {
-                    continue;
-                }
-                let host = proxy
-                    .get("server")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let port = parse_json_port(proxy.get("port"));
-                let user = proxy
-                    .get("username")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let pass = proxy
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-
-                match UdpTokenBridge::start(&host, port, &user, &pass).await {
-                    Ok(bridge) => {
-                        proxy.insert("port".to_owned(), Value::from(bridge.port()));
-                        proxy.remove("flclashm-udp-token");
-                        new_bridges.push(bridge);
+        if let Some(proxies) = staged.get_mut("proxies").and_then(Value::as_array_mut)
+            && let Err(err) = attach_udp_token_bridges(proxies, &mut new_bridges).await
+        {
+            for started in new_bridges {
+                started.stop().await;
+            }
+            return Err(err);
+        }
+        if let Some(providers) = staged
+            .get_mut("proxy-providers")
+            .and_then(Value::as_object_mut)
+        {
+            for provider in providers.values_mut() {
+                if let Some(provider_obj) = provider.as_object_mut()
+                    && provider_obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t == "inline")
+                    && let Some(payload) = provider_obj
+                        .get_mut("payload")
+                        .and_then(Value::as_array_mut)
+                    && let Err(err) = attach_udp_token_bridges(payload, &mut new_bridges).await
+                {
+                    for started in new_bridges {
+                        started.stop().await;
                     }
-                    Err(err) => {
-                        for started in new_bridges {
-                            started.stop().await;
-                        }
-                        return Err(EngineError::InvalidConfig(format!(
-                            "start udp token bridge: {err}"
-                        )));
-                    }
+                    return Err(err);
                 }
             }
         }
@@ -816,9 +807,17 @@ impl EngineAdapter for ConcordEngineAdapter {
             ..CoreOptions::default()
         };
 
-        let profile_bytes = serde_json::to_vec(&Value::Object(staged)).map_err(|err| {
-            EngineError::InvalidConfig(format!("serialize staged concord config: {err}"))
-        })?;
+        let profile_bytes = match serde_json::to_vec(&Value::Object(staged)) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                for started in new_bridges {
+                    started.stop().await;
+                }
+                return Err(EngineError::InvalidConfig(format!(
+                    "serialize staged concord config: {err}"
+                )));
+            }
+        };
 
         let old_bridges = {
             let mut state = self.state.lock().await;
@@ -1164,6 +1163,177 @@ impl ControllerBackend for ConcordEngineAdapter {
     fn subscribe_logs(&self) -> broadcast::Receiver<LogRecord> {
         ConcordEngineAdapter::subscribe_logs(self)
     }
+}
+
+/// Weak wrapper used by [`ConcordEngineAdapter::configure_controller`] so the
+/// embedded controller's background task never pins the adapter alive past drop.
+struct WeakControllerBackend {
+    adapter: Weak<ConcordEngineAdapter>,
+}
+
+#[async_trait]
+impl ControllerBackend for WeakControllerBackend {
+    async fn version(&self) -> String {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::version(a.as_ref()).await,
+            None => concord_engine::VERSION.to_owned(),
+        }
+    }
+
+    async fn configs_json(&self) -> Value {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::configs_json(a.as_ref()).await,
+            None => json!({ "mode": "rule" }),
+        }
+    }
+
+    async fn proxies_json(&self) -> Value {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::proxies_json(a.as_ref()).await,
+            None => json!({}),
+        }
+    }
+
+    async fn proxy_by_name_json(&self, name: &str) -> Option<Value> {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::proxy_by_name_json(a.as_ref(), name).await,
+            None => None,
+        }
+    }
+
+    async fn select_proxy(&self, group: &str, proxy: &str) -> Result<(), EngineError> {
+        let Some(a) = self.adapter.upgrade() else {
+            return Err(EngineError::NotStarted);
+        };
+        ControllerBackend::select_proxy(a.as_ref(), group, proxy).await
+    }
+
+    async fn rules_json(&self) -> Value {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::rules_json(a.as_ref()).await,
+            None => json!([]),
+        }
+    }
+
+    async fn connections_json(&self) -> Value {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::connections_json(a.as_ref()).await,
+            None => json!({
+                "downloadTotal": 0,
+                "uploadTotal": 0,
+                "connections": [],
+                "memory": 0,
+            }),
+        }
+    }
+
+    async fn close_all_connections(&self) -> Result<(), EngineError> {
+        let Some(a) = self.adapter.upgrade() else {
+            return Err(EngineError::NotStarted);
+        };
+        ControllerBackend::close_all_connections(a.as_ref()).await
+    }
+
+    async fn close_connection(&self, id: &str) -> Result<(), EngineError> {
+        let Some(a) = self.adapter.upgrade() else {
+            return Err(EngineError::NotStarted);
+        };
+        ControllerBackend::close_connection(a.as_ref(), id).await
+    }
+
+    async fn proxy_providers_json(&self) -> Value {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::proxy_providers_json(a.as_ref()).await,
+            None => json!({}),
+        }
+    }
+
+    async fn rule_providers_json(&self) -> Value {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::rule_providers_json(a.as_ref()).await,
+            None => json!({}),
+        }
+    }
+
+    async fn flush_fake_ip(&self) -> Result<(), EngineError> {
+        let Some(a) = self.adapter.upgrade() else {
+            return Err(EngineError::NotStarted);
+        };
+        ControllerBackend::flush_fake_ip(a.as_ref()).await
+    }
+
+    async fn clear_dns_cache(&self) -> Result<(), EngineError> {
+        let Some(a) = self.adapter.upgrade() else {
+            return Err(EngineError::NotStarted);
+        };
+        ControllerBackend::clear_dns_cache(a.as_ref()).await
+    }
+
+    async fn traffic(&self) -> TrafficSnapshot {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::traffic(a.as_ref()).await,
+            None => TrafficSnapshot::default(),
+        }
+    }
+
+    async fn memory_bytes(&self) -> u64 {
+        match self.adapter.upgrade() {
+            Some(a) => ControllerBackend::memory_bytes(a.as_ref()).await,
+            None => 0,
+        }
+    }
+
+    fn subscribe_logs(&self) -> broadcast::Receiver<LogRecord> {
+        match self.adapter.upgrade() {
+            Some(a) => ConcordEngineAdapter::subscribe_logs(a.as_ref()),
+            None => {
+                let (_tx, rx) = broadcast::channel(1);
+                rx
+            }
+        }
+    }
+}
+
+async fn attach_udp_token_bridges(
+    proxies: &mut [Value],
+    bridges: &mut Vec<UdpTokenBridge>,
+) -> Result<(), EngineError> {
+    for item in proxies {
+        let Some(proxy) = item.as_object_mut() else {
+            continue;
+        };
+        let use_token = proxy
+            .get("flclashm-udp-token")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !use_token {
+            continue;
+        }
+        let host = proxy
+            .get("server")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let port = parse_json_port(proxy.get("port"));
+        let user = proxy
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let pass = proxy
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        let bridge = UdpTokenBridge::start(&host, port, &user, &pass)
+            .await
+            .map_err(|err| EngineError::InvalidConfig(format!("start udp token bridge: {err}")))?;
+        proxy.insert("port".to_owned(), Value::from(bridge.port()));
+        proxy.remove("flclashm-udp-token");
+        bridges.push(bridge);
+    }
+    Ok(())
 }
 
 fn extract_selected_map(root: &Map<String, Value>) -> BTreeMap<String, String> {
