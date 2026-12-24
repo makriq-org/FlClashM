@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use flclashm_api::ErrorCode;
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -85,6 +85,7 @@ pub struct Subscriptions {
     clock: Arc<dyn Clock>,
     user_agent: String,
     device_headers: Option<DeviceHeadersProvider>,
+    legacy_utc_offset: i32,
     inflight: Mutex<BTreeSet<String>>,
 }
 
@@ -102,8 +103,16 @@ impl Subscriptions {
             clock,
             user_agent: user_agent.into(),
             device_headers,
+            legacy_utc_offset: 0,
             inflight: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Configures the legacy local UTC offset (seconds east of UTC) used when
+    /// parsing timezone-less legacy `lastUpdateDate` timestamps in [`Self::due`].
+    pub fn with_legacy_utc_offset(mut self, offset_secs: i32) -> Self {
+        self.legacy_utc_offset = offset_secs;
+        self
     }
 
     /// Returns the configured default User-Agent string.
@@ -116,13 +125,31 @@ impl Subscriptions {
         &self.client
     }
 
+    /// Refreshes an existing subscription profile by ID, checking `before_fetch` prior to
+    /// HTTP download and delegating final persistence to `commit`.
+    pub fn update_with_commit<F, C>(
+        &self,
+        id: &str,
+        send_device_headers: bool,
+        before_fetch: F,
+        commit: C,
+    ) -> Result<ProfileRecord, SubscriptionError>
+    where
+        F: Fn() -> Result<(), SubscriptionError>,
+        C: FnOnce(Map<String, Value>, &str, u64) -> Result<ProfileRecord, SubscriptionError>,
+    {
+        self.run_update(id, None, send_device_headers, Some(&before_fetch), commit)
+    }
+
     /// Refreshes an existing subscription profile by ID.
     pub fn update(
         &self,
         id: &str,
         send_device_headers: bool,
     ) -> Result<ProfileRecord, SubscriptionError> {
-        self.run_update(id, None, send_device_headers)
+        self.run_update(id, None, send_device_headers, None, |meta, src, rev| {
+            self.repository.put(meta, src, rev).map_err(Into::into)
+        })
     }
 
     /// Imports a new subscription profile from `metadata` (must include `"url"`).
@@ -132,15 +159,49 @@ impl Subscriptions {
         send_device_headers: bool,
     ) -> Result<ProfileRecord, SubscriptionError> {
         let id = validate_profile_id_from_metadata(&metadata)?;
-        self.run_update(&id, Some(metadata), send_device_headers)
+        self.run_update(
+            &id,
+            Some(metadata),
+            send_device_headers,
+            None,
+            |meta, src, rev| self.repository.put(meta, src, rev).map_err(Into::into),
+        )
     }
 
-    fn run_update(
+    /// Imports a new subscription profile from `metadata`, checking `before_fetch` prior to
+    /// HTTP download and delegating final persistence to `commit`.
+    pub fn import_with_commit<F, C>(
+        &self,
+        metadata: Map<String, Value>,
+        send_device_headers: bool,
+        before_fetch: F,
+        commit: C,
+    ) -> Result<ProfileRecord, SubscriptionError>
+    where
+        F: Fn() -> Result<(), SubscriptionError>,
+        C: FnOnce(Map<String, Value>, &str, u64) -> Result<ProfileRecord, SubscriptionError>,
+    {
+        let id = validate_profile_id_from_metadata(&metadata)?;
+        self.run_update(
+            &id,
+            Some(metadata),
+            send_device_headers,
+            Some(&before_fetch),
+            commit,
+        )
+    }
+
+    fn run_update<C>(
         &self,
         id: &str,
         new_metadata: Option<Map<String, Value>>,
         send_device_headers: bool,
-    ) -> Result<ProfileRecord, SubscriptionError> {
+        before_fetch: Option<&dyn Fn() -> Result<(), SubscriptionError>>,
+        commit: C,
+    ) -> Result<ProfileRecord, SubscriptionError>
+    where
+        C: FnOnce(Map<String, Value>, &str, u64) -> Result<ProfileRecord, SubscriptionError>,
+    {
         {
             let mut inflight = lock_unpoisoned(&self.inflight);
             if !inflight.insert(id.to_owned()) {
@@ -216,10 +277,26 @@ impl Subscriptions {
             }
         }
 
+        if let Some(check) = before_fetch {
+            check()?;
+        }
+
+        if profile
+            .metadata
+            .get("ageSecretKey")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.is_empty())
+        {
+            return Err(SubscriptionError::failed(
+                "encrypted profile decoder is unavailable",
+            ));
+        }
+
+        let request_url = parsed.to_string();
         let response = self
             .client
             .get(&HttpRequest {
-                url: address.to_owned(),
+                url: request_url,
                 headers: req_headers,
                 timeout: Duration::from_secs(120),
                 max_body_bytes: MAX_PROFILE_BYTES,
@@ -338,8 +415,7 @@ impl Subscriptions {
             Value::String(self.clock.now().to_rfc3339()),
         );
 
-        let updated = self.repository.put(metadata, &source, profile.revision)?;
-        Ok(updated)
+        commit(metadata, &source, profile.revision)
     }
 
     /// Returns IDs of auto-update-enabled URL profiles whose interval has elapsed at `now`.
@@ -376,7 +452,7 @@ impl Subscriptions {
                 .get("lastUpdateDate")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if let Some(parsed) = parse_update_timestamp(last) {
+            if let Some(parsed) = parse_update_timestamp(last, self.legacy_utc_offset) {
                 let elapsed_micros = now.timestamp_micros() - parsed.timestamp_micros();
                 if elapsed_micros <= micros {
                     continue;
@@ -401,12 +477,17 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-fn parse_update_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_update_timestamp(raw: &str, legacy_utc_offset_secs: i32) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return Some(dt.with_timezone(&Utc));
     }
     if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(naive.and_utc());
+        let offset =
+            FixedOffset::east_opt(legacy_utc_offset_secs).or_else(|| FixedOffset::east_opt(0))?;
+        return offset
+            .from_local_datetime(&naive)
+            .single()
+            .map(|dt| dt.with_timezone(&Utc));
     }
     None
 }

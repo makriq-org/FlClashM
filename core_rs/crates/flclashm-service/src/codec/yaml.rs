@@ -9,6 +9,7 @@ use serde_json::{Map, Number, Value};
 use crate::store::MAX_PROFILE_BYTES;
 
 const MAX_ALIAS_EXPANSION: usize = 2_000_000;
+const MAX_ALIAS_BYTES: usize = MAX_PROFILE_BYTES * 2;
 const MAX_YAML_DEPTH: usize = 128;
 
 #[derive(Clone, Debug)]
@@ -182,6 +183,7 @@ pub fn parse_yaml_value(text: &str) -> Result<Value, String> {
         anchors: &anchors,
         active_aliases: BTreeSet::new(),
         expanded: 0,
+        expanded_bytes: 0,
     };
     mat.materialize(&docs[0], 0, false, false)
 }
@@ -209,6 +211,7 @@ struct Materializer<'a> {
     anchors: &'a BTreeMap<usize, YamlNode>,
     active_aliases: BTreeSet<usize>,
     expanded: usize,
+    expanded_bytes: usize,
 }
 
 impl Materializer<'_> {
@@ -222,7 +225,10 @@ impl Materializer<'_> {
         if aliased {
             self.expanded += 1;
         }
-        if depth > MAX_YAML_DEPTH || self.expanded > MAX_ALIAS_EXPANSION {
+        if depth > MAX_YAML_DEPTH
+            || self.expanded > MAX_ALIAS_EXPANSION
+            || self.expanded_bytes > MAX_ALIAS_BYTES
+        {
             return Err("profile structure exceeds limits".to_owned());
         }
 
@@ -242,7 +248,7 @@ impl Materializer<'_> {
             YamlNode::Seq(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.materialize(item, depth + 1, aliased, false)?);
+                    out.push(self.materialize(item, depth + 1, aliased, preserve_short_id)?);
                 }
                 Ok(Value::Array(out))
             }
@@ -293,6 +299,12 @@ impl Materializer<'_> {
                 Ok(Value::Object(result))
             }
             YamlNode::Scalar { value, style, tag } => {
+                if aliased {
+                    self.expanded_bytes = self.expanded_bytes.saturating_add(value.len());
+                    if self.expanded_bytes > MAX_ALIAS_BYTES {
+                        return Err("profile structure exceeds limits".to_owned());
+                    }
+                }
                 parse_scalar(value, *style, tag.as_deref(), preserve_short_id)
             }
         }
@@ -505,6 +517,7 @@ fn is_safe_plain_key(s: &str) -> bool {
         && !s.starts_with('-')
         && !s.starts_with('.')
         && s.parse::<f64>().is_err()
+        && parse_yaml_int(s).is_none()
 }
 
 fn write_yaml_string(s: &str, out: &mut String) {
@@ -523,6 +536,8 @@ fn is_safe_plain_scalar(s: &str) -> bool {
     if s.is_empty()
         || s.starts_with(' ')
         || s.ends_with(' ')
+        || s.starts_with("- ")
+        || s == "-"
         || matches!(
             s,
             "true"

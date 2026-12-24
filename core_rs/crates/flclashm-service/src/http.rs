@@ -129,7 +129,10 @@ impl HttpClient for RustlsHttpClient {
             .build();
         let agent = ureq::Agent::new_with_config(config);
 
-        let mut req = agent.get(&request.url);
+        let normalized_url = url::Url::parse(&request.url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| request.url.clone());
+        let mut req = agent.get(&normalized_url);
         for (name, value) in &request.headers {
             req = req.header(name.as_str(), value.as_str());
         }
@@ -151,13 +154,19 @@ impl HttpClient for RustlsHttpClient {
         let limit = request.max_body_bytes;
         let mut reader = response.into_body().into_reader();
         let mut body = Vec::new();
-        reader
-            .by_ref()
-            .take((limit as u64).saturating_add(1))
-            .read_to_end(&mut body)
-            .map_err(|err| HttpError::Transport(err.to_string()))?;
-        if body.len() > limit {
-            return Err(HttpError::BodyTooLarge);
+        if (200..300).contains(&status) {
+            reader
+                .by_ref()
+                .take((limit as u64).saturating_add(1))
+                .read_to_end(&mut body)
+                .map_err(|err| HttpError::Transport(err.to_string()))?;
+            if body.len() > limit {
+                return Err(HttpError::BodyTooLarge);
+            }
+        } else {
+            // Preserve non-2xx HTTP status codes even when an error page exceeds
+            // `max_body_bytes` or closes early, matching Go's status-before-body check.
+            let _ = reader.by_ref().take(limit as u64).read_to_end(&mut body);
         }
 
         Ok(HttpResponse {

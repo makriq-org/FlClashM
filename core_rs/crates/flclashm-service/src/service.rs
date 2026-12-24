@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -41,7 +41,7 @@ use crate::codec::{
 use crate::customization::{customize_settings, decode_provider_header, retain_applied_settings};
 use crate::http::{Clock, HttpClient, HttpRequest, RustlsHttpClient, SystemClock};
 use crate::inspect::{
-    build_profile_config, free_name, import_override_keys, inspect_profile_input,
+    build_profile_config_with_dir, free_name, import_override_keys, inspect_profile_input_with_dir,
     new_declaration_id, proxy_comparable,
 };
 use crate::ip_quality::IpQualityCache;
@@ -164,9 +164,13 @@ pub struct BackendService {
     inspect_proxy: Option<ProxyInspector>,
     refresh_network: Option<NetworkRefresher>,
     resetting: AtomicBool,
+    reset_generation: AtomicU64,
+    reset_barrier: RwLock<()>,
     ui_sequence: AtomicU64,
     event_sequence: AtomicU64,
     last_network_rule_key: Mutex<String>,
+    notice_lock: Mutex<()>,
+    op_cv: Condvar,
     state: Mutex<ServiceState>,
 }
 
@@ -175,6 +179,7 @@ struct ServiceState {
     journal: ApplicationJournal,
     app_receipts: BTreeMap<String, Receipt>,
     app_receipt_order: VecDeque<String>,
+    active_ops: BTreeMap<String, Arc<AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -307,13 +312,18 @@ impl BackendService {
             .http_client
             .unwrap_or_else(|| Arc::new(RustlsHttpClient::new()));
         let clock: Arc<dyn Clock> = options.clock.unwrap_or_else(|| Arc::new(SystemClock));
-        let subscriptions = Arc::new(Subscriptions::new(
-            Arc::clone(&profiles),
-            Arc::clone(&http_client),
-            Arc::clone(&clock),
-            options.user_agent,
-            options.device_headers,
-        ));
+        let legacy_offset =
+            effective_legacy_utc_offset(&journal.legacy_time_zone, journal.legacy_utc_offset);
+        let subscriptions = Arc::new(
+            Subscriptions::new(
+                Arc::clone(&profiles),
+                Arc::clone(&http_client),
+                Arc::clone(&clock),
+                options.user_agent,
+                options.device_headers,
+            )
+            .with_legacy_utc_offset(legacy_offset),
+        );
 
         let storage_dir = options.store.storage_dir().map(PathBuf::from);
         let blobs = Arc::new(match &storage_dir {
@@ -344,14 +354,19 @@ impl BackendService {
             inspect_proxy: options.inspect_proxy,
             refresh_network: options.refresh_network,
             resetting: AtomicBool::new(false),
+            reset_generation: AtomicU64::new(0),
+            reset_barrier: RwLock::new(()),
             ui_sequence: AtomicU64::new(0),
             event_sequence: AtomicU64::new(initial_seq),
             last_network_rule_key: Mutex::new(String::new()),
+            notice_lock: Mutex::new(()),
+            op_cv: Condvar::new(),
             state: Mutex::new(ServiceState {
                 closed: false,
                 journal,
                 app_receipts,
                 app_receipt_order,
+                active_ops: BTreeMap::new(),
             }),
         })
     }
@@ -645,6 +660,7 @@ impl BackendService {
             return Ok(());
         }
         check_subscription_notices(
+            &self.notice_lock,
             &self.profiles,
             notifier.as_ref(),
             at,
@@ -673,14 +689,21 @@ impl BackendService {
         }
     }
 
-    /// Waits for an application operation receipt by `operation_id`.
+    /// Waits for an application operation receipt by `operation_id` to reach a terminal state.
     pub fn await_operation(&self, operation_id: &str) -> Result<Receipt, String> {
-        let guard = lock_unpoisoned(&self.state);
-        guard
-            .app_receipts
-            .get(operation_id)
-            .cloned()
-            .ok_or_else(|| "unknown application operation".to_owned())
+        let mut guard = lock_unpoisoned(&self.state);
+        loop {
+            let Some(receipt) = guard.app_receipts.get(operation_id) else {
+                return Err("unknown application operation".to_owned());
+            };
+            if receipt.status != ReceiptStatus::Accepted || guard.closed {
+                return Ok(receipt.clone());
+            }
+            guard = self
+                .op_cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 
     /// Waits for a runtime operation receipt by `operation_id`.
@@ -693,7 +716,14 @@ impl BackendService {
     /// Marks the service closed so further requests fail with `backend_closed`.
     pub fn close(&self) {
         self.link_session.close();
-        lock_unpoisoned(&self.state).closed = true;
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.closed = true;
+            for flag in guard.active_ops.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        self.op_cv.notify_all();
     }
 
     /// Transport-independent JSON boundary matching Go `service.App.Handle`.
@@ -884,7 +914,8 @@ impl BackendService {
                     Ok(inp) => inp,
                     Err(err) => return rejected(op_id, ErrorCode::Failed, err.to_string()),
                 };
-                match inspect_profile_input(&input) {
+                let profiles_dir = self.host.paths().profiles_dir.to_string_lossy();
+                match inspect_profile_input_with_dir(&input, &profiles_dir) {
                     Ok(inspection) => ok_serialized(op_id, &inspection),
                     Err(err) => rejected(op_id, ErrorCode::Failed, err),
                 }
@@ -924,9 +955,13 @@ impl BackendService {
                         .app_receipts
                         .get(&target_id)
                         .and_then(|r| r.runtime_operation_id.clone());
+                    if let Some(flag) = guard.active_ops.get(&target_id) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
                     let did = cancel_receipt_in_map(&mut guard.app_receipts, &target_id);
                     if did {
                         let _ = self.persist_journal_locked(&mut guard);
+                        self.op_cv.notify_all();
                     }
                     (did, linked)
                 };
@@ -1391,7 +1426,10 @@ impl BackendService {
             Err(err) => return rejected(op_id, ErrorCode::Failed, err),
         };
 
-        // Check idempotency / conflict under lock and persist initial `accepted` receipt.
+        // Check idempotency / conflict under lock and persist initial `accepted` receipt
+        // before publishing it in memory so a journal persistence error never strands `op_id`.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let start_reset_gen = self.reset_generation.load(Ordering::SeqCst);
         {
             let mut guard = lock_unpoisoned(&self.state);
             if let Some(existing) = guard.app_receipts.get(&op_id) {
@@ -1408,18 +1446,32 @@ impl BackendService {
             }
             let mut accepted = Receipt::accepted(&op_id, command.as_str());
             accepted.fingerprint = Some(fingerprint.clone());
-            let state = &mut *guard;
-            record_receipt(
-                &mut state.app_receipts,
-                &mut state.app_receipt_order,
-                accepted,
-            );
-            if let Err(err) = self.persist_journal_locked(&mut guard) {
+            let mut next_receipts = guard.app_receipts.clone();
+            let mut next_order = guard.app_receipt_order.clone();
+            record_receipt(&mut next_receipts, &mut next_order, accepted);
+            let mut next_journal = guard.journal.clone();
+            next_journal.receipts = next_order
+                .iter()
+                .filter_map(|id| next_receipts.get(id).cloned())
+                .collect();
+            if let Err(err) = self.store.save_journal(&next_journal) {
                 return rejected(op_id, ErrorCode::Failed, err.to_string());
             }
+            guard.app_receipts = next_receipts;
+            guard.app_receipt_order = next_order;
+            guard.journal = next_journal;
+            guard
+                .active_ops
+                .insert(op_id.clone(), Arc::clone(&cancel_flag));
         }
 
-        let outcome = self.perform_application_command(command, params_obj, &op_id);
+        let outcome = self.perform_application_command(
+            command,
+            params_obj,
+            &op_id,
+            &cancel_flag,
+            start_reset_gen,
+        );
         let mut final_receipt = match outcome {
             Ok(mut r) => {
                 r.operation_id = op_id.clone();
@@ -1431,7 +1483,11 @@ impl BackendService {
             Err(fail) => {
                 let mut err_msg = fail.message;
                 if err_msg.len() > 2048 {
-                    err_msg.truncate(2048);
+                    let mut end = 2048;
+                    while end > 0 && !err_msg.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    err_msg.truncate(end);
                 }
                 let mut r = Receipt::accepted(&op_id, command.as_str());
                 r.fingerprint = Some(fingerprint);
@@ -1445,17 +1501,44 @@ impl BackendService {
 
         {
             let mut guard = lock_unpoisoned(&self.state);
-            let state = &mut *guard;
-            record_receipt(
-                &mut state.app_receipts,
-                &mut state.app_receipt_order,
-                final_receipt.clone(),
-            );
-            if self.persist_journal_locked(&mut guard).is_err() {
-                final_receipt.status = ReceiptStatus::Failed;
-                final_receipt.error_code = Some(ErrorCode::Failed);
-                final_receipt.error = Some("application journal commit failed".to_owned());
+            guard.active_ops.remove(&op_id);
+            if let Some(existing) = guard.app_receipts.get(&op_id)
+                && existing.status == ReceiptStatus::Cancelled
+            {
+                // Preserve already-committed `Cancelled` state rather than overwriting
+                // it with the result of a racing operation.
+                final_receipt = existing.clone();
+            } else {
+                let mut next_receipts = guard.app_receipts.clone();
+                let mut next_order = guard.app_receipt_order.clone();
+                record_receipt(&mut next_receipts, &mut next_order, final_receipt.clone());
+                let mut next_journal = guard.journal.clone();
+                next_journal.receipts = next_order
+                    .iter()
+                    .filter_map(|id| next_receipts.get(id).cloned())
+                    .collect();
+                if self.store.save_journal(&next_journal).is_ok() {
+                    guard.app_receipts = next_receipts;
+                    guard.app_receipt_order = next_order;
+                    guard.journal = next_journal;
+                } else {
+                    final_receipt.status = ReceiptStatus::Failed;
+                    final_receipt.error_code = Some(ErrorCode::Failed);
+                    final_receipt.error = Some("application journal commit failed".to_owned());
+                    let state = &mut *guard;
+                    record_receipt(
+                        &mut state.app_receipts,
+                        &mut state.app_receipt_order,
+                        final_receipt.clone(),
+                    );
+                    state.journal.receipts = state
+                        .app_receipt_order
+                        .iter()
+                        .filter_map(|id| state.app_receipts.get(id).cloned())
+                        .collect();
+                }
             }
+            self.op_cv.notify_all();
         }
         self.publish_event();
         ok_serialized(op_id, &final_receipt)
@@ -1466,6 +1549,8 @@ impl BackendService {
         command: ApplicationCommandMethod,
         params: Value,
         op_id: &str,
+        cancel_flag: &Arc<AtomicBool>,
+        start_reset_gen: u64,
     ) -> Result<Receipt, CommandFailure> {
         let mut result = Receipt::accepted(op_id, command.as_str());
         let mut should_apply = false;
@@ -1779,6 +1864,8 @@ impl BackendService {
                     ApplicationCommandMethod::ProfilePut,
                     nested,
                     op_id,
+                    cancel_flag,
+                    start_reset_gen,
                 );
             }
             ApplicationCommandMethod::ProfileImportUrl => {
@@ -1805,7 +1892,35 @@ impl BackendService {
                 };
                 apply_default_profile_metadata(&mut metadata);
                 let send_headers = self.device_headers_requested(p.device_headers);
-                let record = self.subscriptions.import(metadata, send_headers)?;
+                let check_alive = || -> Result<(), crate::subscriptions::SubscriptionError> {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(crate::subscriptions::SubscriptionError {
+                            message: "operation cancelled".to_owned(),
+                            error_code: ErrorCode::Cancelled,
+                            details: BTreeMap::new(),
+                        });
+                    }
+                    if self.reset_generation.load(Ordering::SeqCst) != start_reset_gen {
+                        return Err(crate::subscriptions::SubscriptionError::failed(
+                            "operation invalidated by data reset",
+                        ));
+                    }
+                    Ok(())
+                };
+                let record = self.subscriptions.import_with_commit(
+                    metadata,
+                    send_headers,
+                    check_alive,
+                    |meta, src, expected_rev| {
+                        let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
+                        check_alive()?;
+                        self.profiles
+                            .put(meta, src, expected_rev)
+                            .map_err(Into::into)
+                    },
+                )?;
+                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
+                check_alive()?;
                 result.profile_id = Some(id.clone());
                 result.revision = Some(record.revision);
                 self.customize_for_profile(&record.metadata, true, p.select)?;
@@ -1828,7 +1943,35 @@ impl BackendService {
                 }
                 let p: Params = decode_params(Some(params)).map_err(CommandFailure::failed)?;
                 let send_headers = self.device_headers_requested(p.device_headers);
-                let record = self.subscriptions.update(&p.profile_id, send_headers)?;
+                let check_alive = || -> Result<(), crate::subscriptions::SubscriptionError> {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(crate::subscriptions::SubscriptionError {
+                            message: "operation cancelled".to_owned(),
+                            error_code: ErrorCode::Cancelled,
+                            details: BTreeMap::new(),
+                        });
+                    }
+                    if self.reset_generation.load(Ordering::SeqCst) != start_reset_gen {
+                        return Err(crate::subscriptions::SubscriptionError::failed(
+                            "operation invalidated by data reset",
+                        ));
+                    }
+                    Ok(())
+                };
+                let record = self.subscriptions.update_with_commit(
+                    &p.profile_id,
+                    send_headers,
+                    check_alive,
+                    |meta, src, expected_rev| {
+                        let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
+                        check_alive()?;
+                        self.profiles
+                            .put(meta, src, expected_rev)
+                            .map_err(Into::into)
+                    },
+                )?;
+                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
+                check_alive()?;
                 let _ = self.check_notices(self.clock.now());
                 if self.is_current(&p.profile_id) {
                     self.customize_for_profile(&record.metadata, false, false)?;
@@ -2102,20 +2245,24 @@ impl BackendService {
                 } else {
                     "connect"
                 };
-                let rt_receipt = self
-                    .runtime
-                    .submit_runtime(
-                        &runtime_op_id(op_id),
-                        method,
-                        Some(captured),
-                        Some(rt_snap.generation),
-                    )
-                    .map_err(|err| CommandFailure {
-                        message: err.message,
-                        error_code: err.error_code,
-                        details: BTreeMap::new(),
-                    })?;
-                result.runtime_operation_id = Some(rt_receipt.operation_id);
+                match self.runtime.submit_runtime(
+                    &runtime_op_id(op_id),
+                    method,
+                    Some(captured),
+                    Some(rt_snap.generation),
+                ) {
+                    Ok(rt_receipt) => {
+                        result.runtime_operation_id = Some(rt_receipt.operation_id);
+                    }
+                    Err(err) if err.error_code == ErrorCode::Superseded => {}
+                    Err(err) => {
+                        return Err(CommandFailure {
+                            message: err.message,
+                            error_code: err.error_code,
+                            details: BTreeMap::new(),
+                        });
+                    }
+                }
                 result.revision = Some(self.profiles.revision());
                 return Ok(result);
             }
@@ -2129,6 +2276,33 @@ impl BackendService {
                     return Err(CommandFailure::failed("data reset in progress"));
                 }
                 let reset_res = (|| -> Result<Receipt, CommandFailure> {
+                    // Advance reset generation and signal all other in-flight operations
+                    // so stale downloads cannot re-insert profiles after reset completes.
+                    let _write_barrier = self
+                        .reset_barrier
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    self.reset_generation.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let mut guard = lock_unpoisoned(&self.state);
+                        let other_ids: Vec<String> = guard
+                            .active_ops
+                            .keys()
+                            .filter(|id| id.as_str() != op_id)
+                            .cloned()
+                            .collect();
+                        for other_id in &other_ids {
+                            if let Some(flag) = guard.active_ops.get(other_id) {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                            let _ = cancel_receipt_in_map(&mut guard.app_receipts, other_id);
+                        }
+                        if !other_ids.is_empty() {
+                            let _ = self.persist_journal_locked(&mut guard);
+                            self.op_cv.notify_all();
+                        }
+                    }
+
                     self.disable_bootstrap()?;
                     let rt_receipt = self
                         .runtime
@@ -2146,6 +2320,7 @@ impl BackendService {
                         ));
                     }
                     self.profiles.reset()?;
+                    self.clear_profile_artifacts()?;
                     self.link_session.close();
                     self.ip_quality.clear();
                     self.blobs.clear_all()?;
@@ -2177,6 +2352,20 @@ impl BackendService {
             result.revision = Some(self.profiles.revision());
         }
         Ok(result)
+    }
+
+    fn clear_profile_artifacts(&self) -> Result<(), CommandFailure> {
+        if self.store.storage_dir().is_none() {
+            return Ok(());
+        }
+        let providers_dir = self.host.paths().profiles_dir.join("providers");
+        match std::fs::remove_dir_all(&providers_dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(CommandFailure::failed(format!(
+                "clear provider artifacts: {err}"
+            ))),
+        }
     }
 
     fn apply_current(&self, rt_op_id: &str, connect: bool) -> Result<Receipt, CommandFailure> {
@@ -2339,7 +2528,9 @@ impl BackendService {
             ));
         }
         let input = self.capture_profile_input(Some(id))?;
-        let config = build_profile_config(&input).map_err(CommandFailure::failed)?;
+        let profiles_dir = self.host.paths().profiles_dir.to_string_lossy();
+        let config =
+            build_profile_config_with_dir(&input, &profiles_dir).map_err(CommandFailure::failed)?;
         let value = if counts_only {
             let count = |k: &str| config.get(k).and_then(Value::as_array).map_or(0, Vec::len);
             json!({
@@ -3729,6 +3920,41 @@ fn setting_owned(raw: Option<&Value>, key: &str) -> bool {
     raw.and_then(|v| v.get("ownedSettings"))
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(key)))
+}
+
+fn effective_legacy_utc_offset(tz_name: &str, stored_offset: i32) -> i32 {
+    if stored_offset != 0 {
+        return stored_offset;
+    }
+    let trimmed = tz_name.trim();
+    let offset_part = trimmed
+        .strip_prefix("UTC")
+        .or_else(|| trimmed.strip_prefix("GMT"))
+        .unwrap_or(trimmed);
+    let (sign, rest) = if let Some(r) = offset_part.strip_prefix('+') {
+        (1, r)
+    } else if let Some(r) = offset_part.strip_prefix('-') {
+        (-1, r)
+    } else {
+        return 0;
+    };
+    let (hours, mins) = if let Some((h, m)) = rest.split_once(':') {
+        let Ok(h) = h.parse::<i32>() else {
+            return 0;
+        };
+        let Ok(m) = m.parse::<i32>() else {
+            return 0;
+        };
+        (h, m)
+    } else if let Ok(h) = rest.parse::<i32>() {
+        (h, 0)
+    } else {
+        return 0;
+    };
+    if hours > 23 || mins > 59 {
+        return 0;
+    }
+    sign * (hours * 3600 + mins * 60)
 }
 
 fn app_close_connections(raw: Option<&Value>) -> bool {

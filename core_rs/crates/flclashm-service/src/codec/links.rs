@@ -205,7 +205,12 @@ fn url_hostname(u: &Url) -> String {
 }
 
 fn url_port_str(u: &Url) -> String {
-    u.port().map(|p| p.to_string()).unwrap_or_default()
+    let port = if matches!(u.scheme(), "http" | "https") {
+        u.port_or_known_default()
+    } else {
+        u.port()
+    };
+    port.map(|p| p.to_string()).unwrap_or_default()
 }
 
 fn url_fragment(u: &Url) -> String {

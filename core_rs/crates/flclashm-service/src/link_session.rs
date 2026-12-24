@@ -4,12 +4,12 @@
 //! Opens an ephemeral TCP/HTTP listener with a 256-bit capability token and
 //! automatic 2-minute expiration. Never imports links automatically.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use flclashm_api::LinkSession;
@@ -20,9 +20,13 @@ use crate::store::{lock_unpoisoned, random_hex};
 /// Default link session lifetime (2 minutes).
 pub const DEFAULT_LINK_SESSION_TTL: Duration = Duration::from_secs(120);
 
+/// Default overall per-request wall-clock deadline (5 seconds).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_BODY_BYTES: usize = 20 << 10;
 const MAX_LINK_BYTES: usize = 16_384;
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 
 const ALLOWED_SCHEMES: [&str; 14] = [
     "http",
@@ -48,6 +52,7 @@ const FORM_HTML: &str = r#"<!doctype html><meta name="viewport" content="width=d
 pub struct LinkSessionConfig {
     pub bind_ip: Option<Ipv4Addr>,
     pub ttl: Duration,
+    pub request_timeout: Duration,
 }
 
 impl Default for LinkSessionConfig {
@@ -55,6 +60,7 @@ impl Default for LinkSessionConfig {
         Self {
             bind_ip: None,
             ttl: DEFAULT_LINK_SESSION_TTL,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 }
@@ -110,6 +116,11 @@ impl LinkSessionManager {
         let host_header = local_addr.to_string();
         let url = format!("http://{host_header}/{token}");
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let request_timeout = if self.config.request_timeout.is_zero() {
+            DEFAULT_REQUEST_TIMEOUT
+        } else {
+            self.config.request_timeout
+        };
 
         let session = ActiveSession {
             token: token.clone(),
@@ -125,11 +136,22 @@ impl LinkSessionManager {
         let shared = Arc::clone(&self.inner);
         let token_for_thread = token.clone();
         let ttl = self.config.ttl;
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("flclashm-link-session".to_owned())
             .spawn(move || {
-                serve_loop(listener, shared, token_for_thread, stop_flag, ttl);
-            });
+                serve_loop(
+                    listener,
+                    shared,
+                    token_for_thread,
+                    stop_flag,
+                    ttl,
+                    request_timeout,
+                );
+            })
+        {
+            guard.take();
+            return Err(format!("failed to start link session worker: {err}"));
+        }
 
         Ok(LinkSession {
             session_id: token,
@@ -196,23 +218,80 @@ fn close_active(slot: &mut Option<ActiveSession>) {
     }
 }
 
+struct ActiveConnPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn_permit(counter: &Arc<AtomicUsize>) -> Option<ActiveConnPermit> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ActiveConnPermit {
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 fn serve_loop(
     listener: TcpListener,
     shared: Arc<Mutex<Option<ActiveSession>>>,
     token: String,
     stop_flag: Arc<AtomicBool>,
     ttl: Duration,
+    request_timeout: Duration,
 ) {
-    let deadline = std::time::Instant::now() + ttl;
-    while !stop_flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + ttl;
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    while !stop_flag.load(Ordering::SeqCst) && Instant::now() < deadline {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                let _ = handle_connection(stream, &shared, &token);
+                let Some(permit) = try_acquire_conn_permit(&active_conns) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    let _ = write_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        "Too many concurrent connections",
+                        &[],
+                    );
+                    continue;
+                };
+                let shared_conn = Arc::clone(&shared);
+                let token_conn = token.clone();
+                let spawn_res = thread::Builder::new()
+                    .name("flclashm-link-conn".to_owned())
+                    .spawn(move || {
+                        let _permit = permit;
+                        let _ =
+                            handle_connection(stream, &shared_conn, &token_conn, request_timeout);
+                    });
+                if spawn_res.is_err() {
+                    // `permit` was moved into closure and dropped on Err, releasing slot.
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => break,
@@ -227,23 +306,135 @@ fn serve_loop(
     }
 }
 
+enum ReadLineOutcome {
+    Line(usize),
+    TooLarge,
+    TimedOut,
+}
+
+fn read_bounded_line_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    out: &mut String,
+    max_bytes: usize,
+    deadline: Instant,
+) -> std::io::Result<ReadLineOutcome> {
+    out.clear();
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(ReadLineOutcome::TimedOut);
+        };
+        if remaining.is_zero() {
+            return Ok(ReadLineOutcome::TimedOut);
+        }
+        reader.get_ref().set_read_timeout(Some(remaining))?;
+        let budget = max_bytes.saturating_sub(out.len());
+        if budget == 0 {
+            return Ok(ReadLineOutcome::TooLarge);
+        }
+        let mut limited = reader.by_ref().take(budget as u64);
+        match limited.read_line(out) {
+            Ok(0) => return Ok(ReadLineOutcome::Line(out.len())),
+            Ok(_) => {
+                if out.ends_with('\n') {
+                    return Ok(ReadLineOutcome::Line(out.len()));
+                }
+                if out.len() >= max_bytes {
+                    return Ok(ReadLineOutcome::TooLarge);
+                }
+                // Short read without newline and not at EOF yet — continue until deadline.
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Ok(ReadLineOutcome::TimedOut);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_exact_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<bool> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        reader.get_ref().set_read_timeout(Some(remaining))?;
+        match reader.read(&mut buf[offset..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     shared: &Arc<Mutex<Option<ActiveSession>>>,
     expected_token: &str,
+    request_timeout: Duration,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(request_timeout))?;
 
+    let request_deadline = Instant::now() + request_timeout;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     let mut total_hdr = 0usize;
-    let n = reader.read_line(&mut request_line)?;
-    total_hdr += n;
-    if n == 0 || total_hdr > MAX_HEADER_BYTES {
-        return Ok(());
+
+    match read_bounded_line_with_deadline(
+        &mut reader,
+        &mut request_line,
+        MAX_HEADER_BYTES + 1,
+        request_deadline,
+    )? {
+        ReadLineOutcome::Line(0) => return Ok(()),
+        ReadLineOutcome::Line(n) => {
+            total_hdr += n;
+            if total_hdr > MAX_HEADER_BYTES {
+                return write_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "text/plain; charset=utf-8",
+                    "Headers too large",
+                    &[],
+                );
+            }
+        }
+        ReadLineOutcome::TooLarge => {
+            return write_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                "Headers too large",
+                &[],
+            );
+        }
+        ReadLineOutcome::TimedOut => {
+            return write_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                "text/plain; charset=utf-8",
+                "Request timeout",
+                &[],
+            );
+        }
     }
+
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_response(
@@ -255,17 +446,49 @@ fn handle_connection(
             &[],
         );
     }
-    let method = parts[0];
+    let method = parts[0].to_owned();
     let raw_target = parts[1];
-    let path = raw_target.split('?').next().unwrap_or(raw_target);
+    let path = raw_target
+        .split('?')
+        .next()
+        .unwrap_or(raw_target)
+        .to_owned();
 
     let mut host = String::new();
     let mut origin = String::new();
     let mut content_length: usize = 0;
 
     loop {
+        let remaining_budget = MAX_HEADER_BYTES.saturating_sub(total_hdr) + 1;
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let read = match read_bounded_line_with_deadline(
+            &mut reader,
+            &mut line,
+            remaining_budget,
+            request_deadline,
+        )? {
+            ReadLineOutcome::Line(n) => n,
+            ReadLineOutcome::TooLarge => {
+                return write_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "text/plain; charset=utf-8",
+                    "Headers too large",
+                    &[],
+                );
+            }
+            ReadLineOutcome::TimedOut => {
+                return write_response(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    "text/plain; charset=utf-8",
+                    "Request timeout",
+                    &[],
+                );
+            }
+        };
         total_hdr = total_hdr.saturating_add(read);
         if total_hdr > MAX_HEADER_BYTES {
             return write_response(
@@ -294,54 +517,44 @@ fn handle_connection(
         }
     }
 
-    let mut guard = lock_unpoisoned(shared);
-    let now = Utc::now();
-    let Some(active) = guard.as_mut() else {
-        return write_response(
-            &mut stream,
-            404,
-            "Not Found",
-            "text/plain; charset=utf-8",
-            "Not found",
-            &[],
-        );
-    };
+    // Validate request headers and session state under a brief lock, then release the
+    // mutex before performing any blocking body read or socket response write.
     let expected_path = format!("/{expected_token}");
-    if !constant_time_eq(active.token.as_bytes(), expected_token.as_bytes())
-        || !constant_time_eq(path.as_bytes(), expected_path.as_bytes())
-        || now >= active.expires
-    {
+    let precheck: Result<(), (u16, &'static str, &'static str)> = {
+        let guard = lock_unpoisoned(shared);
+        let now = Utc::now();
+        match guard.as_ref() {
+            None => Err((404, "Not Found", "Not found")),
+            Some(active)
+                if !constant_time_eq(active.token.as_bytes(), expected_token.as_bytes())
+                    || !constant_time_eq(path.as_bytes(), expected_path.as_bytes())
+                    || now >= active.expires =>
+            {
+                Err((404, "Not Found", "Not found"))
+            }
+            Some(active) if host != active.host_header => Err((400, "Bad Request", "Invalid host")),
+            Some(_) if !origin.is_empty() && origin != format!("http://{host}") => {
+                Err((403, "Forbidden", "Invalid origin"))
+            }
+            Some(active) if method == "POST" && active.pending.is_some() => {
+                Err((409, "Conflict", "Already received"))
+            }
+            Some(_) => Ok(()),
+        }
+    };
+
+    if let Err((status, reason, body)) = precheck {
         return write_response(
             &mut stream,
-            404,
-            "Not Found",
+            status,
+            reason,
             "text/plain; charset=utf-8",
-            "Not found",
-            &[],
-        );
-    }
-    if host != active.host_header {
-        return write_response(
-            &mut stream,
-            400,
-            "Bad Request",
-            "text/plain; charset=utf-8",
-            "Invalid host",
-            &[],
-        );
-    }
-    if !origin.is_empty() && origin != format!("http://{host}") {
-        return write_response(
-            &mut stream,
-            403,
-            "Forbidden",
-            "text/plain; charset=utf-8",
-            "Invalid origin",
+            body,
             &[],
         );
     }
 
-    match method {
+    match method.as_str() {
         "GET" => write_response(
             &mut stream,
             200,
@@ -351,16 +564,6 @@ fn handle_connection(
             &[],
         ),
         "POST" => {
-            if active.pending.is_some() {
-                return write_response(
-                    &mut stream,
-                    409,
-                    "Conflict",
-                    "text/plain; charset=utf-8",
-                    "Already received",
-                    &[],
-                );
-            }
             if content_length > MAX_BODY_BYTES {
                 return write_response(
                     &mut stream,
@@ -372,13 +575,20 @@ fn handle_connection(
                 );
             }
             let mut body = vec![0u8; content_length];
-            if content_length > 0 && reader.read_exact(&mut body).is_err() {
+            if content_length > 0
+                && !read_exact_with_deadline(&mut reader, &mut body, request_deadline)?
+            {
+                let (status, reason, msg) = if Instant::now() >= request_deadline {
+                    (408, "Request Timeout", "Request timeout")
+                } else {
+                    (400, "Bad Request", "Invalid request")
+                };
                 return write_response(
                     &mut stream,
-                    400,
-                    "Bad Request",
+                    status,
+                    reason,
                     "text/plain; charset=utf-8",
-                    "Invalid request",
+                    msg,
                     &[],
                 );
             }
@@ -419,6 +629,42 @@ fn handle_connection(
                     &[],
                 );
             }
+
+            // Re-acquire lock to verify session is still active, unexpired, and unoccupied
+            // before recording `pending` and acknowledging 200 OK.
+            let commit: Result<(), (u16, &'static str, &'static str)> = {
+                let mut guard = lock_unpoisoned(shared);
+                let now = Utc::now();
+                match guard.as_mut() {
+                    None => Err((404, "Not Found", "Not found")),
+                    Some(active)
+                        if !constant_time_eq(
+                            active.token.as_bytes(),
+                            expected_token.as_bytes(),
+                        ) || now >= active.expires =>
+                    {
+                        Err((404, "Not Found", "Not found"))
+                    }
+                    Some(active) if active.pending.is_some() => {
+                        Err((409, "Conflict", "Already received"))
+                    }
+                    Some(active) => {
+                        active.pending = Some(link);
+                        Ok(())
+                    }
+                }
+            };
+            if let Err((status, reason, msg)) = commit {
+                return write_response(
+                    &mut stream,
+                    status,
+                    reason,
+                    "text/plain; charset=utf-8",
+                    msg,
+                    &[],
+                );
+            }
+
             write_response(
                 &mut stream,
                 200,
@@ -427,9 +673,7 @@ fn handle_connection(
                 "Received. Confirm import on the TV.",
                 &[],
             )?;
-            stream.flush()?;
-            active.pending = Some(link);
-            Ok(())
+            stream.flush()
         }
         _ => write_response(
             &mut stream,
@@ -480,23 +724,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Discovers a private IPv4 LAN address via a non-sending UDP route probe (portable, no libc).
 fn discover_private_lan_ipv4() -> Option<Ipv4Addr> {
-    for target in [
-        "192.168.0.1:80",
-        "10.0.0.1:80",
-        "172.16.0.1:80",
-        "1.1.1.1:80",
-    ] {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-            && sock.connect(target).is_ok()
-            && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
-        {
-            let ip = *v4.ip();
-            if ip.is_private() && !ip.is_loopback() && !ip.is_link_local() {
-                return Some(ip);
-            }
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.connect("192.0.2.1:80");
+    if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+        let ip = *v4.ip();
+        if is_private_lan_ipv4(ip) {
+            return Some(ip);
         }
     }
     None
+}
+
+fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }

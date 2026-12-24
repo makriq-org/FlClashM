@@ -489,13 +489,17 @@ fn assert_api_response(
             "{fixture_id} step {step_idx}: exact result mismatch"
         );
     }
-    if ok_check.is_object {
-        assert!(
-            result.is_object(),
-            "{fixture_id} step {step_idx}: expected object result, got {result}"
-        );
-    }
-    if let Some(obj) = result.as_object() {
+    let needs_object = ok_check.is_object
+        || !ok_check.required_keys.is_empty()
+        || !ok_check.field_equals.is_empty()
+        || !ok_check.path_equals.is_empty()
+        || !ok_check.status_one_of.is_empty()
+        || ok_check.error_contains.is_some()
+        || ok_check.collection_count.is_some();
+    if needs_object {
+        let obj = result.as_object().unwrap_or_else(|| {
+            panic!("{fixture_id} step {step_idx}: expected object result, got {result}")
+        });
         for key in &ok_check.required_keys {
             assert!(
                 obj.contains_key(key),

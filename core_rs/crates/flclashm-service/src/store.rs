@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use flclashm_api::{CatalogProfile, CatalogSnapshot, Receipt, STORAGE_VERSION};
 use flclashm_compiler::{PlanData, RuntimePlan};
@@ -378,6 +378,54 @@ pub trait BackendStore: Send + Sync {
     fn load_catalog(&self) -> Result<CatalogDocument, StorageError>;
     fn save_catalog(&self, doc: &CatalogDocument) -> Result<(), StorageError>;
 
+    /// Atomically verifies the currently stored catalog revision equals `expected_revision`
+    /// before replacing it with `doc`, returning [`StorageError::Conflict`] on mismatch.
+    fn save_catalog_cas(
+        &self,
+        doc: &CatalogDocument,
+        expected_revision: u64,
+    ) -> Result<(), StorageError> {
+        let current = self.load_catalog()?;
+        if current.revision != expected_revision {
+            return Err(StorageError::Conflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        self.save_catalog(doc)
+    }
+
+    /// Atomically checks `expected_revision`, writes `new_sources`, replaces the catalog with
+    /// `doc`, and optionally prunes unreferenced source files under a single shared lock.
+    fn commit_catalog(
+        &self,
+        doc: &CatalogDocument,
+        expected_revision: u64,
+        new_sources: &[(String, String)],
+        prune_unreferenced: bool,
+    ) -> Result<(), StorageError> {
+        let current = self.load_catalog()?;
+        if current.revision != expected_revision {
+            return Err(StorageError::Conflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        for (hash, source) in new_sources {
+            self.write_source(hash, source)?;
+        }
+        self.save_catalog_cas(doc, expected_revision)?;
+        if prune_unreferenced {
+            let keep: BTreeSet<String> = doc
+                .profiles
+                .iter()
+                .filter_map(|p| p.digest.clone())
+                .collect();
+            let _ = self.prune_sources(&keep);
+        }
+        Ok(())
+    }
+
     fn load_journal(&self) -> Result<ApplicationJournal, StorageError>;
     fn save_journal(&self, doc: &ApplicationJournal) -> Result<(), StorageError>;
 
@@ -435,6 +483,65 @@ impl BackendStore for InMemoryStore {
     fn save_catalog(&self, doc: &CatalogDocument) -> Result<(), StorageError> {
         doc.validate()?;
         lock_unpoisoned(&self.state).catalog = doc.clone();
+        Ok(())
+    }
+
+    fn save_catalog_cas(
+        &self,
+        doc: &CatalogDocument,
+        expected_revision: u64,
+    ) -> Result<(), StorageError> {
+        doc.validate()?;
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.catalog.revision != expected_revision {
+            return Err(StorageError::Conflict {
+                expected: expected_revision,
+                actual: guard.catalog.revision,
+            });
+        }
+        guard.catalog = doc.clone();
+        Ok(())
+    }
+
+    fn commit_catalog(
+        &self,
+        doc: &CatalogDocument,
+        expected_revision: u64,
+        new_sources: &[(String, String)],
+        prune_unreferenced: bool,
+    ) -> Result<(), StorageError> {
+        doc.validate()?;
+        for (hash, source) in new_sources {
+            if !is_valid_sha256_hex(hash) {
+                return Err(StorageError::InvalidDocument(
+                    "invalid source digest".to_owned(),
+                ));
+            }
+            if source.len() > MAX_PROFILE_BYTES {
+                return Err(StorageError::InvalidDocument(
+                    "profile exceeds size limit".to_owned(),
+                ));
+            }
+        }
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.catalog.revision != expected_revision {
+            return Err(StorageError::Conflict {
+                expected: expected_revision,
+                actual: guard.catalog.revision,
+            });
+        }
+        for (hash, source) in new_sources {
+            guard.sources.insert(hash.clone(), source.clone());
+        }
+        guard.catalog = doc.clone();
+        if prune_unreferenced {
+            let keep: BTreeSet<String> = doc
+                .profiles
+                .iter()
+                .filter_map(|p| p.digest.clone())
+                .collect();
+            guard.sources.retain(|hash, _| keep.contains(hash));
+        }
         Ok(())
     }
 
@@ -515,7 +622,30 @@ impl BackendStore for InMemoryStore {
 #[derive(Debug)]
 pub struct FileStore {
     directory: PathBuf,
-    io_lock: Mutex<()>,
+    dir_mutex: Arc<Mutex<()>>,
+}
+
+struct DirLockGuard<'a> {
+    _mem: MutexGuard<'a, ()>,
+    lock_file: File,
+}
+
+impl Drop for DirLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.lock_file.unlock();
+    }
+}
+
+fn process_dir_mutex(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = lock_unpoisoned(map);
+    Arc::clone(
+        guard
+            .entry(canonical)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 impl FileStore {
@@ -523,9 +653,10 @@ impl FileStore {
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let directory = directory.into();
         ensure_private_dir(&directory)?;
+        let dir_mutex = process_dir_mutex(&directory);
         Ok(Self {
             directory,
-            io_lock: Mutex::new(()),
+            dir_mutex,
         })
     }
 
@@ -534,154 +665,52 @@ impl FileStore {
         &self.directory
     }
 
-    fn catalog_path(&self) -> PathBuf {
-        self.directory.join("profiles.json")
-    }
-
-    fn journal_path(&self) -> PathBuf {
-        self.directory.join("application-v1.json")
-    }
-
-    fn runtime_path(&self) -> PathBuf {
-        self.directory.join("backend-v1.json")
-    }
-
-    fn sources_dir(&self) -> PathBuf {
-        self.directory.join("sources")
-    }
-
-    fn source_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
-        if !is_valid_sha256_hex(hash) {
-            return Err(StorageError::InvalidDocument(
-                "invalid source digest".to_owned(),
-            ));
+    fn lock_directory(&self) -> Result<DirLockGuard<'_>, StorageError> {
+        let mem = lock_unpoisoned(&self.dir_mutex);
+        ensure_private_dir(&self.directory)?;
+        let lock_path = self.directory.join(".store.lock");
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        Ok(self.sources_dir().join(format!("{hash}.yaml")))
+        let lock_file = opts
+            .open(&lock_path)
+            .map_err(|err| StorageError::Backend(format!("open store lock: {err}")))?;
+        lock_file
+            .lock()
+            .map_err(|err| StorageError::Backend(format!("acquire store lock: {err}")))?;
+        Ok(DirLockGuard {
+            _mem: mem,
+            lock_file,
+        })
     }
-}
 
-impl BackendStore for FileStore {
-    fn load_catalog(&self) -> Result<CatalogDocument, StorageError> {
-        let _guard = lock_unpoisoned(&self.io_lock);
+    fn read_catalog_locked(&self) -> Result<CatalogDocument, StorageError> {
         let path = self.catalog_path();
         let Some(raw) = read_bounded_optional(&path, MAX_CATALOG_BYTES)? else {
             return Ok(CatalogDocument::default());
         };
         let doc: CatalogDocument = serde_json::from_slice(&raw).map_err(|err| {
-            StorageError::InvalidDocument(format!("invalid profile store: {err}"))
+            StorageError::InvalidDocument(format!("profile store schema changed: {err}"))
         })?;
         doc.validate()?;
         Ok(doc)
     }
 
-    fn save_catalog(&self, doc: &CatalogDocument) -> Result<(), StorageError> {
-        doc.validate()?;
-        let _guard = lock_unpoisoned(&self.io_lock);
-        let path = self.catalog_path();
-        if let Some(existing) = read_bounded_optional(&path, MAX_CATALOG_BYTES)? {
-            let current: CatalogDocument = serde_json::from_slice(&existing).map_err(|err| {
-                StorageError::InvalidDocument(format!("profile store schema changed: {err}"))
-            })?;
-            current.validate()?;
-        }
-        let raw = serde_json::to_vec(doc)
-            .map_err(|err| StorageError::Backend(format!("encode profile store: {err}")))?;
-        if raw.len() > MAX_CATALOG_BYTES {
-            return Err(StorageError::InvalidDocument(
-                "profile store exceeds size limit".to_owned(),
-            ));
-        }
-        atomic_write_private(&path, ".profiles-", &raw)
-    }
-
-    fn load_journal(&self) -> Result<ApplicationJournal, StorageError> {
-        let _guard = lock_unpoisoned(&self.io_lock);
-        let path = self.journal_path();
-        let Some(raw) = read_bounded_optional(&path, MAX_JOURNAL_BYTES)? else {
-            return Ok(ApplicationJournal::default());
-        };
-        let doc: ApplicationJournal = serde_json::from_slice(&raw).map_err(|err| {
-            StorageError::InvalidDocument(format!("invalid application journal: {err}"))
-        })?;
-        doc.validate()?;
-        Ok(doc)
-    }
-
-    fn save_journal(&self, doc: &ApplicationJournal) -> Result<(), StorageError> {
-        doc.validate()?;
-        let _guard = lock_unpoisoned(&self.io_lock);
-        let path = self.journal_path();
-        if let Some(existing) = read_bounded_optional(&path, MAX_JOURNAL_BYTES)? {
-            let current: ApplicationJournal = serde_json::from_slice(&existing).map_err(|err| {
-                StorageError::InvalidDocument(format!("invalid application journal: {err}"))
-            })?;
-            current.validate()?;
-        }
-        let raw = serde_json::to_vec(doc)
-            .map_err(|err| StorageError::Backend(format!("encode application journal: {err}")))?;
-        if raw.len() > MAX_JOURNAL_BYTES {
-            return Err(StorageError::InvalidDocument(
-                "application journal exceeds limit".to_owned(),
-            ));
-        }
-        atomic_write_private(&path, ".application-", &raw)
-    }
-
-    fn load_runtime(&self) -> Result<RuntimeDocument, StorageError> {
-        let _guard = lock_unpoisoned(&self.io_lock);
-        let path = self.runtime_path();
-        let Some(raw) = read_bounded_optional(&path, MAX_RUNTIME_BYTES)? else {
-            return Ok(RuntimeDocument::default());
-        };
-        let doc: RuntimeDocument = serde_json::from_slice(&raw).map_err(|err| {
-            StorageError::InvalidDocument(format!("invalid backend state: {err}"))
-        })?;
-        doc.validate()?;
-        Ok(doc)
-    }
-
-    fn save_runtime(&self, doc: &RuntimeDocument) -> Result<(), StorageError> {
-        doc.validate()?;
-        let _guard = lock_unpoisoned(&self.io_lock);
-        let path = self.runtime_path();
-        if let Some(existing) = read_bounded_optional(&path, MAX_RUNTIME_BYTES)? {
-            let current: RuntimeDocument = serde_json::from_slice(&existing).map_err(|err| {
-                StorageError::InvalidDocument(format!("invalid backend state: {err}"))
-            })?;
-            current.validate()?;
-        }
-        let raw = serde_json::to_vec(doc)
-            .map_err(|err| StorageError::Backend(format!("encode backend state: {err}")))?;
-        if raw.len() > MAX_RUNTIME_BYTES {
-            return Err(StorageError::InvalidDocument(
-                "backend state exceeds size limit".to_owned(),
-            ));
-        }
-        atomic_write_private(&path, ".backend-", &raw)
-    }
-
-    fn read_source(&self, hash: &str) -> Result<String, StorageError> {
-        let path = self.source_path(hash)?;
-        let raw = read_bounded_required(&path, MAX_PROFILE_BYTES)?;
-        if raw.len() > MAX_PROFILE_BYTES || sha256_hex(&raw) != hash {
-            return Err(StorageError::InvalidDocument(
-                "stored profile source integrity check failed".to_owned(),
-            ));
-        }
-        String::from_utf8(raw).map_err(|_| {
-            StorageError::InvalidDocument("stored profile source is not valid UTF-8".to_owned())
-        })
-    }
-
-    fn write_source(&self, hash: &str, source: &str) -> Result<(), StorageError> {
+    fn write_source_locked(&self, hash: &str, source: &str) -> Result<(), StorageError> {
         let path = self.source_path(hash)?;
         if source.len() > MAX_PROFILE_BYTES {
             return Err(StorageError::InvalidDocument(
                 "profile exceeds size limit".to_owned(),
             ));
         }
-        if let Ok(existing) = self.read_source(hash)
-            && existing == source
+        if let Ok(raw) = read_bounded_required(&path, MAX_PROFILE_BYTES)
+            && raw.len() == source.len()
+            && sha256_hex(&raw) == hash
+            && raw == source.as_bytes()
         {
             return Ok(());
         }
@@ -689,7 +718,7 @@ impl BackendStore for FileStore {
         atomic_write_private(&path, ".source-", source.as_bytes())
     }
 
-    fn prune_sources(&self, keep_hashes: &BTreeSet<String>) -> Result<(), StorageError> {
+    fn prune_sources_locked(&self, keep_hashes: &BTreeSet<String>) -> Result<(), StorageError> {
         let dir = self.sources_dir();
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -720,6 +749,220 @@ impl BackendStore for FileStore {
             }
         }
         Ok(())
+    }
+
+    fn catalog_path(&self) -> PathBuf {
+        self.directory.join("profiles.json")
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.directory.join("application-v1.json")
+    }
+
+    fn runtime_path(&self) -> PathBuf {
+        self.directory.join("backend-v1.json")
+    }
+
+    fn sources_dir(&self) -> PathBuf {
+        self.directory.join("sources")
+    }
+
+    fn source_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
+        if !is_valid_sha256_hex(hash) {
+            return Err(StorageError::InvalidDocument(
+                "invalid source digest".to_owned(),
+            ));
+        }
+        Ok(self.sources_dir().join(format!("{hash}.yaml")))
+    }
+}
+
+impl BackendStore for FileStore {
+    fn load_catalog(&self) -> Result<CatalogDocument, StorageError> {
+        let _guard = self.lock_directory()?;
+        let path = self.catalog_path();
+        let Some(raw) = read_bounded_optional(&path, MAX_CATALOG_BYTES)? else {
+            return Ok(CatalogDocument::default());
+        };
+        let doc: CatalogDocument = serde_json::from_slice(&raw).map_err(|err| {
+            StorageError::InvalidDocument(format!("invalid profile store: {err}"))
+        })?;
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    fn save_catalog(&self, doc: &CatalogDocument) -> Result<(), StorageError> {
+        doc.validate()?;
+        let _guard = self.lock_directory()?;
+        let _ = self.read_catalog_locked()?;
+        let raw = serde_json::to_vec(doc)
+            .map_err(|err| StorageError::Backend(format!("encode profile store: {err}")))?;
+        if raw.len() > MAX_CATALOG_BYTES {
+            return Err(StorageError::InvalidDocument(
+                "profile store exceeds size limit".to_owned(),
+            ));
+        }
+        atomic_write_private(&self.catalog_path(), ".profiles-", &raw)
+    }
+
+    fn save_catalog_cas(
+        &self,
+        doc: &CatalogDocument,
+        expected_revision: u64,
+    ) -> Result<(), StorageError> {
+        doc.validate()?;
+        let _guard = self.lock_directory()?;
+        let current = self.read_catalog_locked()?;
+        if current.revision != expected_revision {
+            return Err(StorageError::Conflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        let raw = serde_json::to_vec(doc)
+            .map_err(|err| StorageError::Backend(format!("encode profile store: {err}")))?;
+        if raw.len() > MAX_CATALOG_BYTES {
+            return Err(StorageError::InvalidDocument(
+                "profile store exceeds size limit".to_owned(),
+            ));
+        }
+        atomic_write_private(&self.catalog_path(), ".profiles-", &raw)
+    }
+
+    fn commit_catalog(
+        &self,
+        doc: &CatalogDocument,
+        expected_revision: u64,
+        new_sources: &[(String, String)],
+        prune_unreferenced: bool,
+    ) -> Result<(), StorageError> {
+        doc.validate()?;
+        let _guard = self.lock_directory()?;
+        let current = self.read_catalog_locked()?;
+        if current.revision != expected_revision {
+            return Err(StorageError::Conflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        let raw = serde_json::to_vec(doc)
+            .map_err(|err| StorageError::Backend(format!("encode profile store: {err}")))?;
+        if raw.len() > MAX_CATALOG_BYTES {
+            return Err(StorageError::InvalidDocument(
+                "profile store exceeds size limit".to_owned(),
+            ));
+        }
+        for (hash, source) in new_sources {
+            self.write_source_locked(hash, source)?;
+        }
+        atomic_write_private(&self.catalog_path(), ".profiles-", &raw)?;
+        if prune_unreferenced {
+            let keep: BTreeSet<String> = doc
+                .profiles
+                .iter()
+                .filter_map(|p| p.digest.clone())
+                .collect();
+            let _ = self.prune_sources_locked(&keep);
+        }
+        Ok(())
+    }
+
+    fn load_journal(&self) -> Result<ApplicationJournal, StorageError> {
+        let _guard = self.lock_directory()?;
+        let path = self.journal_path();
+        let Some(raw) = read_bounded_optional(&path, MAX_JOURNAL_BYTES)? else {
+            return Ok(ApplicationJournal::default());
+        };
+        let doc: ApplicationJournal = serde_json::from_slice(&raw).map_err(|err| {
+            StorageError::InvalidDocument(format!("invalid application journal: {err}"))
+        })?;
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    fn save_journal(&self, doc: &ApplicationJournal) -> Result<(), StorageError> {
+        doc.validate()?;
+        let _guard = self.lock_directory()?;
+        let path = self.journal_path();
+        if let Some(existing) = read_bounded_optional(&path, MAX_JOURNAL_BYTES)? {
+            let current: ApplicationJournal = serde_json::from_slice(&existing).map_err(|err| {
+                StorageError::InvalidDocument(format!("invalid application journal: {err}"))
+            })?;
+            current.validate()?;
+        }
+        let raw = serde_json::to_vec(doc)
+            .map_err(|err| StorageError::Backend(format!("encode application journal: {err}")))?;
+        if raw.len() > MAX_JOURNAL_BYTES {
+            return Err(StorageError::InvalidDocument(
+                "application journal exceeds limit".to_owned(),
+            ));
+        }
+        atomic_write_private(&path, ".application-", &raw)
+    }
+
+    fn load_runtime(&self) -> Result<RuntimeDocument, StorageError> {
+        let _guard = self.lock_directory()?;
+        let path = self.runtime_path();
+        let Some(raw) = read_bounded_optional(&path, MAX_RUNTIME_BYTES)? else {
+            return Ok(RuntimeDocument::default());
+        };
+        let doc: RuntimeDocument = serde_json::from_slice(&raw).map_err(|err| {
+            StorageError::InvalidDocument(format!("invalid backend state: {err}"))
+        })?;
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    fn save_runtime(&self, doc: &RuntimeDocument) -> Result<(), StorageError> {
+        doc.validate()?;
+        let _guard = self.lock_directory()?;
+        let path = self.runtime_path();
+        if let Some(existing) = read_bounded_optional(&path, MAX_RUNTIME_BYTES)? {
+            let current: RuntimeDocument = serde_json::from_slice(&existing).map_err(|err| {
+                StorageError::InvalidDocument(format!("invalid backend state: {err}"))
+            })?;
+            current.validate()?;
+        }
+        let raw = serde_json::to_vec(doc)
+            .map_err(|err| StorageError::Backend(format!("encode backend state: {err}")))?;
+        if raw.len() > MAX_RUNTIME_BYTES {
+            return Err(StorageError::InvalidDocument(
+                "backend state exceeds size limit".to_owned(),
+            ));
+        }
+        atomic_write_private(&path, ".backend-", &raw)
+    }
+
+    fn read_source(&self, hash: &str) -> Result<String, StorageError> {
+        let _guard = self.lock_directory()?;
+        let path = self.source_path(hash)?;
+        let raw = read_bounded_required(&path, MAX_PROFILE_BYTES)?;
+        if raw.len() > MAX_PROFILE_BYTES || sha256_hex(&raw) != hash {
+            return Err(StorageError::InvalidDocument(
+                "stored profile source integrity check failed".to_owned(),
+            ));
+        }
+        String::from_utf8(raw).map_err(|_| {
+            StorageError::InvalidDocument("stored profile source is not valid UTF-8".to_owned())
+        })
+    }
+
+    fn write_source(&self, hash: &str, source: &str) -> Result<(), StorageError> {
+        let _guard = self.lock_directory()?;
+        self.write_source_locked(hash, source)
+    }
+
+    fn prune_sources(&self, keep_hashes: &BTreeSet<String>) -> Result<(), StorageError> {
+        let _guard = self.lock_directory()?;
+        let mut combined = keep_hashes.clone();
+        if let Ok(current) = self.read_catalog_locked() {
+            for profile in current.profiles {
+                if let Some(digest) = profile.digest {
+                    combined.insert(digest);
+                }
+            }
+        }
+        self.prune_sources_locked(&combined)
     }
 
     fn storage_dir(&self) -> Option<&Path> {

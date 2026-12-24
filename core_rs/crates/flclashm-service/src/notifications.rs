@@ -3,6 +3,7 @@
 //! Direct port of Go `core/backend/service/notifications.go`.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use serde_json::Value;
 
 use crate::customization::decode_provider_header;
 use crate::profiles::ProfileRepository;
-use crate::store::{ApplicationJournal, StorageError};
+use crate::store::{ApplicationJournal, StorageError, lock_unpoisoned};
 use crate::subscriptions::{extract_string_map, provider_header};
 
 /// Semantic subscription expiry notice delivered to the platform host.
@@ -61,7 +62,11 @@ pub fn migrate_notices_into_journal(
 
 /// Evaluates subscription expiry thresholds (`3, 2, 1, 0, -1` days) at `now`,
 /// dispatches unseen notices through `notifier`, and updates durable deduplication records.
+///
+/// `notice_lock` serializes the check → notify → record sequence across concurrent callers
+/// without holding the `ServiceState` mutex (which callbacks acquire internally).
 pub fn check_subscription_notices<F>(
+    notice_lock: &Mutex<()>,
     repo: &ProfileRepository,
     notifier: &dyn SubscriptionNotifier,
     now: DateTime<Utc>,
@@ -71,6 +76,7 @@ pub fn check_subscription_notices<F>(
 where
     F: FnMut(String, i64, usize, &[String]) -> Result<(), StorageError>,
 {
+    let _serial = lock_unpoisoned(notice_lock);
     let catalog = repo.snapshot();
     let locale = catalog
         .settings

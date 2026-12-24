@@ -5,8 +5,11 @@
 //! and `core/backend/service/{custom_import,copy_proxy}.go`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use flclashm_compiler::{CompileInput, RawProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -15,8 +18,9 @@ use crate::authoring::{
     AuthoringObject, Collections, collections_from_value, field_str, id_string, ordered,
     rule_action, rule_line, scoped,
 };
+use crate::codec::compile_rules;
 use crate::codec::yaml::parse_profile_yaml;
-use crate::store::sha256_hex;
+use crate::store::{MAX_PROFILE_BYTES, atomic_write_private, ensure_private_dir, sha256_hex};
 
 /// Inspection payload returned by `profile.inspect`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,13 +133,27 @@ pub fn import_override_keys(section: &str, value: &Map<String, Value>) -> Vec<Va
 
 /// Inspects a [`CompileInput`] (both ordinary YAML profiles and custom authoring profiles).
 pub fn inspect_profile_input(input: &CompileInput) -> Result<ProfileInspection, String> {
+    inspect_profile_input_with_dir(input, "")
+}
+
+/// Inspects a [`CompileInput`], materializing referenced authoring rule-providers
+/// under `<profiles_dir>/providers/authoring` when `profiles_dir` is provided.
+pub fn inspect_profile_input_with_dir(
+    input: &CompileInput,
+    profiles_dir: &str,
+) -> Result<ProfileInspection, String> {
     let Some(profile) = &input.profile else {
         return Err("profile not found".to_owned());
     };
     let is_custom = profile.metadata.get("type").and_then(Value::as_str) == Some("custom");
 
     let (config, source_for_digest) = if is_custom {
-        let mut cfg = build_custom_config(profile, &input.profiles, input.authoring.as_ref())?;
+        let mut cfg = build_custom_config_with_dir(
+            profile,
+            &input.profiles,
+            input.authoring.as_ref(),
+            profiles_dir,
+        )?;
         apply_key_overrides(
             &mut cfg,
             &input.settings,
@@ -154,7 +172,15 @@ pub fn inspect_profile_input(input: &CompileInput) -> Result<ProfileInspection, 
 
 /// Builds the full Clash config map for a `CompileInput` (used by `profile.render`).
 pub fn build_profile_config(input: &CompileInput) -> Result<Map<String, Value>, String> {
-    let inspection = inspect_profile_input(input)?;
+    build_profile_config_with_dir(input, "")
+}
+
+/// Builds the full Clash config map for a `CompileInput` with rule-provider materialization.
+pub fn build_profile_config_with_dir(
+    input: &CompileInput,
+    profiles_dir: &str,
+) -> Result<Map<String, Value>, String> {
+    let inspection = inspect_profile_input_with_dir(input, profiles_dir)?;
     Ok(inspection.config)
 }
 
@@ -257,6 +283,17 @@ pub fn build_custom_config(
     profile: &RawProfile,
     provider_profiles: &BTreeMap<String, RawProfile>,
     authoring_val: Option<&Value>,
+) -> Result<Map<String, Value>, String> {
+    build_custom_config_with_dir(profile, provider_profiles, authoring_val, "")
+}
+
+/// Composes a custom profile and materializes referenced `clashProviders` rule-providers
+/// under `<profiles_dir>/providers/authoring`.
+pub fn build_custom_config_with_dir(
+    profile: &RawProfile,
+    provider_profiles: &BTreeMap<String, RawProfile>,
+    authoring_val: Option<&Value>,
+    profiles_dir: &str,
 ) -> Result<Map<String, Value>, String> {
     let cols: Collections = collections_from_value(authoring_val).map_err(|err| err.to_string())?;
     let id = &profile.id;
@@ -449,8 +486,250 @@ pub fn build_custom_config(
     config.insert("proxy-providers".to_owned(), Value::Object(providers));
     config.insert("rule-providers".to_owned(), Value::Object(Map::new()));
     config.insert("rules".to_owned(), Value::Array(rules));
+    inject_rule_providers(&mut config, profile, &cols, profiles_dir)?;
 
     Ok(config)
+}
+
+fn inject_rule_providers(
+    config: &mut Map<String, Value>,
+    profile: &RawProfile,
+    cols: &Collections,
+    profiles_dir: &str,
+) -> Result<(), String> {
+    let mut used = BTreeSet::new();
+    fn scan(value: &Value, used: &mut BTreeSet<String>) {
+        match value {
+            Value::String(s) => {
+                for part in s.split("rule-set:").skip(1) {
+                    let first = part
+                        .split([')', '(', '#', ' '])
+                        .find(|seg| !seg.is_empty())
+                        .unwrap_or("");
+                    for name in first.split(',') {
+                        if !name.is_empty() {
+                            used.insert(name.to_owned());
+                        }
+                    }
+                }
+                let fields: Vec<&str> = s.split(',').collect();
+                for (i, field) in fields.iter().enumerate() {
+                    if field.trim_matches(|c| matches!(c, ' ' | '(' | ')')) == "RULE-SET"
+                        && i + 1 < fields.len()
+                    {
+                        let name = fields[i + 1].trim_matches(|c| matches!(c, ' ' | '(' | ')'));
+                        if !name.is_empty() {
+                            used.insert(name.to_owned());
+                        }
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    scan(item, used);
+                }
+            }
+            Value::Object(obj) => {
+                for (k, v) in obj {
+                    scan(&Value::String(k.clone()), used);
+                    scan(v, used);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(rules) = config.get("rules") {
+        scan(rules, &mut used);
+    }
+    if let Some(overrides) = profile.metadata.get("overrides") {
+        scan(overrides, &mut used);
+    }
+    if let Some(dns) = config.get("dns") {
+        scan(dns, &mut used);
+    }
+
+    let mut providers = config
+        .get("rule-providers")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(rows) = cols.get("clashProviders") {
+        for row in rows {
+            let label = field_str(row, "label").to_owned();
+            if label.is_empty()
+                || !used.contains(&label)
+                || providers.get(&label).is_some_and(|v| !v.is_null())
+            {
+                continue;
+            }
+            let def = build_rule_provider(row, profiles_dir)
+                .map_err(|err| format!("rule provider {label}: {err}"))?;
+            providers.insert(label, Value::Object(def));
+        }
+    }
+
+    config.insert(
+        "rule-providers".to_owned(),
+        Value::Object(providers.clone()),
+    );
+
+    for name in &used {
+        if !providers.get(name).is_some_and(|v| !v.is_null()) {
+            return Err(format!("missing rule provider {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn build_rule_provider(
+    row: &AuthoringObject,
+    profiles_dir: &str,
+) -> Result<Map<String, Value>, String> {
+    let behavior = match field_str(row, "behavior") {
+        "" => "classical",
+        other => other,
+    };
+    let format = match field_str(row, "format") {
+        "" => "yaml",
+        other => other,
+    };
+    let mut def = Map::new();
+    def.insert("behavior".to_owned(), Value::String(behavior.to_owned()));
+    def.insert("format".to_owned(), Value::String(format.to_owned()));
+
+    let content_bytes = extract_rule_resource_bytes(row)?;
+    let Some(mut data) = content_bytes else {
+        let address = field_str(row, "url");
+        if !address.is_empty() {
+            let id_addr = format!("{}@{address}", id_string(row.get("id")));
+            let path = Path::new(profiles_dir)
+                .join("providers")
+                .join("authoring")
+                .join(md5_hex(id_addr.as_bytes()));
+            def.insert("type".to_owned(), Value::String("http".to_owned()));
+            def.insert("url".to_owned(), Value::String(address.to_owned()));
+            def.insert("interval".to_owned(), json!(86400));
+            def.insert(
+                "path".to_owned(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+            return Ok(def);
+        }
+        return Err("resource has no content".to_owned());
+    };
+
+    if data.len() > MAX_PROFILE_BYTES {
+        return Err("rule resource exceeds size limit".to_owned());
+    }
+    let (info, mrs_bytes) = compile_rules(&data, false)?;
+    let final_format = if let Some(mrs) = mrs_bytes {
+        data = mrs;
+        "mrs".to_owned()
+    } else {
+        info.format
+    };
+    if data.len() > MAX_PROFILE_BYTES {
+        return Err("resource exceeds size limit".to_owned());
+    }
+    def.insert("format".to_owned(), Value::String(final_format.clone()));
+    def.insert("behavior".to_owned(), Value::String(info.behavior));
+
+    let dir = Path::new(profiles_dir).join("providers").join("authoring");
+    if !dir.is_absolute() {
+        return Err("private resource directory is required".to_owned());
+    }
+    ensure_private_dir(&dir).map_err(|err| err.to_string())?;
+    let target = dir.join(format!("{}.{final_format}", sha256_hex(&data)));
+    if !target.exists() {
+        atomic_write_private(&target, ".resource-", &data).map_err(|err| err.to_string())?;
+    }
+    def.insert("type".to_owned(), Value::String("file".to_owned()));
+    def.insert(
+        "path".to_owned(),
+        Value::String(target.to_string_lossy().into_owned()),
+    );
+    Ok(def)
+}
+
+fn extract_rule_resource_bytes(row: &AuthoringObject) -> Result<Option<Vec<u8>>, String> {
+    if let Some(encoded) = row.get("contentBase64").and_then(Value::as_str)
+        && !encoded.is_empty()
+    {
+        let decoded = STANDARD
+            .decode(encoded)
+            .map_err(|err| format!("invalid contentBase64: {err}"))?;
+        return Ok(Some(decoded));
+    }
+    if let Some(content) = row.get("content").and_then(Value::as_str) {
+        return Ok(Some(content.as_bytes().to_vec()));
+    }
+    Ok(None)
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*word);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    hex::encode(digest)
 }
 
 fn include_deps(

@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::store::{
     AppliedState, BackendStore, DesiredState, RuntimeDocument, StorageError, lock_unpoisoned,
+    sha256_hex,
 };
 
 const MAX_RETAINED_RECEIPTS: usize = 128;
@@ -102,6 +103,7 @@ pub struct LocalRuntimeDelegate {
     state: Mutex<LocalRuntimeState>,
 }
 
+#[derive(Clone)]
 struct LocalRuntimeState {
     doc: RuntimeDocument,
     snapshot: RuntimeSnapshot,
@@ -249,16 +251,23 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
 
     fn cancel(&self, operation_id: &str) -> bool {
         let mut guard = lock_unpoisoned(&self.state);
-        let Some(receipt) = guard.receipts.get_mut(operation_id) else {
-            return false;
-        };
-        if receipt.status != ReceiptStatus::Accepted {
+        if guard
+            .receipts
+            .get(operation_id)
+            .is_none_or(|r| r.status != ReceiptStatus::Accepted)
+        {
             return false;
         }
-        receipt.status = ReceiptStatus::Cancelled;
-        receipt.error_code = Some(ErrorCode::Cancelled);
-        receipt.error = Some("operation cancelled".to_owned());
-        let _ = self.persist_state(&mut guard);
+        let mut next = guard.clone();
+        if let Some(receipt) = next.receipts.get_mut(operation_id) {
+            receipt.status = ReceiptStatus::Cancelled;
+            receipt.error_code = Some(ErrorCode::Cancelled);
+            receipt.error = Some("operation cancelled".to_owned());
+        }
+        if self.persist_state(&mut next).is_err() {
+            return false;
+        }
+        *guard = next;
         true
     }
 
@@ -267,18 +276,23 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
         operation_id: &str,
         method: &str,
         input: Option<CompileInput>,
-        _expected_generation: Option<u64>,
+        expected_generation: Option<u64>,
     ) -> Result<Receipt, RuntimeDelegateError> {
         let mut guard = lock_unpoisoned(&self.state);
         let canonical_method = canonical_runtime_method(method, guard.snapshot.desired_running);
 
         if let Some(existing) = guard.receipts.get(operation_id) {
+            let existing_method = existing.method.as_deref().unwrap_or("");
+            if existing_method.starts_with("engine.") {
+                return Err(RuntimeDelegateError::failed(
+                    "operationId reused for a different command",
+                ));
+            }
             let is_toggle = method == RuntimeCommandMethod::Toggle.as_str();
             if !is_toggle
-                && existing
-                    .method
-                    .as_deref()
-                    .is_some_and(|m| m != canonical_method && m != method)
+                && !existing_method.is_empty()
+                && existing_method != canonical_method
+                && existing_method != method
             {
                 return Err(RuntimeDelegateError::failed(
                     "operationId reused for a different command",
@@ -287,77 +301,84 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
             return Ok(existing.clone());
         }
 
-        // Preserve Wave 1 semantics when no input is compiled yet for explicit stop/recover/etc.,
-        // while compiling and committing the RuntimePlan for connect/apply/restart/warm.
+        if let Some(expected) = expected_generation
+            && expected != guard.doc.generation
+        {
+            return Err(RuntimeDelegateError {
+                message: format!(
+                    "runtime generation changed (expected {expected}, current {})",
+                    guard.doc.generation
+                ),
+                error_code: ErrorCode::Superseded,
+            });
+        }
+
+        // Prepare every state transition on a detached clone and persist before
+        // publishing to in-memory state so a storage failure leaves memory unchanged.
         match canonical_method {
             "forget" => {
-                guard.doc.generation = guard.doc.generation.saturating_add(1);
-                guard.doc.sequence = guard.doc.sequence.saturating_add(1);
-                guard.doc.desired = DesiredState::default();
-                guard.doc.applied = None;
-                guard.doc.pending = None;
-                guard.applied_plan = None;
-                guard.snapshot.generation = guard.doc.generation;
-                guard.snapshot.seq = guard.doc.sequence;
-                guard.snapshot.applied_generation = 0;
-                guard.snapshot.desired_running = false;
-                guard.snapshot.applied_running = false;
-                guard.snapshot.observed = RuntimeObservation {
+                let mut next = guard.clone();
+                next.doc.generation = next.doc.generation.saturating_add(1);
+                next.doc.sequence = next.doc.sequence.saturating_add(1);
+                next.doc.desired = DesiredState::default();
+                next.doc.applied = None;
+                next.doc.pending = None;
+                next.applied_plan = None;
+                next.snapshot.generation = next.doc.generation;
+                next.snapshot.seq = next.doc.sequence;
+                next.snapshot.applied_generation = 0;
+                next.snapshot.desired_running = false;
+                next.snapshot.applied_running = false;
+                next.snapshot.observed = RuntimeObservation {
                     state: RuntimeState::Stopped,
                     message: None,
                     reason: None,
                 };
                 let mut receipt = Receipt::accepted(operation_id, "forget");
                 receipt.status = ReceiptStatus::Succeeded;
-                receipt.generation = Some(guard.doc.generation);
-                let state = &mut *guard;
-                record_receipt(
-                    &mut state.receipts,
-                    &mut state.receipt_order,
-                    receipt.clone(),
-                );
-                self.persist_state(&mut guard)?;
+                receipt.generation = Some(next.doc.generation);
+                record_receipt(&mut next.receipts, &mut next.receipt_order, receipt.clone());
+                self.persist_state(&mut next)?;
+                *guard = next;
                 Ok(receipt)
             }
             "stop" => {
-                guard.doc.generation = guard.doc.generation.saturating_add(1);
-                guard.doc.sequence = guard.doc.sequence.saturating_add(1);
-                guard.doc.desired.running = false;
-                if let Some(applied) = guard.doc.applied.as_mut() {
+                let mut next = guard.clone();
+                next.doc.generation = next.doc.generation.saturating_add(1);
+                next.doc.sequence = next.doc.sequence.saturating_add(1);
+                next.doc.desired.running = false;
+                if let Some(applied) = next.doc.applied.as_mut() {
                     applied.running = false;
                 }
-                guard.snapshot.generation = guard.doc.generation;
-                guard.snapshot.seq = guard.doc.sequence;
-                guard.snapshot.desired_running = false;
-                guard.snapshot.applied_running = false;
-                guard.snapshot.observed = RuntimeObservation {
+                next.snapshot.generation = next.doc.generation;
+                next.snapshot.seq = next.doc.sequence;
+                next.snapshot.desired_running = false;
+                next.snapshot.applied_running = false;
+                next.snapshot.observed = RuntimeObservation {
                     state: RuntimeState::Stopped,
                     message: None,
                     reason: None,
                 };
                 let mut receipt = Receipt::accepted(operation_id, canonical_method);
                 receipt.status = ReceiptStatus::Succeeded;
-                receipt.generation = Some(guard.doc.generation);
-                let state = &mut *guard;
-                record_receipt(
-                    &mut state.receipts,
-                    &mut state.receipt_order,
-                    receipt.clone(),
-                );
-                self.persist_state(&mut guard)?;
+                receipt.generation = Some(next.doc.generation);
+                record_receipt(&mut next.receipts, &mut next.receipt_order, receipt.clone());
+                self.persist_state(&mut next)?;
+                *guard = next;
                 Ok(receipt)
             }
             "recover" => {
-                guard.doc.generation = guard.doc.generation.saturating_add(1);
-                guard.doc.sequence = guard.doc.sequence.saturating_add(1);
-                let running = guard.doc.desired.running && guard.applied_plan.is_some();
-                if let Some(applied) = guard.doc.applied.as_mut() {
+                let mut next = guard.clone();
+                next.doc.generation = next.doc.generation.saturating_add(1);
+                next.doc.sequence = next.doc.sequence.saturating_add(1);
+                let running = next.doc.desired.running && next.applied_plan.is_some();
+                if let Some(applied) = next.doc.applied.as_mut() {
                     applied.running = running;
                 }
-                guard.snapshot.generation = guard.doc.generation;
-                guard.snapshot.seq = guard.doc.sequence;
-                guard.snapshot.applied_running = running;
-                guard.snapshot.observed = RuntimeObservation {
+                next.snapshot.generation = next.doc.generation;
+                next.snapshot.seq = next.doc.sequence;
+                next.snapshot.applied_running = running;
+                next.snapshot.observed = RuntimeObservation {
                     state: if running {
                         RuntimeState::Running
                     } else {
@@ -368,14 +389,10 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
                 };
                 let mut receipt = Receipt::accepted(operation_id, canonical_method);
                 receipt.status = ReceiptStatus::Succeeded;
-                receipt.generation = Some(guard.doc.generation);
-                let state = &mut *guard;
-                record_receipt(
-                    &mut state.receipts,
-                    &mut state.receipt_order,
-                    receipt.clone(),
-                );
-                self.persist_state(&mut guard)?;
+                receipt.generation = Some(next.doc.generation);
+                record_receipt(&mut next.receipts, &mut next.receipt_order, receipt.clone());
+                self.persist_state(&mut next)?;
+                *guard = next;
                 Ok(receipt)
             }
             "connect" | "apply" | "restart" | "warm" => {
@@ -397,28 +414,29 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
                     _ => guard.doc.desired.running,
                 };
 
-                guard.doc.generation = next_gen;
-                guard.doc.sequence = guard.doc.sequence.saturating_add(1);
-                guard.doc.desired = DesiredState {
+                let mut next = guard.clone();
+                next.doc.generation = next_gen;
+                next.doc.sequence = next.doc.sequence.saturating_add(1);
+                next.doc.desired = DesiredState {
                     running: want_running,
                     input: Some(input_val.clone()),
                 };
-                guard.doc.applied = Some(AppliedState {
+                next.doc.applied = Some(AppliedState {
                     plan: plan.to_plan_data(),
                     input: input_val,
                     running: want_running,
                     nodes: BTreeMap::new(),
                 });
-                guard.doc.pending = None;
-                guard.applied_plan = Some(Arc::clone(&plan));
+                next.doc.pending = None;
+                next.applied_plan = Some(Arc::clone(&plan));
 
-                guard.snapshot.generation = next_gen;
-                guard.snapshot.seq = guard.doc.sequence;
-                guard.snapshot.applied_generation = plan.generation();
-                guard.snapshot.desired_running = want_running;
-                guard.snapshot.applied_running = want_running;
-                guard.snapshot.operation_id = Some(operation_id.to_owned());
-                guard.snapshot.observed = RuntimeObservation {
+                next.snapshot.generation = next_gen;
+                next.snapshot.seq = next.doc.sequence;
+                next.snapshot.applied_generation = plan.generation();
+                next.snapshot.desired_running = want_running;
+                next.snapshot.applied_running = want_running;
+                next.snapshot.operation_id = Some(operation_id.to_owned());
+                next.snapshot.observed = RuntimeObservation {
                     state: if want_running {
                         RuntimeState::Running
                     } else {
@@ -431,13 +449,9 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
                 let mut receipt = Receipt::accepted(operation_id, canonical_method);
                 receipt.status = ReceiptStatus::Succeeded;
                 receipt.generation = Some(next_gen);
-                let state = &mut *guard;
-                record_receipt(
-                    &mut state.receipts,
-                    &mut state.receipt_order,
-                    receipt.clone(),
-                );
-                self.persist_state(&mut guard)?;
+                record_receipt(&mut next.receipts, &mut next.receipt_order, receipt.clone());
+                self.persist_state(&mut next)?;
+                *guard = next;
                 Ok(receipt)
             }
             _ => Err(RuntimeDelegateError::failed("unsupported runtime command")),
@@ -449,21 +463,22 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
         operation_id: &str,
         command: EngineCommand,
     ) -> Result<Receipt, RuntimeDelegateError> {
-        let mut guard = lock_unpoisoned(&self.state);
+        let guard = lock_unpoisoned(&self.state);
+        let expected_method = format!("engine.{}", command.method);
+        let expected_fp = engine_command_fingerprint(&expected_method, &command.params);
         if let Some(existing) = guard.receipts.get(operation_id) {
+            if existing.method.as_deref() != Some(expected_method.as_str())
+                || existing.fingerprint.as_deref() != Some(expected_fp.as_str())
+            {
+                return Err(RuntimeDelegateError::failed(
+                    "operationId reused for a different command",
+                ));
+            }
             return Ok(existing.clone());
         }
-        let mut receipt = Receipt::accepted(operation_id, format!("engine.{}", command.method));
-        receipt.status = ReceiptStatus::Succeeded;
-        receipt.generation = Some(guard.doc.generation);
-        let state = &mut *guard;
-        record_receipt(
-            &mut state.receipts,
-            &mut state.receipt_order,
-            receipt.clone(),
-        );
-        self.persist_state(&mut guard)?;
-        Ok(receipt)
+        Err(RuntimeDelegateError::failed(
+            "engine commands require an engine executor",
+        ))
     }
 
     fn set_ui_session(&self, attached: bool, sequence: u64) -> Result<(), RuntimeDelegateError> {
@@ -474,6 +489,15 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
         }
         Ok(())
     }
+}
+
+fn engine_command_fingerprint(method: &str, params: &Option<Value>) -> String {
+    let payload = serde_json::json!({
+        "method": method,
+        "params": params.as_ref().unwrap_or(&Value::Null),
+    });
+    let raw = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&raw)
 }
 
 fn canonical_runtime_method(method: &str, desired_running: bool) -> &str {

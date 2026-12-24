@@ -107,17 +107,17 @@ impl ProfileRepository {
     }
 
     /// Returns metadata and source text for `id`.
+    /// Holds the repository lock across the source read so a concurrent `put`
+    /// cannot prune the referenced content-addressed source mid-read.
     pub fn get(&self, id: &str) -> Result<ProfileRecord, StorageError> {
-        let profile = {
-            let guard = lock_unpoisoned(&self.state);
-            guard
-                .doc
-                .profiles
-                .iter()
-                .find(|p| p.metadata.get("id").and_then(Value::as_str) == Some(id))
-                .cloned()
-        };
-        let Some(profile) = profile else {
+        let guard = lock_unpoisoned(&self.state);
+        let Some(profile) = guard
+            .doc
+            .profiles
+            .iter()
+            .find(|p| p.metadata.get("id").and_then(Value::as_str) == Some(id))
+            .cloned()
+        else {
             return Err(StorageError::NotFound(format!("profile {id}")));
         };
         let digest = profile.digest.clone().unwrap_or_default();
@@ -166,6 +166,7 @@ impl ProfileRepository {
 
         let next_rev = guard.doc.revision + 1;
         let mut seen = BTreeSet::new();
+        let mut pending_sources: Vec<(String, String)> = Vec::new();
         for meta in legacy_profiles {
             let Ok(id) = validate_profile_id_from_metadata(&meta) else {
                 continue;
@@ -173,12 +174,15 @@ impl ProfileRepository {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let (source, missing) = match read_legacy_source(&id)? {
-                Some(text) if text.len() <= MAX_PROFILE_BYTES => (text, false),
-                _ => (String::new(), true),
+            let (source, missing) = match read_legacy_source(&id) {
+                Ok(Some(text)) if text.len() <= MAX_PROFILE_BYTES => (text, false),
+                Ok(_) | Err(StorageError::NotFound(_)) | Err(StorageError::InvalidDocument(_)) => {
+                    (String::new(), true)
+                }
+                Err(err) => return Err(err),
             };
             let digest = sha256_hex(source.as_bytes());
-            self.store.write_source(&digest, &source)?;
+            pending_sources.push((digest.clone(), source));
             next.profiles.push(CatalogProfile {
                 source_missing: missing,
                 metadata: meta,
@@ -187,7 +191,7 @@ impl ProfileRepository {
             });
         }
 
-        self.persist_locked(&mut guard, next)
+        self.persist_locked_with_sources(&mut guard, next, &pending_sources)
     }
 
     /// Creates (`expected == 0`) or updates (`expected == profile.revision`) a profile and its source.
@@ -250,7 +254,6 @@ impl ProfileRepository {
             _ => {}
         }
 
-        self.store.write_source(&source_digest, source)?;
         let mut next = guard.doc.clone();
         let next_rev = guard.doc.revision + 1;
 
@@ -275,7 +278,8 @@ impl ProfileRepository {
             next.profiles.push(record.clone());
         }
 
-        self.persist_locked(&mut guard, next)?;
+        let pending_sources = [(source_digest.clone(), source.to_owned())];
+        self.persist_locked_with_sources(&mut guard, next, &pending_sources)?;
         guard.validated.insert(id, source_digest);
         Ok(ProfileRecord::from_catalog(&record, source.to_owned()))
     }
@@ -560,6 +564,7 @@ impl ProfileRepository {
 
         let next_rev = guard.doc.revision + 1;
         let mut seen = BTreeSet::new();
+        let mut pending_sources: Vec<(String, String)> = Vec::new();
         for mut meta in metadata_list {
             let id = validate_profile_id_from_metadata(&meta)?;
             if !seen.insert(id.clone()) {
@@ -579,7 +584,7 @@ impl ProfileRepository {
                 None => (String::new(), true),
             };
             let digest = sha256_hex(source.as_bytes());
-            self.store.write_source(&digest, &source)?;
+            pending_sources.push((digest.clone(), source));
 
             if !replace {
                 unique_label(&mut meta, &id, &next.profiles);
@@ -652,7 +657,7 @@ impl ProfileRepository {
             }
         }
 
-        self.persist_locked(&mut guard, next)
+        self.persist_locked_with_sources(&mut guard, next, &pending_sources)
     }
 
     /// Resets catalog state while keeping `migrated = true` and monotonic revision.
@@ -760,6 +765,7 @@ impl ProfileRepository {
         let mut supplied = BTreeSet::new();
         let mut ordered = Vec::new();
         let next_rev = guard.doc.revision + 1;
+        let mut pending_sources: Vec<(String, String)> = Vec::new();
         for patch in updates {
             let id = validate_profile_id_from_metadata(patch)?;
             if !supplied.insert(id.clone()) || removed.contains(&id) {
@@ -787,7 +793,7 @@ impl ProfileRepository {
                 let mut meta = patch.clone();
                 meta.insert("autoUpdate".to_owned(), Value::Bool(false));
                 let digest = sha256_hex(b"{}");
-                self.store.write_source(&digest, "{}")?;
+                pending_sources.push((digest.clone(), "{}".to_owned()));
                 ordered.push(CatalogProfile {
                     source_missing: false,
                     metadata: meta,
@@ -867,7 +873,7 @@ impl ProfileRepository {
             cb()?;
         }
 
-        self.persist_locked(&mut guard, next)
+        self.persist_locked_with_sources(&mut guard, next, &pending_sources)
     }
 
     /// Atomically imports authoring profiles, provider records, and collections with CAS.
@@ -887,6 +893,7 @@ impl ProfileRepository {
         }
         let mut next = guard.doc.clone();
         let next_rev = guard.doc.revision + 1;
+        let mut pending_sources: Vec<(String, String)> = Vec::new();
         for record in records {
             let id = validate_profile_id_from_metadata(&record.metadata)?;
             if record.source.len() > MAX_PROFILE_BYTES {
@@ -895,7 +902,7 @@ impl ProfileRepository {
                 ));
             }
             let digest = sha256_hex(record.source.as_bytes());
-            self.store.write_source(&digest, &record.source)?;
+            pending_sources.push((digest.clone(), record.source));
             let cat_profile = CatalogProfile {
                 source_missing: false,
                 metadata: record.metadata,
@@ -921,7 +928,7 @@ impl ProfileRepository {
             next.settings
                 .insert("currentProfileId".to_owned(), Value::String(sel.to_owned()));
         }
-        self.persist_locked(&mut guard, next)
+        self.persist_locked_with_sources(&mut guard, next, &pending_sources)
     }
 
     /// Reads a single resource row (`scripts`, `clashProviders`, `iconSets`) and current revision.
@@ -982,22 +989,24 @@ impl ProfileRepository {
     fn persist_locked(
         &self,
         guard: &mut RepoState,
-        mut next: CatalogDocument,
+        next: CatalogDocument,
     ) -> Result<(), StorageError> {
+        self.persist_locked_with_sources(guard, next, &[])
+    }
+
+    fn persist_locked_with_sources(
+        &self,
+        guard: &mut RepoState,
+        mut next: CatalogDocument,
+        new_sources: &[(String, String)],
+    ) -> Result<(), StorageError> {
+        let expected_base = guard.doc.revision;
         next.version = STORAGE_VERSION;
-        next.revision = guard.doc.revision + 1;
-        self.store.save_catalog(&next)?;
+        next.revision = expected_base + 1;
         let digests_changed = !same_profile_digests(&guard.doc.profiles, &next.profiles);
+        self.store
+            .commit_catalog(&next, expected_base, new_sources, digests_changed)?;
         guard.doc = next;
-        if digests_changed {
-            let keep: BTreeSet<String> = guard
-                .doc
-                .profiles
-                .iter()
-                .filter_map(|p| p.digest.clone())
-                .collect();
-            let _ = self.store.prune_sources(&keep);
-        }
         Ok(())
     }
 }
@@ -1255,16 +1264,73 @@ pub fn apply_default_profile_metadata(metadata: &mut Map<String, Value>) {
 }
 
 /// Validates a legacy source profile id and reads `<directory>/<id>.yaml` safely.
+///
+/// Missing, oversized, non-UTF-8, or permanently unreadable path errors (directory,
+/// symlink loop, name too long) yield `Ok(None)` so migration keeps metadata with
+/// `sourceMissing = true` without blocking other profiles. Transient I/O errors
+/// (e.g. permission denied, timeouts) are returned as `Err` for retry.
 pub fn read_legacy_source_file(
     directory: &std::path::Path,
     id: &str,
 ) -> Result<Option<String>, StorageError> {
+    use std::io::{ErrorKind, Read};
+
     validate_profile_id(id)?;
     let path = directory.join(format!("{id}.yaml"));
-    let Some(bytes) = crate::store::read_bounded_optional(&path, MAX_PROFILE_BYTES)? else {
-        return Ok(None);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if is_permanent_legacy_path_error(&err) => return Ok(None),
+        Err(err) => return Err(StorageError::Backend(err.to_string())),
     };
-    let text = String::from_utf8(bytes)
-        .map_err(|_| StorageError::InvalidDocument("profile must be UTF-8".to_owned()))?;
-    Ok(Some(text))
+    if let Ok(meta) = file.metadata() {
+        if meta.is_dir() {
+            return Ok(None);
+        }
+        if meta.len() > MAX_PROFILE_BYTES as u64 {
+            return Ok(None);
+        }
+    }
+    let mut buf = Vec::new();
+    let mut limited = file.take((MAX_PROFILE_BYTES + 1) as u64);
+    match limited.read_to_end(&mut buf) {
+        Ok(_) => {}
+        Err(err) if is_permanent_legacy_path_error(&err) => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::InvalidData => return Ok(None),
+        Err(err) => return Err(StorageError::Backend(err.to_string())),
+    }
+    if buf.len() > MAX_PROFILE_BYTES {
+        return Ok(None);
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn is_permanent_legacy_path_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::InvalidInput
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(code) = err.raw_os_error()
+        && matches!(code, 20 | 21 | 36 | 40)
+    {
+        // ENOTDIR (20), EISDIR (21), ENAMETOOLONG (36), ELOOP (40)
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    if let Some(code) = err.raw_os_error()
+        && matches!(code, 20 | 21 | 62 | 63)
+    {
+        // ENOTDIR (20), EISDIR (21), ELOOP (62), ENAMETOOLONG (63)
+        return true;
+    }
+    false
 }

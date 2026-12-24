@@ -59,13 +59,14 @@ mod tests {
         RuntimeState, STORAGE_VERSION, Snapshot, TransportErrorCode,
     };
     use flclashm_compiler::{CompileInput, DefaultProfileCompiler, RuntimePlan};
+    use flclashm_platform::PlatformHost;
     use flclashm_platform::test_support::MockPlatformHost;
     use serde_json::{Value, json};
 
     use super::{
-        ApplicationJournal, BackendService, BackendStore, CatalogDocument, FileStore,
-        InMemoryStore, LinkSessionConfig, RuntimeDelegate, RuntimeDelegateError, RuntimeDocument,
-        ServiceOptions, StorageError,
+        ApplicationJournal, BackendService, BackendStore, CatalogDocument, FileStore, HttpClient,
+        InMemoryStore, LinkSessionConfig, LinkSessionManager, RuntimeDelegate,
+        RuntimeDelegateError, RuntimeDocument, ServiceOptions, StorageError,
     };
 
     fn new_service() -> BackendService {
@@ -536,6 +537,7 @@ mod tests {
         opts.link_session_config = LinkSessionConfig {
             bind_ip: Some(Ipv4Addr::LOCALHOST),
             ttl: Duration::from_secs(30),
+            ..LinkSessionConfig::default()
         };
         let service = BackendService::open_with_options(opts).unwrap();
 
@@ -665,6 +667,950 @@ mod tests {
         assert_eq!(
             wrong_pw.error_code,
             flclashm_api::ErrorCode::InvalidPassword
+        );
+    }
+
+    #[test]
+    fn yaml_parser_and_renderer_enforce_alias_byte_budget_short_id_and_quoting() {
+        // Alias byte bomb stays well below node limit (500 nodes) but exceeds 32 MiB byte budget.
+        let chunk = "a".repeat(256 * 1024);
+        let mut bomb = format!("base: &b \"{chunk}\"\nlist:\n");
+        for _ in 0..200 {
+            bomb.push_str("  - *b\n");
+        }
+        let err = crate::codec::yaml::parse_profile_yaml(&bomb).unwrap_err();
+        assert!(err.contains("exceeds limits"), "got: {err}");
+
+        // short-id lists (direct and aliased) stay strings.
+        let yaml = "ids: &ids\n  - 0123\n  - 00\nproxies:\n  - name: p1\n    reality-opts:\n      short-id: [0123, 00]\n  - name: p2\n    reality-opts:\n      short-id: *ids\nports: [80, 443]\n";
+        let parsed = crate::codec::yaml::parse_profile_yaml(yaml).unwrap();
+        assert_eq!(
+            parsed["proxies"][0]["reality-opts"]["short-id"],
+            json!(["0123", "00"])
+        );
+        assert_eq!(
+            parsed["proxies"][1]["reality-opts"]["short-id"],
+            json!(["0123", "00"])
+        );
+        assert_eq!(parsed["ports"], json!([80, 443]));
+
+        // Hex key "0xFF" and leading "- " scalar survive YAML render + re-parse round-trip.
+        let mut obj = serde_json::Map::new();
+        let mut hosts = serde_json::Map::new();
+        hosts.insert("0xFF".to_owned(), json!("127.0.0.1"));
+        obj.insert("hosts".to_owned(), Value::Object(hosts));
+        obj.insert("proxies".to_owned(), json!([{ "name": "- edge" }]));
+        let rendered = crate::codec::yaml::render_yaml_from_json(&Value::Object(obj));
+        let reparsed = crate::codec::yaml::parse_profile_yaml(&rendered).unwrap();
+        assert_eq!(reparsed["hosts"]["0xFF"], json!("127.0.0.1"));
+        assert_eq!(reparsed["proxies"][0]["name"], json!("- edge"));
+    }
+
+    #[test]
+    fn links_codec_preserves_http_and_https_default_ports() {
+        let links =
+            "http://user:pass@proxy.example:80#H80\nhttps://user:pass@proxy.example:443#H443";
+        let decoded = crate::codec::decode_links(links).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0]["port"], json!("80"));
+        assert_eq!(decoded[1]["port"], json!("443"));
+    }
+
+    #[test]
+    fn js_eval_handles_async_promises_and_interrupts_nested_loops_at_deadline() {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("rules".to_owned(), json!([]));
+
+        let resolved = crate::js_eval::evaluate_js_script(
+            "async function main(c) { c.rules = ['MATCH,DIRECT']; return c; }",
+            &cfg,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(resolved["rules"], json!(["MATCH,DIRECT"]));
+
+        let rejected = crate::js_eval::evaluate_js_script(
+            "async function main(c) { throw new Error('boom'); }",
+            &cfg,
+            Duration::from_secs(2),
+        );
+        assert!(rejected.is_err());
+
+        let started = std::time::Instant::now();
+        let timed_out = crate::js_eval::evaluate_js_script(
+            "function main(c) { for (;;) { for (let i = 0; i < 1000; i++) {} } }",
+            &cfg,
+            Duration::from_millis(80),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            timed_out
+                .as_ref()
+                .is_err_and(|msg| msg.contains("timed out")),
+            "expected timeout error, got {timed_out:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "interrupt handler must halt VM near deadline, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn custom_inspect_injects_used_rule_providers_including_dns_overrides() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flclashm-rule-prov-{}",
+            crate::store::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut meta = serde_json::Map::new();
+        meta.insert("id".to_owned(), json!("custom1"));
+        meta.insert("type".to_owned(), json!("custom"));
+        meta.insert(
+            "overrides".to_owned(),
+            json!({
+                "dns": {
+                    "nameserver-policy": {
+                        "rule-set:dns-list": "1.1.1.1"
+                    }
+                }
+            }),
+        );
+        let input = CompileInput {
+            profile: Some(flclashm_compiler::RawProfile {
+                id: "custom1".to_owned(),
+                metadata: meta,
+                text: "{}".to_owned(),
+                revision: 1,
+                source_missing: false,
+            }),
+            authoring: Some(json!({
+                "rules": [
+                    {
+                        "id": 1,
+                        "profileId": "custom1",
+                        "ruleAction": "RULE-SET",
+                        "ruleProvider": "geo-list",
+                        "ruleTarget": "DIRECT"
+                    }
+                ],
+                "clashProviders": [
+                    {
+                        "id": 10,
+                        "label": "geo-list",
+                        "url": "https://example.invalid/geo.yaml",
+                        "behavior": "domain",
+                        "format": "yaml"
+                    },
+                    {
+                        "id": 11,
+                        "label": "dns-list",
+                        "content": "example.com\n+.example.org\n",
+                        "behavior": "domain",
+                        "format": "text"
+                    }
+                ]
+            })),
+            ..Default::default()
+        };
+
+        let inspected =
+            crate::inspect::inspect_profile_input_with_dir(&input, &tmp.to_string_lossy()).unwrap();
+        let rule_providers = inspected.config["rule-providers"].as_object().unwrap();
+        assert_eq!(rule_providers["geo-list"]["type"], json!("http"));
+        assert_eq!(rule_providers["dns-list"]["type"], json!("file"));
+        assert!(
+            std::path::Path::new(rule_providers["dns-list"]["path"].as_str().unwrap()).exists()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn filestore_enforces_cas_between_two_repositories_and_preserves_sources() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flclashm-cas-{}",
+            crate::store::random_hex(6).unwrap()
+        ));
+        let validator: crate::profiles::SourceValidator = Arc::new(|_| Ok(()));
+        let store_a = Arc::new(FileStore::open(&tmp).unwrap());
+        let store_b = Arc::new(FileStore::open(&tmp).unwrap());
+
+        let repo_a =
+            crate::profiles::ProfileRepository::open(store_a, Arc::clone(&validator)).unwrap();
+        let repo_b = crate::profiles::ProfileRepository::open(store_b, validator).unwrap();
+
+        let mut meta_a = serde_json::Map::new();
+        meta_a.insert("id".to_owned(), json!("a"));
+        meta_a.insert("label".to_owned(), json!("A"));
+        repo_a.put(meta_a, "rules: ['MATCH,DIRECT']\n", 0).unwrap();
+
+        let mut meta_b = serde_json::Map::new();
+        meta_b.insert("id".to_owned(), json!("b"));
+        meta_b.insert("label".to_owned(), json!("B"));
+        let err = repo_b
+            .put(meta_b, "rules: ['MATCH,REJECT']\n", 0)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Conflict {
+                expected: 0,
+                actual: 1
+            }
+        ));
+
+        // Profile A and its source remain intact on disk.
+        let loaded = repo_a.get("a").unwrap();
+        assert_eq!(loaded.source, "rules: ['MATCH,DIRECT']\n");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn data_reset_removes_provider_artifacts_from_subsequent_backup_export() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flclashm-reset-prov-{}",
+            crate::store::random_hex(6).unwrap()
+        ));
+        let host = Arc::new(MockPlatformHost::new(&tmp));
+        let providers_dir = host.paths().profiles_dir.join("providers");
+        std::fs::create_dir_all(&providers_dir).unwrap();
+        let stale_file = providers_dir.join("stale.yaml");
+        std::fs::write(&stale_file, "payload:\n  - example.com\n").unwrap();
+
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(FileStore::open(tmp.join("backend")).unwrap());
+        let service = BackendService::open("inst-reset", host, compiler, store).unwrap();
+
+        let reset_raw = service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"reset-1","method":"data.reset","params":{}}"#,
+        );
+        let reset_resp: ResponseEnvelope<Receipt> = serde_json::from_slice(&reset_raw).unwrap();
+        assert_eq!(reset_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+        assert!(
+            !stale_file.exists(),
+            "data.reset must remove profiles_dir/providers artifacts"
+        );
+
+        let exp_raw = service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"exp-after-reset","method":"backup.export","params":{}}"#,
+        );
+        let exp_resp: ResponseEnvelope<Receipt> = serde_json::from_slice(&exp_raw).unwrap();
+        let blob = exp_resp.result.unwrap().blob.unwrap();
+        let read_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "read-exp",
+            "method": "blob.read",
+            "params": { "token": blob.token, "offset": 0, "limit": 65536 }
+        }))
+        .unwrap();
+        let read_raw = service.handle_raw(&read_req);
+        let read_resp: ResponseEnvelope<crate::backup::BlobReadResponse> =
+            serde_json::from_slice(&read_raw).unwrap();
+        let zip_bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &read_resp.result.unwrap().data,
+        )
+        .unwrap();
+        let entries = crate::backup::list_zip_entries(&zip_bytes).unwrap();
+        assert!(
+            !entries.iter().any(|e| e.starts_with("profiles/providers/")),
+            "backup after reset must not contain pre-reset providers: {entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrate_marks_oversized_legacy_profile_missing_and_continues() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flclashm-legacy-big-{}",
+            crate::store::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let big = vec![b'a'; crate::store::MAX_PROFILE_BYTES + 128];
+        std::fs::write(tmp.join("big.yaml"), &big).unwrap();
+        std::fs::write(tmp.join("ok.yaml"), "rules: ['MATCH,DIRECT']\n").unwrap();
+
+        let store = Arc::new(InMemoryStore::new());
+        let repo = crate::profiles::ProfileRepository::open(store, Arc::new(|_| Ok(()))).unwrap();
+        let legacy = serde_json::to_vec(&json!({
+            "profiles": [
+                { "id": "big", "label": "Big" },
+                { "id": "ok", "label": "Ok" }
+            ]
+        }))
+        .unwrap();
+        repo.migrate(&legacy, |id| {
+            crate::profiles::read_legacy_source_file(&tmp, id)
+        })
+        .unwrap();
+        let snap = repo.snapshot();
+        assert_eq!(snap.profiles.len(), 2);
+        assert!(snap.profiles[0].source_missing);
+        assert!(!snap.profiles[1].source_missing);
+        assert_eq!(repo.get("ok").unwrap().source, "rules: ['MATCH,DIRECT']\n");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn utf8_error_truncation_does_not_panic_and_returns_failed_receipt() {
+        let service = new_service();
+        let huge_id = format!("a{}", "я".repeat(1100));
+        let req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "utf8-err-1",
+            "method": "profile.select",
+            "params": { "profileId": huge_id }
+        }))
+        .unwrap();
+        let raw = service.handle_raw(&req);
+        let resp: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+        let receipt = resp.result.expect("failed receipt instead of panic");
+        assert_eq!(receipt.status, ReceiptStatus::Failed);
+        assert!(receipt.error.as_deref().unwrap_or("").len() <= 2048);
+    }
+
+    struct FailingRuntimeStore {
+        inner: InMemoryStore,
+        fail_save_runtime: std::sync::atomic::AtomicBool,
+        fail_save_journal: std::sync::atomic::AtomicBool,
+        fail_journal_on_call: std::sync::atomic::AtomicUsize,
+        journal_save_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FailingRuntimeStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryStore::new(),
+                fail_save_runtime: std::sync::atomic::AtomicBool::new(false),
+                fail_save_journal: std::sync::atomic::AtomicBool::new(false),
+                fail_journal_on_call: std::sync::atomic::AtomicUsize::new(0),
+                journal_save_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BackendStore for FailingRuntimeStore {
+        fn load_catalog(&self) -> Result<CatalogDocument, StorageError> {
+            self.inner.load_catalog()
+        }
+        fn save_catalog(&self, doc: &CatalogDocument) -> Result<(), StorageError> {
+            self.inner.save_catalog(doc)
+        }
+        fn save_catalog_cas(
+            &self,
+            doc: &CatalogDocument,
+            expected: u64,
+        ) -> Result<(), StorageError> {
+            self.inner.save_catalog_cas(doc, expected)
+        }
+        fn commit_catalog(
+            &self,
+            doc: &CatalogDocument,
+            expected: u64,
+            new_sources: &[(String, String)],
+            prune: bool,
+        ) -> Result<(), StorageError> {
+            self.inner.commit_catalog(doc, expected, new_sources, prune)
+        }
+        fn load_journal(&self) -> Result<ApplicationJournal, StorageError> {
+            self.inner.load_journal()
+        }
+        fn save_journal(&self, doc: &ApplicationJournal) -> Result<(), StorageError> {
+            let n = self
+                .journal_save_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let fail_at = self
+                .fail_journal_on_call
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if self
+                .fail_save_journal
+                .load(std::sync::atomic::Ordering::SeqCst)
+                || (fail_at > 0 && n == fail_at)
+            {
+                return Err(StorageError::Backend("injected journal failure".to_owned()));
+            }
+            self.inner.save_journal(doc)
+        }
+        fn load_runtime(&self) -> Result<RuntimeDocument, StorageError> {
+            self.inner.load_runtime()
+        }
+        fn save_runtime(&self, doc: &RuntimeDocument) -> Result<(), StorageError> {
+            if self
+                .fail_save_runtime
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(StorageError::Backend("injected runtime failure".to_owned()));
+            }
+            self.inner.save_runtime(doc)
+        }
+        fn read_source(&self, hash: &str) -> Result<String, StorageError> {
+            self.inner.read_source(hash)
+        }
+        fn write_source(&self, hash: &str, source: &str) -> Result<(), StorageError> {
+            self.inner.write_source(hash, source)
+        }
+    }
+
+    #[test]
+    fn runtime_delegate_checks_expected_generation_persists_before_publish_and_rejects_engine() {
+        let store = Arc::new(FailingRuntimeStore::new());
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let delegate = crate::runtime_delegate::LocalRuntimeDelegate::open(
+            "inst-rt",
+            compiler,
+            Arc::clone(&store) as Arc<dyn BackendStore>,
+        )
+        .unwrap();
+
+        // Stale expected_generation returns Superseded without mutating generation.
+        let stale = delegate
+            .submit_runtime(
+                "op-stale",
+                "connect",
+                Some(CompileInput::default()),
+                Some(99),
+            )
+            .unwrap_err();
+        assert_eq!(stale.error_code, flclashm_api::ErrorCode::Superseded);
+        assert_eq!(delegate.snapshot().generation, 0);
+
+        // Storage error on save_runtime leaves in-memory state unchanged.
+        store
+            .fail_save_runtime
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let save_err =
+            delegate.submit_runtime("op-fail", "connect", Some(CompileInput::default()), Some(0));
+        assert!(save_err.is_err());
+        assert_eq!(delegate.snapshot().generation, 0);
+        assert!(!delegate.snapshot().desired_running);
+        assert!(delegate.operation("op-fail").is_none());
+
+        // Recovery succeeds once storage is healthy, and idempotent replay ignores expected_generation.
+        store
+            .fail_save_runtime
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let ok = delegate
+            .submit_runtime("op-ok", "connect", Some(CompileInput::default()), Some(0))
+            .unwrap();
+        assert_eq!(ok.status, ReceiptStatus::Succeeded);
+        let replay = delegate
+            .submit_runtime("op-ok", "connect", Some(CompileInput::default()), Some(999))
+            .unwrap();
+        assert_eq!(replay.generation, ok.generation);
+
+        // Reusing op-ok for engine.command is rejected, and fresh engine.command fails cleanly.
+        let reuse = delegate.submit_engine_command(
+            "op-ok",
+            EngineCommand {
+                method: "dns.clear".to_owned(),
+                params: None,
+            },
+        );
+        assert!(reuse.is_err());
+        let fresh_eng = delegate.submit_engine_command(
+            "op-eng",
+            EngineCommand {
+                method: "dns.clear".to_owned(),
+                params: None,
+            },
+        );
+        assert!(fresh_eng.is_err());
+    }
+
+    #[test]
+    fn journal_initial_save_failure_rolls_back_registration_and_final_failure_is_consistent() {
+        let store = Arc::new(FailingRuntimeStore::new());
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-journal-fail"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let service = BackendService::open(
+            "inst-jfail",
+            host,
+            compiler,
+            Arc::clone(&store) as Arc<dyn BackendStore>,
+        )
+        .unwrap();
+
+        // Initial journal save fails: op-1 must NOT remain registered so retry executes.
+        store
+            .fail_save_journal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "jfail-1",
+            "method": "profile.put",
+            "params": {
+                "metadata": { "id": "p1", "label": "P1" },
+                "source": "rules: ['MATCH,DIRECT']\n"
+            }
+        }))
+        .unwrap();
+        let resp1: ResponseEnvelope<Value> =
+            serde_json::from_slice(&service.handle_raw(&req)).unwrap();
+        assert!(resp1.error.is_some());
+
+        store
+            .fail_save_journal
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let resp2: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&req)).unwrap();
+        assert_eq!(resp2.result.unwrap().status, ReceiptStatus::Succeeded);
+
+        // Final journal commit failure: initial save succeeds, final commit fails ->
+        // response, `operation.get`, and idempotent replay all report the same `Failed` receipt.
+        let calls_so_far = store
+            .journal_save_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        store
+            .fail_journal_on_call
+            .store(calls_so_far + 2, std::sync::atomic::Ordering::SeqCst);
+        let req3 = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "jfail-final",
+            "method": "profile.put",
+            "params": {
+                "metadata": { "id": "p2", "label": "P2" },
+                "source": "rules: ['MATCH,DIRECT']\n"
+            }
+        }))
+        .unwrap();
+        let resp3: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&req3)).unwrap();
+        let r3 = resp3.result.unwrap();
+        assert_eq!(r3.status, ReceiptStatus::Failed);
+        assert_eq!(
+            r3.error.as_deref(),
+            Some("application journal commit failed")
+        );
+
+        let get_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "jfail-get",
+            "method": "operation.get",
+            "params": { "operationId": "jfail-final" }
+        }))
+        .unwrap();
+        let get_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&get_req)).unwrap();
+        assert_eq!(get_resp.result.unwrap().status, ReceiptStatus::Failed);
+
+        let replay_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&req3)).unwrap();
+        assert_eq!(replay_resp.result.unwrap().status, ReceiptStatus::Failed);
+    }
+
+    #[test]
+    fn http_client_preserves_403_status_with_large_body_and_subscriptions_legacy_tz() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let big_body = "x".repeat(4096);
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                big_body.len(),
+                big_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let client = crate::http::RustlsHttpClient::new();
+        let resp = client
+            .get(&crate::http::HttpRequest {
+                url: format!("http://{addr}/sub"),
+                headers: BTreeMap::new(),
+                timeout: Duration::from_secs(5),
+                max_body_bytes: 64,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 403);
+        let _ = handle.join();
+
+        // Legacy timezone offset (+03:00): 2026-12-23T12:00:00+03:00 = 09:00Z -> 25h elapsed at 10:00Z.
+        let store = Arc::new(InMemoryStore::new());
+        let repo = Arc::new(
+            crate::profiles::ProfileRepository::open(store, Arc::new(|_| Ok(()))).unwrap(),
+        );
+        let mut meta = serde_json::Map::new();
+        meta.insert("id".to_owned(), json!("p-tz"));
+        meta.insert("url".to_owned(), json!("https://example.invalid/sub"));
+        meta.insert("autoUpdate".to_owned(), json!(true));
+        meta.insert(
+            "autoUpdateDuration".to_owned(),
+            json!(24i64 * 3_600_000_000),
+        );
+        meta.insert("lastUpdateDate".to_owned(), json!("2026-12-23T12:00:00"));
+        repo.put(meta, "rules: ['MATCH,DIRECT']\n", 0).unwrap();
+
+        let subs = crate::subscriptions::Subscriptions::new(
+            repo,
+            Arc::new(crate::http::RustlsHttpClient::new()),
+            Arc::new(crate::http::SystemClock),
+            "FlClashM",
+            None,
+        )
+        .with_legacy_utc_offset(3 * 3600);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(subs.due(now), vec!["p-tz".to_owned()]);
+    }
+
+    #[test]
+    fn await_operation_waits_for_completion_and_cancel_prevents_stale_import_commit() {
+        struct BlockingHttp {
+            started: (Mutex<bool>, std::sync::Condvar),
+            release: (Mutex<bool>, std::sync::Condvar),
+        }
+        impl crate::http::HttpClient for BlockingHttp {
+            fn get(
+                &self,
+                _request: &crate::http::HttpRequest,
+            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+                {
+                    let mut s = self.started.0.lock().unwrap();
+                    *s = true;
+                    self.started.1.notify_all();
+                }
+                {
+                    let mut rel = self.release.0.lock().unwrap();
+                    while !*rel {
+                        rel = self.release.1.wait(rel).unwrap();
+                    }
+                }
+                Ok(crate::http::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
+                })
+            }
+        }
+
+        let blocker = Arc::new(BlockingHttp {
+            started: (Mutex::new(false), std::sync::Condvar::new()),
+            release: (Mutex::new(false), std::sync::Condvar::new()),
+        });
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-cancel-import"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let mut opts = ServiceOptions::new("inst-cancel", host, compiler, store);
+        opts.http_client = Some(Arc::clone(&blocker) as Arc<dyn crate::http::HttpClient>);
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+
+        let svc_import = Arc::clone(&service);
+        let import_thread = thread::spawn(move || {
+            let req = serde_json::to_vec(&json!({
+                "apiVersion": 1,
+                "operationId": "imp-cancel-1",
+                "method": "profile.import.url",
+                "params": {
+                    "metadata": {
+                        "id": "p-cancel",
+                        "label": "CancelMe",
+                        "url": "https://example.invalid/sub"
+                    }
+                }
+            }))
+            .unwrap();
+            svc_import.handle_raw(&req)
+        });
+
+        // Wait until HTTP download is in flight.
+        {
+            let mut s = blocker.started.0.lock().unwrap();
+            while !*s {
+                s = blocker.started.1.wait(s).unwrap();
+            }
+        }
+
+        // Spawn a waiter calling await_operation while still Accepted.
+        let svc_wait = Arc::clone(&service);
+        let wait_thread = thread::spawn(move || svc_wait.await_operation("imp-cancel-1").unwrap());
+
+        // Cancel the in-flight operation.
+        let cancel_raw = service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"cancel-call","method":"operation.cancel","params":{"operationId":"imp-cancel-1"}}"#,
+        );
+        let cancel_resp: ResponseEnvelope<bool> = serde_json::from_slice(&cancel_raw).unwrap();
+        assert_eq!(cancel_resp.result, Some(true));
+
+        // Release HTTP response and ensure neither profile was saved nor Cancelled overwritten.
+        {
+            let mut rel = blocker.release.0.lock().unwrap();
+            *rel = true;
+            blocker.release.1.notify_all();
+        }
+        let awaited = wait_thread.join().unwrap();
+        assert_eq!(awaited.status, ReceiptStatus::Cancelled);
+
+        let import_raw = import_thread.join().unwrap();
+        let import_resp: ResponseEnvelope<Receipt> = serde_json::from_slice(&import_raw).unwrap();
+        assert_eq!(import_resp.result.unwrap().status, ReceiptStatus::Cancelled);
+        assert!(service.profile_source("p-cancel").is_err());
+    }
+
+    #[test]
+    fn link_session_bounds_headers_releases_lock_during_post_and_handles_concurrent_clients() {
+        let mgr = Arc::new(LinkSessionManager::new(LinkSessionConfig {
+            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            ttl: Duration::from_secs(30),
+            request_timeout: Duration::from_millis(600),
+        }));
+        let session = mgr.start().unwrap();
+        let parsed = url::Url::parse(&session.url).unwrap();
+        let host_port = format!("{}:{}", parsed.host_str().unwrap(), parsed.port().unwrap());
+
+        // 1. Oversized header line (> 4096 bytes) is rejected with 431 without unbounded read.
+        let mut big = TcpStream::connect(&host_port).unwrap();
+        big.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let junk = format!(
+            "GET /{} HTTP/1.1\r\nX-Big: {}\r\n\r\n",
+            session.session_id,
+            "a".repeat(8192)
+        );
+        let _ = big.write_all(junk.as_bytes());
+        let mut big_resp = String::new();
+        let _ = big.read_to_string(&mut big_resp);
+        assert!(big_resp.contains("431"), "expected 431, got: {big_resp}");
+
+        // 2. A stalling unauthenticated client does not block `get()` or a legitimate GET client.
+        let mut staller = TcpStream::connect(&host_port).unwrap();
+        let _ = staller.write_all(b"GET /wrong HTTP/1.1\r\nHost: ");
+
+        // `get()` must return immediately without blocking on the stalled socket.
+        let started = std::time::Instant::now();
+        let info = mgr.get(&session.session_id).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(info.session_id, session.session_id);
+
+        // A legitimate GET succeeds concurrently while staller holds its socket open.
+        let mut legit = TcpStream::connect(&host_port).unwrap();
+        legit
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /{} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n",
+            session.session_id
+        );
+        legit.write_all(req.as_bytes()).unwrap();
+        let mut legit_resp = String::new();
+        legit.read_to_string(&mut legit_resp).unwrap();
+        assert!(legit_resp.contains("200 OK"), "got: {legit_resp}");
+
+        // 3. Slow drip POST does not hold mutex (`get()` stays responsive) and hits overall deadline.
+        let mut slow_post = TcpStream::connect(&host_port).unwrap();
+        slow_post
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let post_hdr = format!(
+            "POST /{} HTTP/1.1\r\nHost: {host_port}\r\nContent-Length: 100\r\nConnection: close\r\n\r\nlink=",
+            session.session_id
+        );
+        slow_post.write_all(post_hdr.as_bytes()).unwrap();
+        let check_start = std::time::Instant::now();
+        assert!(mgr.get(&session.session_id).is_ok());
+        assert!(
+            check_start.elapsed() < Duration::from_millis(200),
+            "get() must not block while POST body is being read"
+        );
+        let mut slow_resp = String::new();
+        let _ = slow_post.read_to_string(&mut slow_resp);
+        assert!(
+            slow_resp.contains("408") || slow_resp.contains("400"),
+            "expected timeout/bad request for incomplete slow POST, got: {slow_resp}"
+        );
+        drop(staller);
+        mgr.close();
+    }
+
+    #[test]
+    fn data_reset_invalidates_inflight_import_and_age_secret_key_rejects_before_http() {
+        struct CountingBlockingHttp {
+            calls: std::sync::atomic::AtomicUsize,
+            started: (Mutex<bool>, std::sync::Condvar),
+            release: (Mutex<bool>, std::sync::Condvar),
+        }
+        impl crate::http::HttpClient for CountingBlockingHttp {
+            fn get(
+                &self,
+                _request: &crate::http::HttpRequest,
+            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                {
+                    let mut s = self.started.0.lock().unwrap();
+                    *s = true;
+                    self.started.1.notify_all();
+                }
+                {
+                    let mut rel = self.release.0.lock().unwrap();
+                    while !*rel {
+                        rel = self.release.1.wait(rel).unwrap();
+                    }
+                }
+                Ok(crate::http::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
+                })
+            }
+        }
+
+        let http = Arc::new(CountingBlockingHttp {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            started: (Mutex::new(false), std::sync::Condvar::new()),
+            release: (Mutex::new(false), std::sync::Condvar::new()),
+        });
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-reset-race"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let mut opts = ServiceOptions::new("inst-reset-race", host, compiler, store);
+        opts.http_client = Some(Arc::clone(&http) as Arc<dyn crate::http::HttpClient>);
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+
+        // 1. Profile with ageSecretKey rejects BEFORE making any HTTP request.
+        let put_age = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "put-age",
+            "method": "profile.put",
+            "params": {
+                "metadata": {
+                    "id": "age1",
+                    "label": "Age",
+                    "url": "https://example.invalid/age",
+                    "ageSecretKey": "test-key-placeholder"
+                },
+                "source": "rules: ['MATCH,DIRECT']\n"
+            }
+        }))
+        .unwrap();
+        let _ = service.handle_raw(&put_age);
+        let refresh_age = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "ref-age",
+            "method": "subscription.refresh",
+            "params": { "profileId": "age1" }
+        }))
+        .unwrap();
+        let refresh_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&refresh_age)).unwrap();
+        assert_eq!(refresh_resp.result.unwrap().status, ReceiptStatus::Failed);
+        assert_eq!(http.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. In-flight `profile.import.url` finishing AFTER `data.reset` must NOT recreate profile.
+        let svc_imp = Arc::clone(&service);
+        let imp_handle = thread::spawn(move || {
+            let req = serde_json::to_vec(&json!({
+                "apiVersion": 1,
+                "operationId": "imp-stale-after-reset",
+                "method": "profile.import.url",
+                "params": {
+                    "metadata": {
+                        "id": "ghost",
+                        "label": "Ghost",
+                        "url": "https://example.invalid/ghost"
+                    }
+                }
+            }))
+            .unwrap();
+            svc_imp.handle_raw(&req)
+        });
+
+        {
+            let mut s = http.started.0.lock().unwrap();
+            while !*s {
+                s = http.started.1.wait(s).unwrap();
+            }
+        }
+
+        // Complete `data.reset` while import download is still blocked.
+        let reset_resp: ResponseEnvelope<Receipt> = serde_json::from_slice(&service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"reset-now","method":"data.reset","params":{}}"#,
+        ))
+        .unwrap();
+        assert_eq!(reset_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+
+        // Now release HTTP response after `resetting` is already back to `false`.
+        {
+            let mut rel = http.release.0.lock().unwrap();
+            *rel = true;
+            http.release.1.notify_all();
+        }
+        let imp_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&imp_handle.join().unwrap()).unwrap();
+        assert_ne!(imp_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+        assert!(
+            service.profile_source("ghost").is_err(),
+            "stale download must not resurrect profile after data.reset"
+        );
+    }
+
+    #[test]
+    fn concurrent_check_notices_deduplicates_across_threads() {
+        struct SlowNotifier {
+            count: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::notifications::SubscriptionNotifier for SlowNotifier {
+            fn notify_subscription(
+                &self,
+                _notice: &crate::notifications::SubscriptionNotice,
+            ) -> Result<bool, String> {
+                thread::sleep(Duration::from_millis(25));
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        let notifier = Arc::new(SlowNotifier {
+            count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-notice-race"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let mut opts = ServiceOptions::new("inst-notices", host, compiler, store);
+        opts.notifier =
+            Some(Arc::clone(&notifier) as Arc<dyn crate::notifications::SubscriptionNotifier>);
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let expire = now.timestamp() + 2 * 86_400 + 3600;
+        let put_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "put-notice-p1",
+            "method": "profile.put",
+            "params": {
+                "metadata": {
+                    "id": "np1",
+                    "label": "NoticeSub",
+                    "subscriptionInfo": { "expire": expire }
+                },
+                "source": "rules: ['MATCH,DIRECT']\n"
+            }
+        }))
+        .unwrap();
+        let _ = service.handle_raw(&put_req);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let s1 = Arc::clone(&service);
+        let b1 = Arc::clone(&barrier);
+        let t1 = thread::spawn(move || {
+            b1.wait();
+            s1.check_notices(now).unwrap();
+        });
+        let s2 = Arc::clone(&service);
+        let b2 = Arc::clone(&barrier);
+        let t2 = thread::spawn(move || {
+            b2.wait();
+            s2.check_notices(now).unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(
+            notifier.count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent check_notices must deliver each threshold notice only once"
         );
     }
 }
