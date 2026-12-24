@@ -1,13 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"core/backend"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestBackendActionPreservesJSONParams(t *testing.T) {
@@ -120,5 +126,111 @@ func TestControllerAuthenticatesBeforeCommandGate(t *testing.T) {
 	}
 	if mutations.Load() != 1 {
 		t.Fatal("unauthenticated mutation reached backend")
+	}
+}
+
+func dialTestControllerWS(t *testing.T, serverURL, path string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	addr := strings.TrimPrefix(serverURL, "http://")
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	wsKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	req := "GET " + path + " HTTP/1.1\r\n" +
+		"Host: " + addr + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write upgrade: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+	statusLine, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		t.Fatalf("unexpected upgrade status for %s: %q err=%v", path, statusLine, err)
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read upgrade headers for %s: %v", path, err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	return conn, reader
+}
+
+func readTestWSFrame(t *testing.T, conn net.Conn, reader *bufio.Reader) []byte {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var head [2]byte
+	if _, err := io.ReadFull(reader, head[:]); err != nil {
+		t.Fatalf("read ws frame head: %v", err)
+	}
+	length := int(head[1] & 0x7f)
+	if length == 126 {
+		var ext [2]byte
+		if _, err := io.ReadFull(reader, ext[:]); err != nil {
+			t.Fatalf("read ws 16-bit len: %v", err)
+		}
+		length = int(binary.BigEndian.Uint16(ext[:]))
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(reader, payload); err != nil {
+		t.Fatalf("read ws payload: %v", err)
+	}
+	return payload
+}
+
+func TestControllerWebSocketStreamsEndpoints(t *testing.T) {
+	router := newEmbeddedControllerRouter(&ControllerConfig{Secret: "tok"}, nil)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	for _, endpoint := range []struct {
+		path string
+		key  string
+	}{
+		{"/connections?token=tok&interval=100", "connections"},
+		{"/traffic?token=tok", "up"},
+		{"/memory?token=tok", "inuse"},
+	} {
+		conn, reader := dialTestControllerWS(t, server.URL, endpoint.path)
+		frame := readTestWSFrame(t, conn, reader)
+		var decoded map[string]any
+		if err := json.Unmarshal(frame, &decoded); err != nil {
+			t.Fatalf("%s invalid JSON frame %q: %v", endpoint.path, string(frame), err)
+		}
+		if _, ok := decoded[endpoint.key]; !ok {
+			t.Fatalf("%s frame missing %q: %s", endpoint.path, endpoint.key, string(frame))
+		}
+		_ = conn.Close()
+	}
+
+	// Test /logs WebSocket streaming.
+	conn, reader := dialTestControllerWS(t, server.URL, "/logs?token=tok&level=info")
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		emitCoreLog(coreLogInfo, "ws-log-probe")
+	}()
+	frame := readTestWSFrame(t, conn, reader)
+	var logEntry map[string]string
+	if err := json.Unmarshal(frame, &logEntry); err != nil {
+		t.Fatalf("/logs invalid JSON frame %q: %v", string(frame), err)
+	}
+	if logEntry["type"] != "info" || logEntry["payload"] != "ws-log-probe" {
+		t.Fatalf("/logs frame = %+v, want info/ws-log-probe", logEntry)
+	}
+
+	// Closing the controller must immediately terminate open hijacked WebSocket streams.
+	closeBackendController()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var tail [1]byte
+	if _, err := reader.Read(tail[:]); err == nil {
+		t.Fatal("expected hijacked WebSocket connection to close after closeBackendController")
 	}
 }

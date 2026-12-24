@@ -4,6 +4,7 @@ import (
 	b "bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"os"
 	"runtime"
@@ -438,17 +439,15 @@ func currentListenerPorts() EnginePorts {
 
 func localInboundSocksPort() int {
 	runLock.RLock()
-	cfg := currentConfig
-	running := isRunning
-	runLock.RUnlock()
-	if !running || cfg == nil {
+	defer runLock.RUnlock()
+	if !isRunning || currentConfig == nil {
 		return 0
 	}
-	if cfg.General.MixedPort > 0 {
-		return cfg.General.MixedPort
+	if currentConfig.General.MixedPort > 0 {
+		return currentConfig.General.MixedPort
 	}
-	if cfg.General.SocksPort > 0 {
-		return cfg.General.SocksPort
+	if currentConfig.General.SocksPort > 0 {
+		return currentConfig.General.SocksPort
 	}
 	return 0
 }
@@ -460,85 +459,114 @@ func readFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-func updateConfig(params *UpdateParams) {
+func updateConfig(params *UpdateParams) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return updateConfigWithContext(ctx, params)
+}
+
+func updateConfigWithContext(ctx context.Context, params *UpdateParams) error {
+	if params == nil {
+		return nil
+	}
 	runLock.Lock()
 	defer runLock.Unlock()
 	if currentConfig == nil {
-		return
+		return errors.New("no applied engine configuration")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	nextGeneral := currentConfig.General
 	patch := map[string]any{}
 	if params.AllowLan != nil {
-		currentConfig.General.AllowLan = *params.AllowLan
+		nextGeneral.AllowLan = *params.AllowLan
 		patch["allowLan"] = *params.AllowLan
 	}
 	if params.MixedPort != nil {
-		currentConfig.General.MixedPort = *params.MixedPort
+		nextGeneral.MixedPort = *params.MixedPort
 		patch["mixedPort"] = *params.MixedPort
 	}
 	if params.Sniffing != nil {
-		currentConfig.General.Sniffing = *params.Sniffing
+		nextGeneral.Sniffing = *params.Sniffing
 	}
 	if params.FindProcessMode != nil {
-		currentConfig.General.FindProcessMode = strings.ToLower(*params.FindProcessMode)
-		patch["findProcessMode"] = currentConfig.General.FindProcessMode
+		nextGeneral.FindProcessMode = strings.ToLower(*params.FindProcessMode)
+		patch["findProcessMode"] = nextGeneral.FindProcessMode
 	}
 	if params.TCPConcurrent != nil {
-		currentConfig.General.TCPConcurrent = *params.TCPConcurrent
+		nextGeneral.TCPConcurrent = *params.TCPConcurrent
 		patch["tcpConcurrent"] = *params.TCPConcurrent
 	}
 	if params.Interface != nil {
-		currentConfig.General.Interface = *params.Interface
+		nextGeneral.Interface = *params.Interface
 	}
 	if params.UnifiedDelay != nil {
-		currentConfig.General.UnifiedDelay = *params.UnifiedDelay
+		nextGeneral.UnifiedDelay = *params.UnifiedDelay
 		patch["unifiedDelay"] = *params.UnifiedDelay
 	}
 	if params.Mode != nil {
-		currentConfig.General.Mode = strings.ToLower(*params.Mode)
-		patch["mode"] = currentConfig.General.Mode
+		nextGeneral.Mode = strings.ToLower(*params.Mode)
+		patch["mode"] = nextGeneral.Mode
 	}
 	if params.LogLevel != nil {
-		currentConfig.General.LogLevel = strings.ToLower(*params.LogLevel)
-		setCoreLogLevel(parseCoreLogLevel(currentConfig.General.LogLevel))
-		patch["logLevel"] = currentConfig.General.LogLevel
+		nextGeneral.LogLevel = strings.ToLower(*params.LogLevel)
+		patch["logLevel"] = nextGeneral.LogLevel
 	}
 	if params.IPv6 != nil {
-		currentConfig.General.IPv6 = *params.IPv6
+		nextGeneral.IPv6 = *params.IPv6
 		patch["ipv6"] = *params.IPv6
 	}
-	if params.ExternalController != nil {
-		currentConfig.Controller.ExternalController = *params.ExternalController
-		_ = applyBackendController(context.Background(), currentConfig.Controller)
-	}
 	if params.Tun != nil {
-		currentConfig.General.Tun.Enable = params.Tun.Enable
-		pendingTunEnable = params.Tun.Enable
+		nextGeneral.Tun.Enable = params.Tun.Enable
 		if params.Tun.AutoRoute != nil {
-			currentConfig.General.Tun.AutoRoute = *params.Tun.AutoRoute
+			nextGeneral.Tun.AutoRoute = *params.Tun.AutoRoute
 		}
 		if params.Tun.Device != nil {
-			currentConfig.General.Tun.Device = *params.Tun.Device
+			nextGeneral.Tun.Device = *params.Tun.Device
 		}
 		if params.Tun.RouteAddress != nil {
-			currentConfig.General.Tun.RouteAddress = *params.Tun.RouteAddress
+			nextGeneral.Tun.RouteAddress = *params.Tun.RouteAddress
 		}
 		if params.Tun.DNSHijack != nil {
-			currentConfig.General.Tun.DNSHijack = *params.Tun.DNSHijack
+			nextGeneral.Tun.DNSHijack = *params.Tun.DNSHijack
 		}
 		if params.Tun.Stack != nil {
-			currentConfig.General.Tun.Stack = strings.ToLower(*params.Tun.Stack)
+			nextGeneral.Tun.Stack = strings.ToLower(*params.Tun.Stack)
 		}
 	}
 
 	if len(patch) > 0 && engine.Connected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := engine.PatchConfig(ctx, patch); err != nil {
 			coreLogWarnf("[Config] concord config.patch failed: %v", err)
+			return err
 		}
-		cancel()
 	}
 
+	// Commit local general state immediately after Concord accepts the patch so
+	// a subsequent external-controller failure cannot leave MixedPort/Mode stale.
+	currentConfig.General = nextGeneral
+	if params.LogLevel != nil {
+		setCoreLogLevel(parseCoreLogLevel(currentConfig.General.LogLevel))
+	}
+	if params.Tun != nil {
+		pendingTunEnable = params.Tun.Enable
+	}
 	applyRuntimeUpdateToSnapshot(params)
+
+	if params.ExternalController != nil {
+		nextController := &ControllerConfig{}
+		if currentConfig.Controller != nil {
+			*nextController = *currentConfig.Controller
+		}
+		nextController.ExternalController = *params.ExternalController
+		if err := applyBackendController(ctx, nextController); err != nil {
+			return err
+		}
+		currentConfig.Controller = nextController
+	}
+	return nil
 }
 
 func setupConfig(params *SetupParams) error {
@@ -570,7 +598,25 @@ func setupConfigWithContext(ctx context.Context, params *SetupParams, fallback b
 	setCoreLogLevel(parseCoreLogLevel(parsedConfig.General.LogLevel))
 
 	applyStart := time.Now()
-	if engine.Connected() {
+	requireEngine := runtime.GOOS == "android" || hasConcordDriverOverride()
+	if !engine.Connected() {
+		var initErr error
+		if home := engine.HomeDir(); home != "" {
+			initErr = engine.Init(ctx, home, int(version.Load()))
+		}
+		if !engine.Connected() {
+			if requireEngine {
+				if initErr != nil {
+					return initErr
+				}
+				return errConcordUnavailable
+			}
+			if initErr != nil && !errors.Is(initErr, errConcordUnavailable) {
+				return initErr
+			}
+		}
+	}
+	if requireEngine || engine.Connected() {
 		if err := engine.ApplyConfig(ctx, raw, params.SelectedMap, currentTestURL); err != nil {
 			if !fallback {
 				return err
@@ -677,13 +723,94 @@ func applyRuntimeUpdateToSnapshot(params *UpdateParams) {
 	}
 }
 
+var concordRuleKindToClash = map[string]string{
+	"Domain":              "DOMAIN",
+	"DomainSuffix":        "DOMAIN-SUFFIX",
+	"DomainKeyword":       "DOMAIN-KEYWORD",
+	"DomainRegex":         "DOMAIN-REGEX",
+	"DomainWildcard":      "DOMAIN-WILDCARD",
+	"GeoSite":             "GEOSITE",
+	"GeoIP":               "GEOIP",
+	"SrcGeoIP":            "SRC-GEOIP",
+	"IPASN":               "IP-ASN",
+	"SrcIPASN":            "SRC-IP-ASN",
+	"IPCIDR":              "IP-CIDR",
+	"SrcIPCIDR":           "SRC-IP-CIDR",
+	"IPSuffix":            "IP-SUFFIX",
+	"SrcIPSuffix":         "SRC-IP-SUFFIX",
+	"SrcPort":             "SRC-PORT",
+	"DstPort":             "DST-PORT",
+	"InPort":              "IN-PORT",
+	"DSCP":                "DSCP",
+	"InUser":              "IN-USER",
+	"InName":              "IN-NAME",
+	"RematchName":         "REMATCH-NAME",
+	"InType":              "IN-TYPE",
+	"ProcessName":         "PROCESS-NAME",
+	"ProcessPath":         "PROCESS-PATH",
+	"ProcessNameRegex":    "PROCESS-NAME-REGEX",
+	"ProcessPathRegex":    "PROCESS-PATH-REGEX",
+	"ProcessNameWildcard": "PROCESS-NAME-WILDCARD",
+	"ProcessPathWildcard": "PROCESS-PATH-WILDCARD",
+	"RuleSet":             "RULE-SET",
+	"Network":             "NETWORK",
+	"Uid":                 "UID",
+	"SubRules":            "SUB-RULES",
+	"URLRegex":            "URL-REGEX",
+	"UserAgent":           "USER-AGENT",
+	"Script":              "SCRIPT",
+	"Match":               "MATCH",
+	"AND":                 "AND",
+	"OR":                  "OR",
+	"NOT":                 "NOT",
+}
+
+func formatConcordRuleForSnapshot(r concordRuleEntry) string {
+	kind := r.Type
+	if mapped, ok := concordRuleKindToClash[kind]; ok {
+		kind = mapped
+	} else {
+		kind = strings.ToUpper(kind)
+	}
+	if r.Payload != "" {
+		return kind + "," + r.Payload + "," + r.Target
+	}
+	return kind + "," + r.Target
+}
+
 func handleRuntimeSnapshot() *RuntimeSnapshot {
 	runLock.RLock()
-	defer runLock.RUnlock()
+	cfg := cloneRuntimeRawConfig(currentRuntimeRawConfig)
+	listeners := currentListenerPorts()
+	running := isRunning
+
+	var liveRules []string
+	if engine.Connected() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		rules, err := engine.Rules(ctx)
+		cancel()
+		if err == nil && len(rules) > 0 {
+			liveRules = make([]string, 0, len(rules))
+			for _, r := range rules {
+				liveRules = append(liveRules, formatConcordRuleForSnapshot(r))
+			}
+		}
+	}
+	runLock.RUnlock()
+	if len(liveRules) > 0 {
+		cfg["rule"] = liveRules
+	} else if _, hasRule := cfg["rule"]; !hasRule {
+		if rawRules, hasRules := cfg["rules"]; hasRules {
+			cfg["rule"] = rawRules
+		} else {
+			cfg["rule"] = []string{}
+		}
+	}
+
 	return &RuntimeSnapshot{
-		Config:    cloneRuntimeRawConfig(currentRuntimeRawConfig),
-		Listeners: currentListenerPorts(),
-		Running:   isRunning,
+		Config:    cfg,
+		Listeners: listeners,
+		Running:   running,
 		TunUp:     tunUp.Load(),
 	}
 }

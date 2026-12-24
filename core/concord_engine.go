@@ -418,7 +418,11 @@ type concordEngine struct {
 	serverVersion  string
 	configFilePath string
 
-	subs []*concordSubscription
+	subs       []*concordSubscription
+	connSub    *concordSubscription
+	udpBridges []*udpTokenBridge
+
+	internalSocksPort atomic.Int32
 
 	trafficMu    sync.RWMutex
 	totalTraffic concordTraffic
@@ -546,6 +550,15 @@ func (e *concordEngine) closeLocked() {
 		sub.Close()
 	}
 	e.subs = nil
+	if e.connSub != nil {
+		e.connSub.Close()
+		e.connSub = nil
+	}
+	for _, bridge := range e.udpBridges {
+		bridge.Close()
+	}
+	e.udpBridges = nil
+	e.internalSocksPort.Store(0)
 	if e.rpc != nil {
 		e.rpc.Close()
 		e.rpc = nil
@@ -566,106 +579,108 @@ func (e *concordEngine) Close() {
 	e.mu.Unlock()
 }
 
+func (e *concordEngine) applyConnectionsSnapshot(snap json.RawMessage) {
+	var snapshot concordConnectionSnapshot
+	if len(snap) > 0 && json.Unmarshal(snap, &snapshot) == nil {
+		e.connMu.Lock()
+		e.connections = make(map[uint64]concordConnectionInfo, len(snapshot.Connections))
+		for _, conn := range snapshot.Connections {
+			e.connections[conn.ID] = conn
+		}
+		e.connMu.Unlock()
+	}
+}
+
+func (e *concordEngine) handleConnectionsEvents(rpc *concordRPC, events []json.RawMessage, _ uint64, resync bool) {
+	if resync {
+		go e.resyncConnections(rpc)
+		return
+	}
+	for _, raw := range events {
+		var delta concordConnectionDelta
+		if json.Unmarshal(raw, &delta) != nil {
+			continue
+		}
+		var newlyOpened []clashTrackerInfo
+		e.connMu.Lock()
+		for _, conn := range delta.Opened {
+			_, existed := e.connections[conn.ID]
+			e.connections[conn.ID] = conn
+			if !existed && e.forwardRequests.Load() && uiActive.Load() {
+				newlyOpened = append(newlyOpened, toClashTrackerInfo(conn))
+			}
+		}
+		for _, counter := range delta.Counters {
+			if conn, ok := e.connections[counter.ID]; ok {
+				conn.Upload = counter.Upload
+				conn.Download = counter.Download
+				e.connections[counter.ID] = conn
+			}
+		}
+		for _, id := range delta.Closed {
+			delete(e.connections, id)
+		}
+		e.connMu.Unlock()
+		for _, tracker := range newlyOpened {
+			sendMessage(Message{
+				Type: RequestMessage,
+				Data: tracker,
+			})
+		}
+	}
+}
+
 func (e *concordEngine) startStreams(ctx context.Context, rpc *concordRPC) {
 	var subs []*concordSubscription
 
 	// 1. Total traffic stream
-	if sub, snap, err := rpc.Subscribe(ctx, "traffic.watch", map[string]any{
-		"intervalMs": 1000,
-		"onlyProxy":  false,
-	}, func(events []json.RawMessage, _ uint64, _ bool) {
-		for _, raw := range events {
-			var sample concordTraffic
-			if json.Unmarshal(raw, &sample) == nil {
-				e.trafficMu.Lock()
-				e.totalTraffic = sample
-				e.trafficMu.Unlock()
-			}
-		}
-	}); err == nil {
-		subs = append(subs, sub)
+	applyTotalTraffic := func(raw json.RawMessage) {
 		var sample concordTraffic
-		if len(snap) > 0 && json.Unmarshal(snap, &sample) == nil {
+		if len(raw) > 0 && json.Unmarshal(raw, &sample) == nil {
 			e.trafficMu.Lock()
 			e.totalTraffic = sample
 			e.trafficMu.Unlock()
 		}
 	}
-
-	// 2. Proxied-only traffic stream
-	if sub, snap, err := rpc.Subscribe(ctx, "traffic.watch", map[string]any{
+	if sub, _, err := rpc.SubscribeWithSnapshot(ctx, "traffic.watch", map[string]any{
 		"intervalMs": 1000,
-		"onlyProxy":  true,
-	}, func(events []json.RawMessage, _ uint64, _ bool) {
+		"onlyProxy":  false,
+	}, applyTotalTraffic, func(events []json.RawMessage, _ uint64, _ bool) {
 		for _, raw := range events {
-			var sample concordTraffic
-			if json.Unmarshal(raw, &sample) == nil {
-				e.trafficMu.Lock()
-				e.proxyTraffic = sample
-				e.trafficMu.Unlock()
-			}
+			applyTotalTraffic(raw)
 		}
 	}); err == nil {
 		subs = append(subs, sub)
+	}
+
+	// 2. Proxied-only traffic stream
+	applyProxyTraffic := func(raw json.RawMessage) {
 		var sample concordTraffic
-		if len(snap) > 0 && json.Unmarshal(snap, &sample) == nil {
+		if len(raw) > 0 && json.Unmarshal(raw, &sample) == nil {
 			e.trafficMu.Lock()
 			e.proxyTraffic = sample
 			e.trafficMu.Unlock()
 		}
 	}
-
-	// 3. Connections stream
-	if sub, snap, err := rpc.Subscribe(ctx, "connection.watch", map[string]any{
-		"counters": true,
-	}, func(events []json.RawMessage, _ uint64, resync bool) {
-		if resync {
-			go e.resyncConnections()
-			return
-		}
+	if sub, _, err := rpc.SubscribeWithSnapshot(ctx, "traffic.watch", map[string]any{
+		"intervalMs": 1000,
+		"onlyProxy":  true,
+	}, applyProxyTraffic, func(events []json.RawMessage, _ uint64, _ bool) {
 		for _, raw := range events {
-			var delta concordConnectionDelta
-			if json.Unmarshal(raw, &delta) != nil {
-				continue
-			}
-			var newlyOpened []clashTrackerInfo
-			e.connMu.Lock()
-			for _, conn := range delta.Opened {
-				_, existed := e.connections[conn.ID]
-				e.connections[conn.ID] = conn
-				if !existed && e.forwardRequests.Load() && uiActive.Load() {
-					newlyOpened = append(newlyOpened, toClashTrackerInfo(conn))
-				}
-			}
-			for _, counter := range delta.Counters {
-				if conn, ok := e.connections[counter.ID]; ok {
-					conn.Upload = counter.Upload
-					conn.Download = counter.Download
-					e.connections[counter.ID] = conn
-				}
-			}
-			for _, id := range delta.Closed {
-				delete(e.connections, id)
-			}
-			e.connMu.Unlock()
-			for _, tracker := range newlyOpened {
-				sendMessage(Message{
-					Type: RequestMessage,
-					Data: tracker,
-				})
-			}
+			applyProxyTraffic(raw)
 		}
 	}); err == nil {
 		subs = append(subs, sub)
-		var snapshot concordConnectionSnapshot
-		if len(snap) > 0 && json.Unmarshal(snap, &snapshot) == nil {
-			e.connMu.Lock()
-			e.connections = make(map[uint64]concordConnectionInfo, len(snapshot.Connections))
-			for _, conn := range snapshot.Connections {
-				e.connections[conn.ID] = conn
-			}
-			e.connMu.Unlock()
-		}
+	}
+
+	// 3. Connections stream
+	var connSub *concordSubscription
+	if sub, _, err := rpc.SubscribeWithSnapshot(ctx, "connection.watch", map[string]any{
+		"counters": true,
+	}, e.applyConnectionsSnapshot, func(events []json.RawMessage, dropped uint64, resync bool) {
+		e.handleConnectionsEvents(rpc, events, dropped, resync)
+	}); err == nil {
+		connSub = sub
 	}
 
 	// 4. Core events stream (delays + state changes)
@@ -744,50 +759,70 @@ func (e *concordEngine) startStreams(ctx context.Context, rpc *concordRPC) {
 	}
 
 	// 7. Engine state stream (tracks faults & running state)
-	if sub, snap, err := rpc.Subscribe(ctx, "engine.state", map[string]any{}, func(events []json.RawMessage, _ uint64, _ bool) {
-		for _, raw := range events {
-			var status concordEngineStatus
-			if json.Unmarshal(raw, &status) == nil {
-				e.engineStatusMu.Lock()
-				e.engineStatus = status
-				e.engineStatusMu.Unlock()
-			}
-		}
-	}); err == nil {
-		subs = append(subs, sub)
+	applyEngineStatus := func(raw json.RawMessage) {
 		var status concordEngineStatus
-		if len(snap) > 0 && json.Unmarshal(snap, &status) == nil {
+		if len(raw) > 0 && json.Unmarshal(raw, &status) == nil {
 			e.engineStatusMu.Lock()
 			e.engineStatus = status
 			e.engineStatusMu.Unlock()
 		}
 	}
+	if sub, _, err := rpc.SubscribeWithSnapshot(ctx, "engine.state", map[string]any{}, applyEngineStatus, func(events []json.RawMessage, _ uint64, _ bool) {
+		for _, raw := range events {
+			applyEngineStatus(raw)
+		}
+	}); err == nil {
+		subs = append(subs, sub)
+	}
 
 	e.mu.Lock()
+	if e.rpc != rpc {
+		e.mu.Unlock()
+		for _, sub := range subs {
+			sub.Close()
+		}
+		if connSub != nil {
+			connSub.Close()
+		}
+		return
+	}
 	e.subs = append(e.subs, subs...)
+	oldConnSub := e.connSub
+	e.connSub = connSub
 	e.mu.Unlock()
+	if oldConnSub != nil {
+		oldConnSub.Close()
+	}
 }
 
-func (e *concordEngine) resyncConnections() {
-	rpc, err := e.client()
-	if err != nil {
+func (e *concordEngine) resyncConnections(rpc *concordRPC) {
+	e.mu.RLock()
+	active := e.rpc == rpc
+	e.mu.RUnlock()
+	if !active || rpc == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	sub, snap, err := rpc.Subscribe(ctx, "connection.watch", map[string]any{"counters": false}, nil)
+	sub, _, err := rpc.SubscribeWithSnapshot(ctx, "connection.watch", map[string]any{
+		"counters": true,
+	}, e.applyConnectionsSnapshot, func(events []json.RawMessage, dropped uint64, resync bool) {
+		e.handleConnectionsEvents(rpc, events, dropped, resync)
+	})
 	if err != nil {
 		return
 	}
-	sub.Close()
-	var snapshot concordConnectionSnapshot
-	if len(snap) > 0 && json.Unmarshal(snap, &snapshot) == nil {
-		e.connMu.Lock()
-		e.connections = make(map[uint64]concordConnectionInfo, len(snapshot.Connections))
-		for _, conn := range snapshot.Connections {
-			e.connections[conn.ID] = conn
-		}
-		e.connMu.Unlock()
+	e.mu.Lock()
+	if e.rpc != rpc {
+		e.mu.Unlock()
+		sub.Close()
+		return
+	}
+	oldSub := e.connSub
+	e.connSub = sub
+	e.mu.Unlock()
+	if oldSub != nil {
+		oldSub.Close()
 	}
 }
 
@@ -841,21 +876,103 @@ func (e *concordEngine) ApplyConfig(
 		tunMap["enable"] = false
 	}
 
+	// Adapt local external-transport SOCKS5 proxies that require FlClashM's
+	// authenticated UDP token (`flclashm-udp-token`) via an in-process loopback
+	// bridge so Concord's standard RFC 1928/1929 SOCKS5 outbound works end-to-end.
+	var newBridges []*udpTokenBridge
+	closeNewBridges := func() {
+		for _, b := range newBridges {
+			b.Close()
+		}
+	}
+	if rawProxies, ok := staged["proxies"].([]any); ok {
+		for _, item := range rawProxies {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			useToken, _ := m["flclashm-udp-token"].(bool)
+			if !useToken {
+				continue
+			}
+			host, _ := m["server"].(string)
+			user, _ := m["username"].(string)
+			pass, _ := m["password"].(string)
+			port := 0
+			switch v := m["port"].(type) {
+			case int:
+				port = v
+			case int64:
+				port = int(v)
+			case float64:
+				port = int(v)
+			case json.Number:
+				n, _ := v.Int64()
+				port = int(n)
+			}
+			bridge, bridgeErr := startUDPTokenBridge(host, port, user, pass)
+			if bridgeErr != nil {
+				closeNewBridges()
+				return fmt.Errorf("start udp token bridge: %w", bridgeErr)
+			}
+			newBridges = append(newBridges, bridge)
+			m["port"] = bridge.Port()
+			delete(m, "flclashm-udp-token")
+		}
+	}
+
+	// Stage a private authenticated loopback SOCKS5 listener inside Concord so
+	// internal tunnel HTTP requests and probes still traverse Concord rules even
+	// in VPN-only mode when user mixed-port and socks-port are both 0.
+	internalPort := allocateLoopbackPort()
+	if internalPort > 0 {
+		e.mu.RLock()
+		credUser, credPass := e.hostCredUser, e.hostCredPass
+		e.mu.RUnlock()
+		var listeners []any
+		if existing, ok := staged["listeners"].([]any); ok {
+			for _, item := range existing {
+				if m, ok := item.(map[string]any); ok && m["name"] == "__flclashm_internal_socks" {
+					continue
+				}
+				listeners = append(listeners, item)
+			}
+		}
+		listeners = append(listeners, map[string]any{
+			"name":   "__flclashm_internal_socks",
+			"type":   "socks",
+			"listen": "127.0.0.1",
+			"port":   internalPort,
+			"udp":    false,
+			"users": []map[string]any{
+				{
+					"username": credUser,
+					"password": credPass,
+				},
+			},
+		})
+		staged["listeners"] = listeners
+	}
+
 	yamlBytes, err := yaml.Marshal(staged)
 	if err != nil {
+		closeNewBridges()
 		return fmt.Errorf("marshal concord config: %w", err)
 	}
 	cfgDir := filepath.Join(home, "backend")
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		closeNewBridges()
 		return err
 	}
 	cfgPath := filepath.Join(cfgDir, "concord-runtime.yaml")
 	tmpPath := cfgPath + ".tmp"
 	if err := os.WriteFile(tmpPath, yamlBytes, 0o600); err != nil {
+		closeNewBridges()
 		return err
 	}
 	if err := os.Rename(tmpPath, cfgPath); err != nil {
 		_ = os.Remove(tmpPath)
+		closeNewBridges()
 		return err
 	}
 
@@ -877,7 +994,32 @@ func (e *concordEngine) ApplyConfig(
 			},
 		},
 	}
-	return rpc.Call(ctx, "config.apply", params, nil)
+	if err := rpc.Call(ctx, "config.apply", params, nil); err != nil {
+		closeNewBridges()
+		return err
+	}
+	e.mu.Lock()
+	oldBridges := e.udpBridges
+	e.udpBridges = newBridges
+	e.mu.Unlock()
+	for _, b := range oldBridges {
+		b.Close()
+	}
+	e.internalSocksPort.Store(int32(internalPort))
+	return nil
+}
+
+func allocateLoopbackPort() int {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0
+	}
+	return addr.Port
 }
 
 func (e *concordEngine) PatchConfig(ctx context.Context, patch map[string]any) error {
@@ -1326,17 +1468,70 @@ func (e *concordEngine) ActiveConnectionsForProxy(name string) int {
 }
 
 // DialTunnelTCP opens a TCP connection through Concord's loopback SOCKS5/mixed
-// listener using the engine's private hostCredential. Falls back to direct dial
-// when no loopback listener is bound.
+// listener (or private internal loopback SOCKS5 listener in VPN-only mode) using
+// the engine's private hostCredential. When Concord is connected, it refuses to
+// silently fall back to a direct host dial if no loopback listener is active.
 func (e *concordEngine) DialTunnelTCP(ctx context.Context, address string) (net.Conn, error) {
-	port := localInboundSocksPort()
-	if port > 0 && e.Connected() {
+	if e.Connected() {
+		port := localInboundSocksPort()
+		if port == 0 {
+			runLock.RLock()
+			running := isRunning
+			runLock.RUnlock()
+			if running {
+				port = int(e.internalSocksPort.Load())
+			}
+		}
+		if port <= 0 {
+			return nil, errors.New("concord loopback tunnel listener is not available")
+		}
 		e.mu.RLock()
 		user, pass := e.hostCredUser, e.hostCredPass
 		e.mu.RUnlock()
 		return dialSOCKS5TCP(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), user, pass, address)
 	}
 	return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+}
+
+// LookupConnectionRoute returns the live Concord route (chains, rule, payload)
+// for a loopback inbound connection identified by its local TCP source port.
+func (e *concordEngine) LookupConnectionRoute(ctx context.Context, localPort uint16) *probeRoute {
+	if localPort == 0 || !e.Connected() {
+		return nil
+	}
+	find := func() *probeRoute {
+		e.connMu.RLock()
+		defer e.connMu.RUnlock()
+		for _, conn := range e.connections {
+			if conn.SourcePort != localPort {
+				continue
+			}
+			if conn.SourceIP != "127.0.0.1" && conn.SourceIP != "::1" && conn.SourceIP != "" {
+				continue
+			}
+			return &probeRoute{
+				chains:      slices.Clone(conn.Chains),
+				rule:        conn.Rule,
+				rulePayload: conn.RulePayload,
+			}
+		}
+		return nil
+	}
+	if route := find(); route != nil {
+		return route
+	}
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(10 * time.Millisecond):
+		}
+		if route := find(); route != nil {
+			return route
+		}
+	}
+	return nil
 }
 
 // buildClashProxiesMap converts Concord's proxy.groups + proxy.states replies into

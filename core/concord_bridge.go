@@ -44,6 +44,13 @@ func activeConcordDriver() concordDriver {
 	return defaultConcordDriver()
 }
 
+func hasConcordDriverOverride() bool {
+	concordDriverMu.RLock()
+	override := concordDriverOverride
+	concordDriverMu.RUnlock()
+	return override != nil
+}
+
 // setConcordDriverForTest installs a custom driver for tests and returns a cleanup func.
 func setConcordDriverForTest(driver concordDriver) func() {
 	concordDriverMu.Lock()

@@ -60,6 +60,7 @@ func (r *controllerResponse) Write(data []byte) (int, error) {
 func closeBackendController() {
 	backendController.mu.Lock()
 	defer backendController.mu.Unlock()
+	closeControllerWebSockets()
 	if backendController.server != nil {
 		_ = backendController.server.Close()
 		backendController.server = nil
@@ -79,6 +80,7 @@ func applyBackendController(ctx context.Context, controller *ControllerConfig) e
 	if backendController.configuration == key {
 		return nil
 	}
+	closeControllerWebSockets()
 	if backendController.server != nil {
 		_ = backendController.server.Close()
 		backendController.server = nil
@@ -234,27 +236,31 @@ func serveControllerEndpoint(w http.ResponseWriter, r *http.Request, cfg *Contro
 
 	case r.Method == http.MethodGet && path == "/configs":
 		runLock.RLock()
-		cfgCopy := currentConfig
+		hasCfg := currentConfig != nil
+		var general GeneralConfig
+		if hasCfg {
+			general = currentConfig.General
+		}
 		runLock.RUnlock()
-		if cfgCopy == nil {
+		if !hasCfg {
 			writeControllerJSON(w, http.StatusOK, map[string]any{"mode": "rule"})
 			return
 		}
 		writeControllerJSON(w, http.StatusOK, map[string]any{
-			"port":              cfgCopy.General.Port,
-			"socks-port":        cfgCopy.General.SocksPort,
-			"redir-port":        cfgCopy.General.RedirPort,
-			"tproxy-port":       cfgCopy.General.TProxyPort,
-			"mixed-port":        cfgCopy.General.MixedPort,
-			"allow-lan":         cfgCopy.General.AllowLan,
-			"bind-address":      cfgCopy.General.BindAddress,
-			"mode":              cfgCopy.General.Mode,
-			"log-level":         cfgCopy.General.LogLevel,
-			"ipv6":              cfgCopy.General.IPv6,
-			"find-process-mode": cfgCopy.General.FindProcessMode,
-			"tcp-concurrent":    cfgCopy.General.TCPConcurrent,
-			"unified-delay":     cfgCopy.General.UnifiedDelay,
-			"interface-name":    cfgCopy.General.Interface,
+			"port":              general.Port,
+			"socks-port":        general.SocksPort,
+			"redir-port":        general.RedirPort,
+			"tproxy-port":       general.TProxyPort,
+			"mixed-port":        general.MixedPort,
+			"allow-lan":         general.AllowLan,
+			"bind-address":      general.BindAddress,
+			"mode":              general.Mode,
+			"log-level":         general.LogLevel,
+			"ipv6":              general.IPv6,
+			"find-process-mode": general.FindProcessMode,
+			"tcp-concurrent":    general.TCPConcurrent,
+			"unified-delay":     general.UnifiedDelay,
+			"interface-name":    general.Interface,
 		})
 		return
 
@@ -321,6 +327,12 @@ func serveControllerEndpoint(w http.ResponseWriter, r *http.Request, cfg *Contro
 		return
 
 	case r.Method == http.MethodGet && path == "/connections":
+		if isWebSocketRequest(r) {
+			serveControllerPeriodicWS(w, r, controllerStreamInterval(r), func() any {
+				return engine.ConnectionsSnapshot()
+			})
+			return
+		}
 		writeControllerJSON(w, http.StatusOK, engine.ConnectionsSnapshot())
 		return
 
@@ -397,6 +409,15 @@ func serveControllerEndpoint(w http.ResponseWriter, r *http.Request, cfg *Contro
 		return
 
 	case r.Method == http.MethodGet && path == "/memory":
+		if isWebSocketRequest(r) {
+			serveControllerPeriodicWS(w, r, time.Second, func() any {
+				return map[string]uint64{
+					"inuse":   currentCoreMemory(),
+					"oslimit": 0,
+				}
+			})
+			return
+		}
 		writeControllerJSON(w, http.StatusOK, map[string]uint64{
 			"inuse":   currentCoreMemory(),
 			"oslimit": 0,
@@ -404,11 +425,25 @@ func serveControllerEndpoint(w http.ResponseWriter, r *http.Request, cfg *Contro
 		return
 
 	case r.Method == http.MethodGet && path == "/traffic":
+		if isWebSocketRequest(r) {
+			serveControllerPeriodicWS(w, r, time.Second, func() any {
+				t := engine.Traffic(false)
+				return map[string]int64{
+					"up":   t.Up,
+					"down": t.Down,
+				}
+			})
+			return
+		}
 		t := engine.Traffic(false)
 		writeControllerJSON(w, http.StatusOK, map[string]int64{
 			"up":   t.Up,
 			"down": t.Down,
 		})
+		return
+
+	case r.Method == http.MethodGet && path == "/logs":
+		serveControllerLogs(w, r)
 		return
 
 	default:
@@ -634,9 +669,14 @@ func (backendEngine) Command(ctx context.Context, command backend.EngineCommand)
 	case "connections.reset":
 		handleResetConnections()
 	case "dns.clear":
-		if engine.Connected() {
-			_ = engine.ClearDNSCache(ctx)
-			_ = engine.ResetNetwork(ctx)
+		if !engine.Connected() {
+			return errConcordUnavailable
+		}
+		if err := engine.ClearDNSCache(ctx); err != nil {
+			return err
+		}
+		if err := engine.ResetNetwork(ctx); err != nil {
+			return err
 		}
 		bumpRouteEpoch()
 	case "traffic.reset":

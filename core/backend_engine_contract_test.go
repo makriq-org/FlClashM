@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 
 	"core/backend"
 	"core/backend/compile"
+	"core/state"
 )
 
 func TestCompiledRulesPreserveRulesKey(t *testing.T) {
@@ -105,11 +107,47 @@ func TestStoppedBackendStagesEngineStartUntilStartCalled(t *testing.T) {
 		t.Fatalf("Start did not call engine.start: %v", driver.recordedCalls())
 	}
 
+	beforeStop := len(driver.recordedCalls())
 	if err := eng.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	calls := driver.recordedCalls()
-	if !slices.Contains(calls, "engine.stop") || !slices.Contains(calls, "connection.close") {
-		t.Fatalf("Stop did not stop engine and close connections: %v", calls)
+	stopCalls := driver.recordedCalls()[beforeStop:]
+	if !slices.Contains(stopCalls, "engine.stop") || !slices.Contains(stopCalls, "connection.close") {
+		t.Fatalf("Stop did not stop engine and close connections: %v", stopCalls)
+	}
+}
+
+func TestCheckBackendIngressRejectsProxyOnlyWithoutPortsEvenWhenConfigTunTrue(t *testing.T) {
+	savedState := *state.CurrentState
+	runLock.Lock()
+	savedCfg := currentConfig
+	runLock.Unlock()
+	t.Cleanup(func() {
+		*state.CurrentState = savedState
+		runLock.Lock()
+		currentConfig = savedCfg
+		runLock.Unlock()
+	})
+
+	*state.CurrentState = state.State{}
+	state.CurrentState.VpnProps.Enable = false
+	runLock.Lock()
+	currentConfig = parseEngineConfig(map[string]any{
+		"mixed-port": 0,
+		"tun":        map[string]any{"enable": true},
+	})
+	err := checkBackendIngress()
+	runLock.Unlock()
+	if !errors.Is(err, backend.ErrNoIngress) {
+		t.Fatalf("checkBackendIngress() = %v, want %v", err, backend.ErrNoIngress)
+	}
+
+	// Enabling a user mixed-port satisfies proxy-only ingress.
+	runLock.Lock()
+	currentConfig.General.MixedPort = 17890
+	err = checkBackendIngress()
+	runLock.Unlock()
+	if err != nil {
+		t.Fatalf("checkBackendIngress() with mixed-port = %v, want nil", err)
 	}
 }

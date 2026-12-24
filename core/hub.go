@@ -70,6 +70,11 @@ func handleStartListener() bool {
 		return true
 	}
 	isRunning = true
+	if currentConfig != nil && runtime.GOOS == "android" {
+		// On Android TUN is driven by VpnService in handleStartTun, not by
+		// desktop-style config tun.enable.
+		currentConfig.General.Tun.Enable = false
+	}
 	if engine.Connected() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := engine.StartEngine(ctx)
@@ -99,17 +104,27 @@ func handleStartListener() bool {
 }
 
 func handleStopListener() bool {
+	return handleStopListenerWithContext(context.Background()) == nil
+}
+
+func handleStopListenerWithContext(ctx context.Context) error {
 	runLock.Lock()
 	defer runLock.Unlock()
 	isRunning = false
 	stopRequestForwarder()
-	if engine.Connected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = engine.StopEngine(ctx)
-		_ = engine.CloseConnections(ctx, nil, true)
-		cancel()
+	if !engine.Connected() {
+		return nil
 	}
-	return true
+	stopCtx, stopCancel := context.WithTimeout(ctx, 10*time.Second)
+	stopErr := engine.StopEngine(stopCtx)
+	stopCancel()
+
+	// Always attempt connection cleanup with a fresh bounded context so a
+	// failed or timed-out engine.stop cannot leave stale connections open.
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	closeErr := engine.CloseConnections(closeCtx, nil, true)
+	closeCancel()
+	return errors.Join(stopErr, closeErr)
 }
 
 func handleGetIsInit() bool {
@@ -709,13 +724,15 @@ func handleHealthCheck(groupName string, fn func(value string)) {
 			fn("")
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		groups, err := engine.ProxyGroups(ctx)
+		lookupCtx, lookupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		groups, err := engine.ProxyGroups(lookupCtx)
+		lookupCancel()
 		if err != nil || groups == nil {
 			fn("")
 			return
 		}
+		const maxConcurrentChecks = 8
+		sem := make(chan struct{}, maxConcurrentChecks)
 		for _, grp := range groups.Groups {
 			if groupName != "" && grp.Name != groupName {
 				continue
@@ -733,15 +750,30 @@ func handleHealthCheck(groupName string, fn func(value string)) {
 					Data: &Delay{Url: testURL, Name: member, Value: 0},
 				})
 			}
+			var wg sync.WaitGroup
 			for _, member := range grp.All {
-				res, err := engine.DelayTest(ctx, member, testURL, 10000, grp.ExpectedStatus)
-				if err == nil && res != nil {
+				sem <- struct{}{}
+				wg.Add(1)
+				go func(member, url, expected string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					memberCtx, memberCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer memberCancel()
+					res, err := engine.DelayTest(memberCtx, member, url, 10000, expected)
+					if err == nil && res != nil {
+						sendMessage(Message{
+							Type: DelayMessage,
+							Data: &Delay{Url: res.URL, Name: res.Name, Value: res.Value},
+						})
+						return
+					}
 					sendMessage(Message{
 						Type: DelayMessage,
-						Data: &Delay{Url: res.URL, Name: res.Name, Value: res.Value},
+						Data: &Delay{Url: url, Name: member, Value: -1},
 					})
-				}
+				}(member, testURL, grp.ExpectedStatus)
 			}
+			wg.Wait()
 		}
 		fn("")
 	}()
@@ -777,7 +809,9 @@ func handleUpdateConfig(bytes []byte) string {
 	if err := json.Unmarshal(bytes, &params); err != nil {
 		return err.Error()
 	}
-	updateConfig(&params)
+	if err := updateConfig(&params); err != nil {
+		return err.Error()
+	}
 	return ""
 }
 

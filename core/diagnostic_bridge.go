@@ -242,7 +242,12 @@ func diagnosticAction(action *Action) (any, error, bool) {
 			concordInputs = append(concordInputs, mapping)
 		}
 		if len(concordInputs) > 0 && engine.Connected() {
-			if issues, err := engine.ValidateProxies(ctx, concordInputs); err == nil {
+			issues, err := engine.ValidateProxies(ctx, concordInputs)
+			if err != nil {
+				for _, origIdx := range concordIndices {
+					results[origIdx] = err.Error()
+				}
+			} else {
 				for idx, msg := range issues {
 					if idx < len(concordIndices) {
 						results[concordIndices[idx]] = msg
@@ -250,10 +255,8 @@ func diagnosticAction(action *Action) (any, error, bool) {
 				}
 			}
 		} else if len(concordInputs) > 0 {
-			for idx, mapping := range concordInputs {
-				if err := validateProxyBasic(mapping); err != nil {
-					results[concordIndices[idx]] = err.Error()
-				}
+			for _, origIdx := range concordIndices {
+				results[origIdx] = errConcordUnavailable.Error()
 			}
 		}
 		return results, nil, true
@@ -262,13 +265,10 @@ func diagnosticAction(action *Action) (any, error, bool) {
 	case "getMemoryStats":
 		return diagnosticMemory(), nil, true
 	case "getProxiesData":
-		runLock.RLock()
-		rawCopy := currentRuntimeRawConfig
-		runLock.RUnlock()
-		proxies := proxiesWithDescriptions()
 		names := []string{}
 		seen := map[string]bool{}
-		if groups, ok := rawCopy["proxy-groups"].([]any); ok {
+		runLock.RLock()
+		if groups, ok := currentRuntimeRawConfig["proxy-groups"].([]any); ok {
 			for _, value := range groups {
 				if group, ok := value.(map[string]any); ok {
 					if name, ok := group["name"].(string); ok {
@@ -278,6 +278,8 @@ func diagnosticAction(action *Action) (any, error, bool) {
 				}
 			}
 		}
+		runLock.RUnlock()
+		proxies := proxiesWithDescriptions()
 		remaining := []string{}
 		for name, rawItem := range proxies {
 			item, ok := rawItem.(map[string]any)
@@ -293,18 +295,6 @@ func diagnosticAction(action *Action) (any, error, bool) {
 		return ProxiesData{Proxies: proxies, All: names}, nil, true
 	}
 	return nil, nil, false
-}
-
-func validateProxyBasic(mapping map[string]any) error {
-	name, _ := mapping["name"].(string)
-	kind, _ := mapping["type"].(string)
-	if strings.TrimSpace(name) == "" {
-		return errors.New("proxy name is required")
-	}
-	if strings.TrimSpace(kind) == "" {
-		return errors.New("proxy type is required")
-	}
-	return nil
 }
 
 func diagnosticMemory() MemoryStats {

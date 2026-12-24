@@ -63,12 +63,17 @@ func (d *probeDialer) dial(ctx context.Context, _ string, address string) (net.C
 		d.setRoute(&probeRoute{chains: []string{"DIRECT"}})
 		return conn, nil
 	}
+	if d.proxyName != "" {
+		return nil, fmt.Errorf("pinned probe through proxy %q is not supported by concord", d.proxyName)
+	}
 	conn, err := engine.DialTunnelTCP(ctx, address)
 	if err != nil {
 		return nil, err
 	}
-	if d.proxyName != "" {
-		d.setRoute(&probeRoute{chains: []string{d.proxyName}})
+	if tcpAddr, ok := conn.LocalAddr().(*net.TCPAddr); ok && engine.Connected() {
+		if route := engine.LookupConnectionRoute(ctx, uint16(tcpAddr.Port)); route != nil {
+			d.setRoute(route)
+		}
 	}
 	return conn, nil
 }

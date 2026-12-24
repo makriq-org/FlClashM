@@ -40,6 +40,19 @@ func TestDumpRulesTextAndMrsRoundTrip(t *testing.T) {
 			t.Fatalf("MRS round trip %s: %s %v", info.Behavior, text, err)
 		}
 	}
+
+	// IPv4-mapped IPv6 CIDR must adjust prefix length by 96 after Unmap.
+	_, mappedMrs, err := CompileRules([]byte("::ffff:192.0.2.0/120\n"), false)
+	if err != nil {
+		t.Fatalf("compile mapped IPv6 CIDR: %v", err)
+	}
+	mappedText, err := DumpRules(mappedMrs)
+	if err != nil {
+		t.Fatalf("dump mapped IPv6 CIDR: %v", err)
+	}
+	if strings.TrimSpace(string(mappedText)) != "192.0.2.0/24" {
+		t.Fatalf("mapped IPv6 CIDR dumped as %q, want 192.0.2.0/24", strings.TrimSpace(string(mappedText)))
+	}
 }
 
 func TestDumpRulesRejectsInvalidAndMaliciousCompressedData(t *testing.T) {

@@ -92,7 +92,13 @@ func isolationOptions(capability string) *state.AppIsolationOptions {
 		options.Status = "limited"
 		options.Detail = "owner lookup uses /proc/net on this Android version"
 	default:
-		options.Status = "applied"
+		// Concord currently exposes process-owner lookup callbacks for routing
+		// rules, while per-flow Android app-isolation enforcement hooks are
+		// pending in the Concord host policy API. Report unavailable (which
+		// displays Detail in the UI warning) rather than claiming applied or
+		// reusing procfs's limited message.
+		options.Status = "unavailable"
+		options.Detail = "app isolation enforcement is pending Concord host policy hook"
 	}
 	return options
 }

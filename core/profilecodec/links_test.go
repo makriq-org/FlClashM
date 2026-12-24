@@ -312,3 +312,70 @@ func TestDecodeShareLinksAnswersEveryLine(t *testing.T) {
 		t.Errorf("names = %v, %v", results[0][0]["name"], results[2][0]["name"])
 	}
 }
+
+func TestDecodeShareLinksEdgeCases(t *testing.T) {
+	// Duplicate names use "-01" suffix and avoid colliding with existing suffixed names.
+	dupSub := strings.Join([]string{
+		"trojan://pw@a.example:443#A",
+		"trojan://pw@b.example:443#A",
+		"trojan://pw@c.example:443#A-01",
+		"trojan://pw@d.example:443#A",
+	}, "\n")
+	proxies, err := decodeV2RaySubscription([]byte(dupSub))
+	if err != nil || len(proxies) != 4 {
+		t.Fatalf("duplicate names decoded as %v, %v", proxies, err)
+	}
+	seen := map[string]bool{}
+	for _, p := range proxies {
+		name, _ := p["name"].(string)
+		if seen[name] {
+			t.Fatalf("duplicate proxy name %q in %v", name, proxies)
+		}
+		seen[name] = true
+	}
+	if proxies[1]["name"] != "A-01" {
+		t.Errorf("second duplicate name = %v, want A-01", proxies[1]["name"])
+	}
+
+	// XHTTP extra JSON preserves headers and options.
+	xhttpLink := "vless://u@x.example:443?type=xhttp&path=%2Fp&extra=%7B%22headers%22%3A%7B%22X-Test%22%3A%22v%22%7D%2C%22noGRPCHeader%22%3Atrue%7D#xh"
+	xhttpProxies, err := decodeV2RaySubscription([]byte(xhttpLink))
+	if err != nil || len(xhttpProxies) != 1 {
+		t.Fatalf("xhttp decoded as %v, %v", xhttpProxies, err)
+	}
+	if got := fmt.Sprint(lookupField(xhttpProxies[0], "xhttp-opts.headers.X-Test")); got != "v" {
+		t.Errorf("xhttp-opts.headers.X-Test = %q, want v", got)
+	}
+	if got := fmt.Sprint(lookupField(xhttpProxies[0], "xhttp-opts.no-grpc-header")); got != "true" {
+		t.Errorf("xhttp-opts.no-grpc-header = %q, want true", got)
+	}
+
+	// Base64-encoded VLESS host preserves User, query, and fragment.
+	b64HostLink := "vless://u@ZXhhbXBsZS5jb206NDQz?security=tls&type=ws#node"
+	b64Proxies, err := decodeV2RaySubscription([]byte(b64HostLink))
+	if err != nil || len(b64Proxies) != 1 {
+		t.Fatalf("b64 host decoded as %v, %v", b64Proxies, err)
+	}
+	for path, want := range map[string]string{
+		"name":    "node",
+		"uuid":    "u",
+		"server":  "example.com",
+		"port":    "443",
+		"tls":     "true",
+		"network": "ws",
+	} {
+		if got := fmt.Sprint(lookupField(b64Proxies[0], path)); got != want {
+			t.Errorf("%s = %q, want %q", path, got, want)
+		}
+	}
+
+	// Hysteria2+Realm URL-decodes token.
+	realmLink := "hysteria2+realm://a%2Fb@realm.example/room?auth=p#r"
+	realmProxies, err := decodeV2RaySubscription([]byte(realmLink))
+	if err != nil || len(realmProxies) != 1 {
+		t.Fatalf("realm decoded as %v, %v", realmProxies, err)
+	}
+	if got := fmt.Sprint(lookupField(realmProxies[0], "realm-opts.token")); got != "a/b" {
+		t.Errorf("realm-opts.token = %q, want a/b", got)
+	}
+}

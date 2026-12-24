@@ -132,8 +132,15 @@ func decodeBase64URL(s string) ([]byte, bool) {
 
 func uniqueProxyName(names map[string]int, name string) string {
 	if count, exists := names[name]; exists {
-		names[name] = count + 1
-		return fmt.Sprintf("%s %02d", name, count+1)
+		for {
+			count++
+			candidate := fmt.Sprintf("%s-%02d", name, count)
+			if _, taken := names[candidate]; !taken {
+				names[name] = count
+				names[candidate] = 0
+				return candidate
+			}
+		}
 	}
 	names[name] = 0
 	return name
@@ -425,9 +432,52 @@ func decodeVShareLink(names map[string]int, u *url.URL, scheme string) (map[stri
 		for _, key := range []string{"path", "host", "mode"} {
 			setNonEmpty(opts, key, q.Get(key))
 		}
+		if extra := strings.TrimSpace(q.Get("extra")); extra != "" {
+			parseXHTTPExtra(opts, extra)
+		}
 		proxy["xhttp-opts"] = opts
 	}
 	return proxy, nil
+}
+
+func parseXHTTPExtra(opts map[string]any, raw string) {
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
+		return
+	}
+	if headers, ok := parsed["headers"].(map[string]any); ok && len(headers) > 0 {
+		cleanHeaders := make(map[string]any, len(headers))
+		for k, v := range headers {
+			if k != "" && v != nil {
+				cleanHeaders[k] = fmt.Sprint(v)
+			}
+		}
+		if len(cleanHeaders) > 0 {
+			opts["headers"] = cleanHeaders
+		}
+	}
+	keyMap := map[string]string{
+		"noGRPCHeader":             "no-grpc-header",
+		"xPaddingBytes":            "x-padding-bytes",
+		"scMaxEachPostBytes":       "sc-max-each-post-bytes",
+		"scMinPostsIntervalMs":     "sc-min-posts-interval-ms",
+		"scMaxBufferedPosts":       "sc-max-buffered-posts",
+		"scStreamUpServerSecs":     "sc-stream-up-server-secs",
+		"xmux":                     "xmux",
+		"downloadSettings":         "download-settings",
+		"no-grpc-header":           "no-grpc-header",
+		"x-padding-bytes":          "x-padding-bytes",
+		"sc-max-each-post-bytes":   "sc-max-each-post-bytes",
+		"sc-min-posts-interval-ms": "sc-min-posts-interval-ms",
+		"sc-max-buffered-posts":    "sc-max-buffered-posts",
+		"sc-stream-up-server-secs": "sc-stream-up-server-secs",
+		"download-settings":        "download-settings",
+	}
+	for src, dst := range keyMap {
+		if val, ok := parsed[src]; ok && val != nil {
+			opts[dst] = val
+		}
+	}
 }
 
 func decodeVless(scheme, line string, names map[string]int, out *[]map[string]any) {
@@ -436,8 +486,8 @@ func decodeVless(scheme, line string, names map[string]int, out *[]map[string]an
 		return
 	}
 	if decoded, ok := decodeBase64Any(u.Hostname()); ok && u.Port() == "" {
-		if reparsed, err := url.Parse(scheme + "://" + string(decoded)); err == nil {
-			u = reparsed
+		if reparsed, err := url.Parse(scheme + "://" + string(decoded)); err == nil && reparsed.Host != "" {
+			u.Host = reparsed.Host
 		}
 	}
 	proxy, err := decodeVShareLink(names, u, scheme)
@@ -693,6 +743,9 @@ func decodeHysteria2(scheme, line string, names map[string]int, out *[]map[strin
 		token := ""
 		if u.User != nil {
 			token = u.User.String()
+			if unescaped, err := url.PathUnescape(token); err == nil {
+				token = unescaped
+			}
 		}
 		host := u.Host
 		opts := map[string]any{

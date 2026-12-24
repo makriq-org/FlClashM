@@ -24,19 +24,24 @@ func clearBackendCache(ctx context.Context, raw json.RawMessage) error {
 		return err
 	}
 	if engine.Connected() {
-		_ = engine.ClearDNSCache(ctx)
+		if err := engine.ClearDNSCache(ctx); err != nil {
+			return err
+		}
 	}
 	home := engine.HomeDir()
 	if home == "" {
 		return nil
 	}
 	cachePath := filepath.Join(home, "cache.db")
-	if _, err := os.Stat(cachePath); errors.Is(err, os.ErrNotExist) {
-		return nil
+	if _, err := os.Stat(cachePath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	db, err := bbolt.Open(cachePath, 0o600, &bbolt.Options{Timeout: time.Second})
 	if err != nil {
-		return nil
+		return err
 	}
 	defer db.Close()
 	return clearTransientCache(db)

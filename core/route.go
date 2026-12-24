@@ -10,14 +10,14 @@ import (
 const routePollInterval = time.Second
 
 type routeTracker struct {
-	mu              sync.Mutex
-	epoch           uint64
-	picksVersion    uint64
-	picks           map[string]string
-	providerStamps  map[string]int64
-	watched         bool
-	watchSeq        uint64
-	stopPoll        context.CancelFunc
+	mu             sync.Mutex
+	epoch          uint64
+	picksVersion   uint64
+	picks          map[string]string
+	providerStamps map[string]int64
+	watched        bool
+	watchSeq       uint64
+	stopPoll       context.CancelFunc
 }
 
 var (
@@ -84,14 +84,15 @@ func routeStamp() (epoch, picksVersion uint64) {
 	return currentRoute.epoch, currentRoute.picksVersion
 }
 
-func readPicks() (map[string]string, map[string]int64) {
-	picks := map[string]string{}
-	stamps := map[string]int64{}
+func readPicks() (picks map[string]string, picksOK bool, stamps map[string]int64, stampsOK bool) {
+	picks = map[string]string{}
+	stamps = map[string]int64{}
 
 	if engine.Connected() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		groups, err := engine.ProxyGroups(ctx)
 		if err == nil && groups != nil {
+			picksOK = true
 			for _, g := range groups.Groups {
 				if g.Now != "" {
 					picks[g.Name] = g.Now
@@ -100,6 +101,7 @@ func readPicks() (map[string]string, map[string]int64) {
 		}
 		providers, err := engine.Providers(ctx)
 		if err == nil {
+			stampsOK = true
 			for _, p := range providers {
 				var ts int64
 				if p.UpdatedAt != nil {
@@ -109,7 +111,7 @@ func readPicks() (map[string]string, map[string]int64) {
 			}
 		}
 		cancel()
-		return picks, stamps
+		return picks, picksOK, stamps, stampsOK
 	}
 
 	// Fallback for unit tests using testProxies without libconcord.so.
@@ -120,23 +122,25 @@ func readPicks() (map[string]string, map[string]int64) {
 		}
 	}
 	testProxiesMu.RUnlock()
-	return picks, stamps
+	return picks, true, stamps, true
 }
 
 // A provider that swapped its list is a structural change. The caller holds selectMu.
 func refreshRouteLocked(structural bool) {
-	picks, stamps := readPicks()
+	picks, picksOK, stamps, stampsOK := readPicks()
 
 	currentRoute.mu.Lock()
-	if currentRoute.providerStamps != nil && !maps.Equal(stamps, currentRoute.providerStamps) {
-		structural = true
+	if stampsOK {
+		if currentRoute.providerStamps != nil && !maps.Equal(stamps, currentRoute.providerStamps) {
+			structural = true
+		}
+		currentRoute.providerStamps = stamps
 	}
-	currentRoute.providerStamps = stamps
 	if structural {
 		currentRoute.epoch++
 	}
 	changed := structural
-	if !maps.Equal(picks, currentRoute.picks) {
+	if picksOK && !maps.Equal(picks, currentRoute.picks) {
 		currentRoute.picks = picks
 		currentRoute.picksVersion++
 		changed = true

@@ -309,11 +309,19 @@ func buildIPRanges(cidrs []string) ([]ipRange16, error) {
 			p = netip.PrefixFrom(addr, addr.BitLen())
 		}
 		p = p.Masked()
+		bits := p.Bits()
+		is4In6 := p.Addr().Is4In6()
 		addr := p.Addr().Unmap()
 		if addr.Is4() {
+			if is4In6 {
+				bits -= 96
+			}
+			if bits < 0 || bits > 32 {
+				return nil, errRuleSetEmpty
+			}
 			b := addr.As4()
 			from := binary.BigEndian.Uint32(b[:])
-			hostBits := uint(32 - p.Bits())
+			hostBits := uint(32 - bits)
 			var mask uint32
 			if hostBits == 32 {
 				mask = ^uint32(0)

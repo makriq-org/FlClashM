@@ -359,20 +359,19 @@ func validateIsolatedFile(home, path string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if !engine.Connected() {
-		_ = engine.Init(ctx, home, int(version.Load()))
-	}
-	if engine.Connected() {
-		issues, err := engine.ValidateConfigFile(ctx, name)
-		if err != nil {
+		if err := engine.Init(ctx, home, int(version.Load())); err != nil {
 			return err.Error()
 		}
-		if len(issues) > 0 {
-			return strings.Join(issues, "; ")
-		}
-		return ""
 	}
-	if _, err := parseYAMLConfigBytes(raw); err != nil {
+	if !engine.Connected() {
+		return errConcordUnavailable.Error()
+	}
+	issues, err := engine.ValidateConfigFile(ctx, name)
+	if err != nil {
 		return err.Error()
+	}
+	if len(issues) > 0 {
+		return strings.Join(issues, "; ")
 	}
 	return ""
 }
@@ -424,7 +423,9 @@ func (backendEngine) ApplyLiveSettings(ctx context.Context, _, next *backend.Run
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	updateConfig(&params)
+	if err := updateConfigWithContext(ctx, &params); err != nil {
+		return err
+	}
 	runLock.Lock()
 	defer runLock.Unlock()
 	if currentConfig == nil {
@@ -519,7 +520,9 @@ func (backendEngine) ApplySelection(ctx context.Context, old, next *backend.Runt
 			if _, exists := payload.Selected[group]; exists {
 				continue
 			}
-			_ = engine.SelectProxy(ctx, group, "")
+			if err := engine.SelectProxy(ctx, group, ""); err != nil {
+				return err
+			}
 		}
 	}
 	handleSetState(string(payload.State))
@@ -537,7 +540,9 @@ func (backendEngine) Start(ctx context.Context) error {
 	return nil
 }
 
-func (backendEngine) Stop(context.Context) error { handleStopListener(); return nil }
+func (backendEngine) Stop(ctx context.Context) error {
+	return handleStopListenerWithContext(ctx)
+}
 
 func (backendEngine) Observe(context.Context) (backend.Observation, error) {
 	runLock.RLock()
@@ -592,10 +597,13 @@ func checkBackendIngress() error {
 		return nil
 	}
 	g := currentConfig.General
+	// Android TUN is always owned by VpnService (state.CurrentState.VpnProps.Enable);
+	// desktop-style config tun.enable is stripped before applying to Concord and does
+	// not constitute an active proxy-only ingress.
 	if g.Port != 0 || g.MixedPort != 0 || g.SocksPort != 0 ||
 		g.RedirPort != 0 || g.TProxyPort != 0 ||
 		g.ShadowSocksConfig != "" || g.VmessConfig != "" ||
-		g.Tun.Enable || g.TuicServerEnable ||
+		g.TuicServerEnable ||
 		len(currentConfig.Listeners) != 0 || len(currentConfig.Tunnels) != 0 {
 		return nil
 	}
@@ -927,6 +935,11 @@ func (backendEngine) Forget(ctx context.Context) error {
 	empty["secret"] = ""
 	if err := setupConfigWithContext(ctx, &SetupParams{Config: empty}, false); err != nil {
 		return err
+	}
+	if home := engine.HomeDir(); home != "" {
+		stagedPath := filepath.Join(home, "backend", "concord-runtime.yaml")
+		_ = os.Remove(stagedPath)
+		_ = os.Remove(stagedPath + ".tmp")
 	}
 	handleResetConnections()
 	handleResetTraffic()

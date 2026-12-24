@@ -46,8 +46,9 @@ func (s *concordSubscription) Close() {
 }
 
 type concordPending struct {
-	ch      chan concordRawReply
-	onSub   concordStreamHandler
+	ch         chan concordRawReply
+	onSub      concordStreamHandler
+	onSnapshot func(json.RawMessage)
 }
 
 type concordRawReply struct {
@@ -210,14 +211,20 @@ func (c *concordRPC) dispatchFrame(frame []byte) {
 		entry.ch <- concordRawReply{err: env.Error}
 		return
 	}
-	if entry.onSub != nil {
+	if entry.onSub != nil || entry.onSnapshot != nil {
 		var subEnv struct {
-			Sub uint64 `json:"sub"`
+			Sub      uint64          `json:"sub"`
+			Snapshot json.RawMessage `json:"snapshot"`
 		}
-		if json.Unmarshal(env.Result, &subEnv) == nil && subEnv.Sub != 0 {
-			c.subsMu.Lock()
-			c.subs[subEnv.Sub] = entry.onSub
-			c.subsMu.Unlock()
+		if json.Unmarshal(env.Result, &subEnv) == nil {
+			if entry.onSnapshot != nil && len(subEnv.Snapshot) > 0 {
+				entry.onSnapshot(subEnv.Snapshot)
+			}
+			if entry.onSub != nil && subEnv.Sub != 0 {
+				c.subsMu.Lock()
+				c.subs[subEnv.Sub] = entry.onSub
+				c.subsMu.Unlock()
+			}
 		}
 	}
 	entry.ch <- concordRawReply{result: env.Result}
@@ -259,7 +266,7 @@ func (c *concordRPC) unsubscribe(reqID, subID uint64) {
 }
 
 func (c *concordRPC) Call(ctx context.Context, method string, params any, out any) error {
-	raw, _, err := c.callRaw(ctx, method, params, nil)
+	raw, _, err := c.callRaw(ctx, method, params, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -271,7 +278,13 @@ func (c *concordRPC) Call(ctx context.Context, method string, params any, out an
 	return nil
 }
 
-func (c *concordRPC) callRaw(ctx context.Context, method string, params any, onSub concordStreamHandler) (json.RawMessage, uint64, error) {
+func (c *concordRPC) callRaw(
+	ctx context.Context,
+	method string,
+	params any,
+	onSnapshot func(json.RawMessage),
+	onSub concordStreamHandler,
+) (json.RawMessage, uint64, error) {
 	if c == nil || c.closed.Load() {
 		return nil, 0, errors.New("concord rpc is closed")
 	}
@@ -297,7 +310,7 @@ func (c *concordRPC) callRaw(ctx context.Context, method string, params any, onS
 		c.pendingMu.Unlock()
 		return nil, 0, errors.New("concord rpc is closed")
 	}
-	c.pending[id] = concordPending{ch: replyCh, onSub: onSub}
+	c.pending[id] = concordPending{ch: replyCh, onSub: onSub, onSnapshot: onSnapshot}
 	c.pendingMu.Unlock()
 
 	if err := c.session.Send(wire); err != nil {
@@ -327,7 +340,17 @@ func (c *concordRPC) Subscribe(
 	params any,
 	handler concordStreamHandler,
 ) (*concordSubscription, json.RawMessage, error) {
-	raw, reqID, err := c.callRaw(ctx, method, params, handler)
+	return c.SubscribeWithSnapshot(ctx, method, params, nil, handler)
+}
+
+func (c *concordRPC) SubscribeWithSnapshot(
+	ctx context.Context,
+	method string,
+	params any,
+	onSnapshot func(json.RawMessage),
+	handler concordStreamHandler,
+) (*concordSubscription, json.RawMessage, error) {
+	raw, reqID, err := c.callRaw(ctx, method, params, onSnapshot, handler)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -144,53 +145,66 @@ func handleServiceCheck(params *ServiceCheckParams) []ServiceCheckItem {
 	useConcord := engine.Connected() && params.ProxyName != "" && lookupTestProxy(params.ProxyName) == nil
 
 	var concordIndices []int
-	var concordNames []string
 	var goIndices []int
 	for i, checker := range wanted {
 		if useConcord && concordNativeServices[checker.name] {
 			concordIndices = append(concordIndices, i)
-			concordNames = append(concordNames, checker.name)
 		} else {
 			goIndices = append(goIndices, i)
 		}
 	}
 
 	var running sync.WaitGroup
-	if len(concordNames) > 0 {
+	for _, idx := range concordIndices {
+		name := wanted[idx].name
+		granted := serviceCheckSlots.acquire(contexts[idx])
 		running.Add(1)
-		go func() {
+		go func(index int, serviceName string, granted bool) {
 			defer running.Done()
-			concordItems, err := engine.ProbeServices(ctx, params.ProxyName, concordNames, uint64(timeout.Milliseconds()))
-			byName := make(map[string]concordServiceItem, len(concordItems))
+			if granted {
+				defer serviceCheckSlots.release()
+			}
+			serviceCtx := contexts[index]
+			if serviceCtx.Err() != nil {
+				items[index] = ServiceCheckItem{
+					Name:         serviceName,
+					Status:       serviceFailed,
+					CheckedAt:    time.Now().UnixMilli(),
+					CoreEpoch:    epoch,
+					PicksVersion: picksVersion,
+				}
+				return
+			}
+			concordItems, err := engine.ProbeServices(serviceCtx, params.ProxyName, []string{serviceName}, uint64(timeout.Milliseconds()))
 			if err == nil {
 				for _, ci := range concordItems {
-					byName[ci.Name] = ci
-				}
-			}
-			for _, idx := range concordIndices {
-				name := wanted[idx].name
-				if ci, ok := byName[name]; ok {
-					items[idx] = ServiceCheckItem{
-						Name:         ci.Name,
-						Status:       ci.Status,
-						Region:       ci.Region,
-						Delay:        ci.Delay,
-						Chains:       ci.Chains,
-						CheckedAt:    ci.CheckedAt,
-						CoreEpoch:    epoch,
-						PicksVersion: picksVersion,
-					}
-				} else {
-					items[idx] = ServiceCheckItem{
-						Name:         name,
-						Status:       serviceFailed,
-						CheckedAt:    time.Now().UnixMilli(),
-						CoreEpoch:    epoch,
-						PicksVersion: picksVersion,
+					if ci.Name == serviceName {
+						items[index] = ServiceCheckItem{
+							Name:         ci.Name,
+							Status:       ci.Status,
+							Region:       ci.Region,
+							Delay:        ci.Delay,
+							Chains:       ci.Chains,
+							CheckedAt:    ci.CheckedAt,
+							CoreEpoch:    epoch,
+							PicksVersion: picksVersion,
+						}
+						return
 					}
 				}
 			}
-		}()
+			status := serviceFailed
+			if errors.Is(err, context.DeadlineExceeded) {
+				status = serviceTimeout
+			}
+			items[index] = ServiceCheckItem{
+				Name:         serviceName,
+				Status:       status,
+				CheckedAt:    time.Now().UnixMilli(),
+				CoreEpoch:    epoch,
+				PicksVersion: picksVersion,
+			}
+		}(idx, name, granted)
 	}
 
 	for _, index := range goIndices {

@@ -57,12 +57,36 @@ type coreLogEvent struct {
 	Payload  string `json:"Payload"`
 }
 
+type coreLogStreamRecord struct {
+	Level   coreLogLevel
+	Payload string
+}
+
 var (
 	currentLogLevel atomic.Int32
 	logDispatchMu   sync.RWMutex
+	logNextSubID    uint64
+	logSubscribers  = map[uint64]chan coreLogStreamRecord{}
 	logEmitToUI     atomic.Bool
 	logEmitStderr   atomic.Bool
 )
+
+func subscribeCoreLogs(bufSize int) (<-chan coreLogStreamRecord, func()) {
+	if bufSize <= 0 {
+		bufSize = 64
+	}
+	ch := make(chan coreLogStreamRecord, bufSize)
+	logDispatchMu.Lock()
+	logNextSubID++
+	id := logNextSubID
+	logSubscribers[id] = ch
+	logDispatchMu.Unlock()
+	return ch, func() {
+		logDispatchMu.Lock()
+		delete(logSubscribers, id)
+		logDispatchMu.Unlock()
+	}
+}
 
 func init() {
 	currentLogLevel.Store(int32(coreLogInfo))
@@ -86,6 +110,14 @@ func emitCoreLog(level coreLogLevel, payload string) {
 			_, _ = fmt.Fprintf(os.Stderr, "[concord][%s] %s\n", level.String(), payload)
 		}
 	}
+	logDispatchMu.RLock()
+	for _, ch := range logSubscribers {
+		select {
+		case ch <- coreLogStreamRecord{Level: level, Payload: payload}:
+		default:
+		}
+	}
+	logDispatchMu.RUnlock()
 	if level < getCoreLogLevel() {
 		return
 	}
