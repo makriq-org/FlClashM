@@ -106,7 +106,6 @@ dependencies = [
  "flclashm-compiler",
  "flclashm-engine",
  "flclashm-platform",
- "serde",
  "serde_json",
  "thiserror",
  "tokio",

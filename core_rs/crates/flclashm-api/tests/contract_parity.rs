@@ -5,10 +5,10 @@ use std::str::FromStr;
 
 use flclashm_api::{
     API_VERSION, ApiError, ApiMethod, ApplicationCommandMethod, BackendEvent, BackendEventKind,
-    Capabilities, ErrorCode, IpQualityResponse, LinkSession, PlatformEvent, PlatformEventKind,
-    ProfileGetResponse, ProviderInspectResponse, QueryMethod, Receipt, RequestEnvelope,
-    ResponseEnvelope, RuntimeCommandMethod, RuntimeObservation, RuntimeSnapshot, RuntimeState,
-    Snapshot, TransportErrorCode,
+    Capabilities, CatalogSnapshot, ErrorCode, IpQualityResponse, LinkSession, PlatformEvent,
+    PlatformEventKind, ProfileGetResponse, ProviderInspectResponse, QueryMethod,
+    RawRequestEnvelope, Receipt, RequestEnvelope, ResponseEnvelope, RuntimeCommandMethod,
+    RuntimeObservation, RuntimeSnapshot, RuntimeState, Snapshot, TransportErrorCode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -231,4 +231,44 @@ fn envelopes_errors_and_events_round_trip() {
     let encoded_event = serde_json::to_string(&backend_event).unwrap();
     let decoded_event: BackendEvent = serde_json::from_str(&encoded_event).unwrap();
     assert_eq!(decoded_event, backend_event);
+}
+
+#[test]
+fn go_null_collections_zero_omitempty_and_partial_raw_requests_decode_cleanly() {
+    let catalog: CatalogSnapshot = serde_json::from_value(json!({
+        "revision": 2,
+        "settings": null,
+        "profiles": null
+    }))
+    .expect("null Go maps/slices should decode to empty defaults");
+    assert_eq!(catalog.revision, 2);
+    assert!(catalog.settings.is_empty());
+    assert!(catalog.profiles.is_empty());
+
+    let event: PlatformEvent = serde_json::from_value(json!({
+        "seq": 1,
+        "kind": "network",
+        "dns": null,
+        "networkHandle": 0,
+        "available": true,
+        "validated": false,
+        "screenOn": true,
+        "dozing": false
+    }))
+    .expect("null dns array should decode to empty vec");
+    assert!(event.dns.is_empty());
+    let serialized_event = serde_json::to_value(&event).unwrap();
+    assert!(serialized_event.get("networkHandle").is_none());
+
+    let raw_missing_version: RawRequestEnvelope =
+        serde_json::from_str(r#"{"operationId":"op-1","method":"snapshot"}"#)
+            .expect("missing apiVersion should decode with zero default");
+    assert_eq!(raw_missing_version.api_version, 0);
+    assert_eq!(raw_missing_version.operation_id, "op-1");
+
+    let raw_missing_op: RawRequestEnvelope =
+        serde_json::from_str(r#"{"apiVersion":1,"method":"snapshot"}"#)
+            .expect("missing operationId should decode with empty default");
+    assert_eq!(raw_missing_op.api_version, 1);
+    assert!(raw_missing_op.operation_id.is_empty());
 }

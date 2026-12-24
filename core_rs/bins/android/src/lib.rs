@@ -47,7 +47,10 @@ impl AndroidPlatformHost {
 
     /// Updates the cached network snapshot pushed from Android ConnectivityManager.
     pub fn update_network(&self, snapshot: NetworkSnapshot) {
-        *self.network.lock().expect("android host lock poisoned") = snapshot;
+        *self
+            .network
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
     }
 }
 
@@ -87,7 +90,7 @@ impl PlatformHost for AndroidPlatformHost {
     fn network_snapshot(&self) -> NetworkSnapshot {
         self.network
             .lock()
-            .expect("android host lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 

@@ -15,7 +15,6 @@ flclashm-api = { workspace = true }
 flclashm-compiler = { workspace = true }
 flclashm-engine = { workspace = true }
 flclashm-platform = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

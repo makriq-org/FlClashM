@@ -191,15 +191,44 @@ pub enum CompilerError {
 pub struct SecurityPolicy;
 
 impl SecurityPolicy {
-    /// Checks whether a provider header list enables a special flag (e.g. `onlytun`, `noglobal`, `androidsecure`).
+    /// Looks up a namespaced provider header (`flclashm-<suffix>` takes precedence
+    /// over `flclashx-<suffix>`), mirroring Go `profiles.ProviderHeader`.
+    pub fn provider_header<'a>(
+        headers: &'a BTreeMap<String, String>,
+        suffix: &str,
+    ) -> Option<&'a str> {
+        let modern = format!("flclashm-{suffix}");
+        if let Some((_, value)) = headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&modern))
+        {
+            return Some(value.as_str());
+        }
+        let legacy = format!("flclashx-{suffix}");
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&legacy))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Checks whether provider headers enable a special flag (`onlytun`, `noglobal`,
+    /// `androidsecure`), matching Go `profiles.ProviderSpecial`.
+    ///
+    /// When `flclashm-special` or `flclashx-special` is present (even if empty),
+    /// only that combined header is inspected; otherwise standalone legacy flags
+    /// (`globalmode=false` for `noglobal`, `<flag>=true` for others) are checked.
     pub fn has_provider_special(headers: &BTreeMap<String, String>, flag: &str) -> bool {
-        let needle = flag.to_ascii_lowercase();
-        headers.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case("x-flclash-special")
-                && value
-                    .split([',', ';', ' '])
-                    .any(|token| token.trim().eq_ignore_ascii_case(&needle))
-        })
+        if let Some(combined) = Self::provider_header(headers, "special") {
+            return combined
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case(flag));
+        }
+        if flag.eq_ignore_ascii_case("noglobal") {
+            return Self::provider_header(headers, "globalmode")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"));
+        }
+        Self::provider_header(headers, flag)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
     }
 
     /// Enforces VPN security constraints for the target platform.
@@ -222,7 +251,10 @@ impl SecurityPolicy {
         capabilities: &CompileCapabilities,
     ) {
         if Self::has_provider_special(headers, "noglobal")
-            && patch.get("mode").and_then(Value::as_str) == Some("global")
+            && patch
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("global"))
         {
             patch.insert("mode".to_owned(), Value::String("rule".to_owned()));
         }
@@ -234,7 +266,7 @@ impl SecurityPolicy {
     }
 
     /// Ensures the host application's own package names are bypassed on Android
-    /// so backend sockets cannot loop into the TUN interface.
+    /// so backend sockets cannot loop into the TUN interface, mirroring Go `selfBypass`.
     pub fn enforce_self_bypass(
         &self,
         access_control: &mut Map<String, Value>,
@@ -243,40 +275,98 @@ impl SecurityPolicy {
         if capabilities.platform != "android" || capabilities.self_packages.is_empty() {
             return;
         }
-        let is_accept_mode =
-            access_control.get("mode").and_then(Value::as_str) == Some("acceptSelected");
-        let list_key = if is_accept_mode {
-            "acceptList"
-        } else {
-            "rejectList"
-        };
-        let entry = access_control
-            .entry(list_key.to_owned())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Value::Array(list) = entry {
-            if is_accept_mode {
-                list.retain(|item| {
+        let self_values: Vec<Value> = capabilities
+            .self_packages
+            .iter()
+            .cloned()
+            .map(Value::String)
+            .collect();
+
+        if access_control.get("enable").and_then(Value::as_bool) != Some(true) {
+            access_control.insert("enable".to_owned(), Value::Bool(true));
+            access_control.insert(
+                "mode".to_owned(),
+                Value::String("rejectSelected".to_owned()),
+            );
+            access_control.insert("rejectList".to_owned(), Value::Array(self_values));
+            return;
+        }
+
+        if access_control.get("mode").and_then(Value::as_str) == Some("acceptSelected") {
+            let accepted: Vec<Value> = access_control
+                .get("acceptList")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|item| {
                     item.as_str()
                         .is_none_or(|pkg| !capabilities.self_packages.iter().any(|s| s == pkg))
-                });
-            } else {
-                for self_pkg in &capabilities.self_packages {
-                    if !list.iter().any(|item| item.as_str() == Some(self_pkg)) {
-                        list.push(Value::String(self_pkg.clone()));
-                    }
-                }
+                })
+                .collect();
+            let is_empty = accepted.is_empty();
+            access_control.insert("acceptList".to_owned(), Value::Array(accepted));
+            if is_empty {
+                access_control.insert(
+                    "mode".to_owned(),
+                    Value::String("rejectSelected".to_owned()),
+                );
+                access_control.insert("rejectList".to_owned(), Value::Array(self_values));
+            }
+            return;
+        }
+
+        let mut rejected = access_control
+            .get("rejectList")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for self_pkg in &capabilities.self_packages {
+            if !rejected.iter().any(|item| item.as_str() == Some(self_pkg)) {
+                rejected.push(Value::String(self_pkg.clone()));
             }
         }
+        if access_control
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            access_control.insert(
+                "mode".to_owned(),
+                Value::String("rejectSelected".to_owned()),
+            );
+        }
+        access_control.insert("rejectList".to_owned(), Value::Array(rejected));
+    }
+}
+
+mod raw_json_payload {
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_json::value::RawValue;
+
+    pub fn serialize<S: Serializer>(payload: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw = RawValue::from_string(payload.to_owned()).map_err(S::Error::custom)?;
+        serde::Serialize::serialize(raw.as_ref(), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(raw.get().to_owned())
     }
 }
 
 /// On-disk / wire representation of a compiled plan prior to digest verification.
+///
+/// Matches Go `backend.PlanData`, where `payload` is stored as a raw JSON object
+/// rather than an escaped JSON string.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanData {
     pub version: u32,
     pub generation: u64,
     pub digest: String,
+    #[serde(with = "raw_json_payload")]
     pub payload: String,
 }
 
@@ -294,7 +384,9 @@ impl RuntimePlan {
     /// Seals a JSON object payload into an immutable [`Arc<RuntimePlan>`].
     ///
     /// Top-level object keys are sorted canonically while preserving nested
-    /// dictionary order (matching Go `backend.NewRuntimePlan`).
+    /// dictionary order (matching Go `backend.NewRuntimePlan`). External
+    /// `transports` are synchronized with the sealed `nodes` member so the
+    /// digest covers them and `restore(plan.to_plan_data())` is lossless.
     pub fn seal(
         generation: u64,
         payload: &Value,
@@ -303,14 +395,34 @@ impl RuntimePlan {
         if generation == 0 {
             return Err(CompilerError::InvalidGeneration);
         }
-        let canonical = canonical_top_level_json(payload)?;
+        let Some(source_obj) = payload.as_object() else {
+            return Err(CompilerError::ExpectedJsonObject);
+        };
+        let mut object = source_obj.clone();
+        let sealed_transports = if !transports.is_empty() {
+            let encoded_nodes = serde_json::to_value(&transports)
+                .map_err(|err| CompilerError::InvalidJson(err.to_string()))?;
+            object.insert("nodes".to_owned(), encoded_nodes);
+            transports
+        } else if let Some(existing_nodes) = object.get("nodes") {
+            if existing_nodes.is_null() {
+                Vec::new()
+            } else {
+                serde_json::from_value::<Vec<TransportSpec>>(existing_nodes.clone())
+                    .map_err(|err| CompilerError::InvalidJson(err.to_string()))?
+            }
+        } else {
+            Vec::new()
+        };
+
+        let canonical = canonical_top_level_json(&Value::Object(object))?;
         let digest = sha256_hex(canonical.as_bytes());
         Ok(Arc::new(Self {
             version: PLAN_VERSION,
             generation,
             digest,
             payload: canonical,
-            transports,
+            transports: sealed_transports,
         }))
     }
 
@@ -332,13 +444,11 @@ impl RuntimePlan {
                 actual,
             });
         }
-        let transports = parsed
-            .get("nodes")
-            .cloned()
-            .map(serde_json::from_value::<Vec<TransportSpec>>)
-            .transpose()
-            .map_err(|err| CompilerError::InvalidJson(err.to_string()))?
-            .unwrap_or_default();
+        let transports = match parsed.get("nodes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(nodes) => serde_json::from_value::<Vec<TransportSpec>>(nodes.clone())
+                .map_err(|err| CompilerError::InvalidJson(err.to_string()))?,
+        };
         Ok(Arc::new(Self {
             version: data.version,
             generation: data.generation,
@@ -557,7 +667,7 @@ mod tests {
         let mut metadata = Map::new();
         metadata.insert(
             "providerHeaders".to_owned(),
-            json!({ "X-FlClash-Special": "noglobal,androidsecure,onlytun" }),
+            json!({ "flclashm-special": "noglobal, androidsecure, onlytun" }),
         );
         let mut settings = Map::new();
         settings.insert(
@@ -588,10 +698,91 @@ mod tests {
         assert_eq!(parsed["patch"]["mode"], "rule");
         assert_eq!(parsed["patch"]["mixed-port"], 0);
         assert_eq!(parsed["vpn"]["systemProxy"], false);
+        assert_eq!(parsed["vpn"]["accessControl"]["enable"], true);
+        assert_eq!(parsed["vpn"]["accessControl"]["mode"], "rejectSelected");
         assert_eq!(
             parsed["vpn"]["accessControl"]["rejectList"],
             json!(["com.makriq.flclash"])
         );
+    }
+
+    #[test]
+    fn provider_special_matches_go_precedence_and_legacy_headers() {
+        let mut combined_override = BTreeMap::new();
+        combined_override.insert("flclashm-special".to_owned(), "".to_owned());
+        combined_override.insert("flclashx-special".to_owned(), "noglobal".to_owned());
+        combined_override.insert("flclashm-globalmode".to_owned(), "false".to_owned());
+        assert!(!SecurityPolicy::has_provider_special(
+            &combined_override,
+            "noglobal"
+        ));
+
+        let mut legacy_x = BTreeMap::new();
+        legacy_x.insert("flclashx-special".to_owned(), "onlytun,noglobal".to_owned());
+        assert!(SecurityPolicy::has_provider_special(&legacy_x, "onlytun"));
+        assert!(SecurityPolicy::has_provider_special(&legacy_x, "noglobal"));
+        assert!(!SecurityPolicy::has_provider_special(
+            &legacy_x,
+            "androidsecure"
+        ));
+
+        let mut standalone = BTreeMap::new();
+        standalone.insert("flclashm-globalmode".to_owned(), "false".to_owned());
+        standalone.insert("flclashx-androidsecure".to_owned(), "true".to_owned());
+        assert!(SecurityPolicy::has_provider_special(
+            &standalone,
+            "noglobal"
+        ));
+        assert!(SecurityPolicy::has_provider_special(
+            &standalone,
+            "androidsecure"
+        ));
+        assert!(!SecurityPolicy::has_provider_special(
+            &standalone,
+            "onlytun"
+        ));
+    }
+
+    #[test]
+    fn self_bypass_switches_empty_accept_selected_to_reject_selected() {
+        let caps = CompileCapabilities {
+            platform: "android".to_owned(),
+            self_packages: vec!["com.makriq.flclash.rust".to_owned()],
+        };
+        let mut access = Map::new();
+        access.insert("enable".to_owned(), json!(true));
+        access.insert("mode".to_owned(), json!("acceptSelected"));
+        access.insert("acceptList".to_owned(), json!(["com.makriq.flclash.rust"]));
+
+        SecurityPolicy.enforce_self_bypass(&mut access, &caps);
+        assert_eq!(access["mode"], "rejectSelected");
+        assert_eq!(access["rejectList"], json!(["com.makriq.flclash.rust"]));
+    }
+
+    #[test]
+    fn plan_data_serializes_payload_as_json_object_and_seals_transports() {
+        let spec = TransportSpec {
+            node_id: "byedpi-1".to_owned(),
+            kind: TransportKind::Byedpi,
+            name: "ByeDPI".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 35601,
+            udp: true,
+            always_on: true,
+            files: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        };
+        let plan = RuntimePlan::seal(3, &json!({"profileId": "p1"}), vec![spec.clone()]).unwrap();
+        let data = plan.to_plan_data();
+        let wire: Value = serde_json::to_value(&data).unwrap();
+        assert!(
+            wire["payload"].is_object(),
+            "PlanData.payload must serialize as a JSON object matching Go backend.PlanData"
+        );
+        let decoded: super::PlanData = serde_json::from_value(wire).unwrap();
+        let restored = RuntimePlan::restore(decoded).unwrap();
+        assert_eq!(restored.digest(), plan.digest());
+        assert_eq!(restored.transports(), &[spec]);
     }
 
     #[test]

@@ -44,8 +44,20 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_none_or_zero_i64(value: &Option<i64>) -> bool {
+    matches!(value, None | Some(0))
+}
+
 fn default_api_version() -> u32 {
     API_VERSION
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Parsing error for API v1 method names.
@@ -474,12 +486,17 @@ pub struct RequestEnvelope {
 }
 
 /// Raw request envelope used by dispatchers before validating `method` so
-/// unknown commands return `command_rejected` rather than a parse failure.
+/// missing `apiVersion` returns `unsupported_version`, missing `operationId`
+/// returns the Go-compatible length error, and unknown commands return
+/// `command_rejected` rather than a parse failure.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RawRequestEnvelope {
+    #[serde(default)]
     pub api_version: u32,
+    #[serde(default)]
     pub operation_id: String,
+    #[serde(default)]
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
@@ -576,7 +593,11 @@ pub struct ApiError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCode>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub error_details: BTreeMap<String, Value>,
 }
 
@@ -682,7 +703,11 @@ pub struct Receipt {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCode>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub error_details: BTreeMap<String, Value>,
 }
 
@@ -754,7 +779,11 @@ pub struct RuntimeSnapshot {
     #[serde(default = "default_api_version")]
     pub api_version: u32,
     pub seq: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub nodes: Vec<NodeSnapshot>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub nodes_generation: u64,
@@ -771,7 +800,7 @@ pub struct RuntimeSnapshot {
     pub observed: RuntimeObservation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "is_none_or_zero_i64")]
     pub started_at: Option<i64>,
 }
 
@@ -781,6 +810,7 @@ pub struct RuntimeSnapshot {
 pub struct CatalogProfile {
     #[serde(default, skip_serializing_if = "is_false")]
     pub source_missing: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub metadata: serde_json::Map<String, Value>,
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -796,9 +826,9 @@ pub struct CatalogSnapshot {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub migrated: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub settings: serde_json::Map<String, Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub profiles: Vec<CatalogProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authoring: Option<Value>,
@@ -939,7 +969,11 @@ impl PlatformEventKind {
 pub struct PlatformEvent {
     pub seq: u64,
     pub kind: PlatformEventKind,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub dns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
@@ -947,7 +981,7 @@ pub struct PlatformEvent {
     pub ssid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "is_none_or_zero_i64")]
     pub network_handle: Option<i64>,
     #[serde(default)]
     pub available: bool,
