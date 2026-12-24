@@ -83,5 +83,8 @@ store/
 # Generated, patched Go dependencies (tool/prepare_core.sh)
 /core/vendor/
 
+# Rust workspace build artifacts
+/core_rs/target/
+
 # Local runtime investigation notes and experiments
 /.local/runtime-investigation/

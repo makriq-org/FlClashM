@@ -1,0 +1,22 @@
+[package]
+name = "flclashm-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "flclashm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+flclashm-api = { workspace = true }
+flclashm-compiler = { workspace = true }
+flclashm-coordinator = { workspace = true }
+flclashm-engine = { workspace = true }
+flclashm-platform = { workspace = true }
+flclashm-service = { workspace = true }
