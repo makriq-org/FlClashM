@@ -1,6 +1,6 @@
 package main
 
-import "github.com/metacubex/http"
+import "net/http"
 
 type RouteState struct {
 	CoreEpoch    uint64            `json:"core-epoch"`

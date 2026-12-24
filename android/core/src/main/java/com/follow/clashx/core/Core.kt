@@ -94,6 +94,7 @@ data object Core {
 
     init {
         try {
+            System.loadLibrary("concord")
             System.loadLibrary("core")
             nativeLoaded = true
         } catch (e: UnsatisfiedLinkError) {

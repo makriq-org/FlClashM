@@ -1,17 +1,12 @@
 package main
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/tunnel"
 )
 
 func probeServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
@@ -21,20 +16,14 @@ func probeServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	return server
 }
 
-func setProbeProxies(proxies map[string]constant.Proxy) {
-	runLock.Lock()
-	defer runLock.Unlock()
-	tunnel.UpdateProxies(proxies, nil)
-}
-
 func withProbeProxies(t *testing.T, names ...string) {
 	t.Helper()
-	proxies := make(map[string]constant.Proxy, len(names))
+	proxies := make(map[string]engineProxy, len(names))
 	for _, name := range names {
 		proxies[name] = namedProxy(name)
 	}
-	setProbeProxies(proxies)
-	t.Cleanup(func() { setProbeProxies(nil) })
+	restore := setTestProxies(proxies)
+	t.Cleanup(restore)
 }
 
 func TestHandleProbePinsTheNamedProxy(t *testing.T) {
@@ -222,15 +211,12 @@ func TestHandleProbeGivesUpQueueingOnTheDeadline(t *testing.T) {
 	}
 }
 
-func TestHandleProbeRoutesThroughTheTunnel(t *testing.T) {
+func TestHandleProbeDirectRoute(t *testing.T) {
 	server := probeServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("routed"))
 	})
-	withProbeProxies(t, "DIRECT")
-	tunnel.OnRunning()
-	t.Cleanup(tunnel.OnSuspend)
 
-	result := handleProbe(&ProbeParams{Url: server.URL, Timeout: 2000, MaxBody: 64})
+	result := handleProbe(&ProbeParams{Url: server.URL, ProxyName: "DIRECT", Timeout: 2000, MaxBody: 64})
 
 	if result == nil || result.Error != "" {
 		t.Fatalf("result = %+v, want a success", result)
@@ -239,96 +225,6 @@ func TestHandleProbeRoutesThroughTheTunnel(t *testing.T) {
 		t.Errorf("status = %d body = %q", result.StatusCode, result.Body)
 	}
 	if !slices.Equal(result.Chains, []string{"DIRECT"}) {
-		t.Errorf("chains = %v, want the outbound the tunnel picked", result.Chains)
-	}
-}
-
-// earlyDataProxy stands in for vmess, vless, Shadowsocks and the others whose
-// handshake carries the client's first bytes; the tunnel waits 200ms for them.
-type earlyDataProxy struct {
-	constant.Proxy
-	handshake chan []byte
-}
-
-func (p *earlyDataProxy) DialContext(ctx context.Context, metadata *constant.Metadata) (constant.Conn, error) {
-	conn, err := p.Proxy.DialContext(ctx, metadata)
-	if err != nil {
-		return nil, err
-	}
-	return &earlyDataConn{Conn: conn, handshake: p.handshake}, nil
-}
-
-type earlyDataConn struct {
-	constant.Conn
-	handshake chan []byte
-	sent      atomic.Bool
-}
-
-func (c *earlyDataConn) NeedHandshake() bool {
-	return !c.sent.Load()
-}
-
-func (c *earlyDataConn) Write(b []byte) (int, error) {
-	if !c.sent.Swap(true) {
-		c.handshake <- slices.Clone(b)
-	}
-	return c.Conn.Write(b)
-}
-
-func TestHandleProbeSendsTheRequestWithTheHandshake(t *testing.T) {
-	server := probeServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("routed"))
-	})
-	handshake := make(chan []byte, 1)
-	setProbeProxies(map[string]constant.Proxy{
-		"DIRECT": &earlyDataProxy{Proxy: namedProxy("DIRECT"), handshake: handshake},
-	})
-	t.Cleanup(func() { setProbeProxies(nil) })
-	tunnel.OnRunning()
-	t.Cleanup(tunnel.OnSuspend)
-
-	result := handleProbe(&ProbeParams{Url: server.URL, Timeout: 2000, MaxBody: 64})
-
-	if result == nil || result.Error != "" {
-		t.Fatalf("result = %+v, want a success", result)
-	}
-	if first := <-handshake; len(first) == 0 {
-		t.Error("the handshake went out empty: the request waited on the route while the tunnel waited on the request")
-	}
-	if !slices.Equal(result.Chains, []string{"DIRECT"}) {
-		t.Errorf("chains = %v, want the outbound the tunnel picked", result.Chains)
-	}
-}
-
-func TestHandleProbeWaitsOutASuspendedTunnel(t *testing.T) {
-	server := probeServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("resumed"))
-	})
-	withProbeProxies(t, "DIRECT")
-	tunnel.OnSuspend()
-	t.Cleanup(tunnel.OnSuspend)
-	time.AfterFunc(150*time.Millisecond, tunnel.OnRunning)
-
-	result := handleProbe(&ProbeParams{Url: server.URL, Timeout: 2000, MaxBody: 64})
-
-	if result == nil || result.Error != "" {
-		t.Fatalf("result = %+v, want the answer once the tunnel runs again", result)
-	}
-	if result.Body != "resumed" {
-		t.Errorf("body = %q", result.Body)
-	}
-}
-
-func TestHandleProbeTimesOutWhileTheTunnelStaysSuspended(t *testing.T) {
-	server := probeServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("unreachable"))
-	})
-	withProbeProxies(t, "DIRECT")
-	tunnel.OnSuspend()
-
-	result := handleProbe(&ProbeParams{Url: server.URL, Timeout: 200})
-
-	if result == nil || result.Error != probeErrorTimeout {
-		t.Fatalf("result = %+v, want a timeout", result)
+		t.Errorf("chains = %v, want [DIRECT]", result.Chains)
 	}
 }

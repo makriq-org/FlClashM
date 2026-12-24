@@ -181,6 +181,12 @@ export "CXX_${target_under}=$clangxx_bin"
 export "AR_${target_under}=$ar_bin"
 export "RANLIB_${target_under}=$ranlib_bin"
 export "CARGO_TARGET_${target_upper}_LINKER=$clang_bin"
+rustflags_var="CARGO_TARGET_${target_upper}_RUSTFLAGS"
+extra_rustflags="-C link-arg=-Wl,-soname,libconcord.so"
+if [[ "$android_abi" == "arm64-v8a" || "$android_abi" == "x86_64" ]]; then
+  extra_rustflags="$extra_rustflags -C link-arg=-Wl,-z,max-page-size=16384"
+fi
+export "${rustflags_var}=${!rustflags_var:+${!rustflags_var} }${extra_rustflags}"
 export "CMAKE_TOOLCHAIN_FILE_${target_under}=$toolchain_file"
 export "BINDGEN_EXTRA_CLANG_ARGS_${target_under}=--sysroot=${prebuilt}/sysroot --target=${clang_prefix}${api}"
 export CLANG_PATH="$clang_bin"

@@ -5,36 +5,89 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
+	"net/netip"
 	"os"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/inbound"
-	"github.com/metacubex/mihomo/adapter/outboundgroup"
-	"github.com/metacubex/mihomo/adapter/provider"
-	"github.com/metacubex/mihomo/component/dialer"
-	"github.com/metacubex/mihomo/component/resolver"
-	"github.com/metacubex/mihomo/config"
-	"github.com/metacubex/mihomo/constant"
-	cp "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/hub/executor"
-	"github.com/metacubex/mihomo/hub/route"
-	"github.com/metacubex/mihomo/listener"
-	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/log"
-	rp "github.com/metacubex/mihomo/rules/provider"
-	"github.com/metacubex/mihomo/tunnel"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/sync/semaphore"
 )
 
+type ControllerCorsConfig struct {
+	AllowOrigins        []string `json:"allow-origins"`
+	AllowPrivateNetwork bool     `json:"allow-private-network"`
+}
+
+type ControllerConfig struct {
+	ExternalController string               `json:"external-controller"`
+	ExternalUI         string               `json:"external-ui"`
+	ExternalUIURL      string               `json:"external-ui-url"`
+	ExternalUIName     string               `json:"external-ui-name"`
+	Secret             string               `json:"secret"`
+	Cors               ControllerCorsConfig `json:"external-controller-cors"`
+}
+
+type TunConfig struct {
+	Enable                 bool           `json:"enable"`
+	Device                 string         `json:"device"`
+	Stack                  string         `json:"stack"`
+	DNSHijack              []string       `json:"dns-hijack"`
+	AutoRoute              bool           `json:"auto-route"`
+	RouteAddress           []netip.Prefix `json:"route-address"`
+	IncludePackage         []string       `json:"include-package"`
+	ExcludePackage         []string       `json:"exclude-package"`
+	MTU                    uint32         `json:"mtu"`
+	EndpointIndependentNat bool           `json:"endpoint-independent-nat"`
+	UDPTimeout             int64          `json:"udp-timeout"`
+	DisableICMPForwarding  bool           `json:"disable-icmp-forwarding"`
+}
+
+type GeneralConfig struct {
+	Port              int       `json:"port"`
+	SocksPort         int       `json:"socks-port"`
+	RedirPort         int       `json:"redir-port"`
+	TProxyPort        int       `json:"tproxy-port"`
+	MixedPort         int       `json:"mixed-port"`
+	AllowLan          bool      `json:"allow-lan"`
+	BindAddress       string    `json:"bind-address"`
+	Mode              string    `json:"mode"`
+	LogLevel          string    `json:"log-level"`
+	IPv6              bool      `json:"ipv6"`
+	Sniffing          bool      `json:"sniffing"`
+	TCPConcurrent     bool      `json:"tcp-concurrent"`
+	UnifiedDelay      bool      `json:"unified-delay"`
+	FindProcessMode   string    `json:"find-process-mode"`
+	Interface         string    `json:"interface-name"`
+	ShadowSocksConfig string    `json:"ss-config"`
+	VmessConfig       string    `json:"vmess-config"`
+	TuicServerEnable  bool      `json:"tuic-server-enable"`
+	Tun               TunConfig `json:"tun"`
+}
+
+type EngineConfig struct {
+	General    GeneralConfig
+	Controller *ControllerConfig
+	Listeners  []any
+	Tunnels    []any
+	SubRules   map[string][]string
+}
+
+type EnginePorts struct {
+	Port              int    `json:"port"`
+	SocksPort         int    `json:"socks-port"`
+	RedirPort         int    `json:"redir-port"`
+	TProxyPort        int    `json:"tproxy-port"`
+	MixedPort         int    `json:"mixed-port"`
+	ShadowSocksConfig string `json:"ss-config"`
+	VmessConfig       string `json:"vmess-config"`
+}
+
 var (
-	currentConfig           *config.Config
+	currentConfig           *EngineConfig
 	version                 atomic.Int32
 	isRunning               = false
 	runLock                 sync.RWMutex
@@ -53,33 +106,216 @@ func (a ExternalProviders) Len() int           { return len(a) }
 func (a ExternalProviders) Less(i, j int) bool { return a[i].Name < a[j].Name }
 func (a ExternalProviders) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
 
-// proxiesWithProviders merges proxies from tunnel and all proxy providers
-func proxiesWithProviders() map[string]constant.Proxy {
-	allProxies := make(map[string]constant.Proxy)
-	for name, proxy := range tunnel.Proxies() {
-		allProxies[name] = proxy
+func defaultRawConfigMap() map[string]any {
+	return map[string]any{
+		"mode":      "rule",
+		"log-level": "info",
+		"allow-lan": false,
+		"ipv6":      false,
+		"tun": map[string]any{
+			"enable": false,
+		},
 	}
-	providers := tunnel.Providers()
-	for _, name := range proxyProviderOrder(providers) {
-		for _, proxy := range providers[name].Proxies() {
-			allProxies[proxy.Name()] = proxy
+}
+
+func defaultSetupParams() *SetupParams {
+	return &SetupParams{
+		Config:      defaultRawConfigMap(),
+		TestURL:     "https://www.gstatic.com/generate_204",
+		SelectedMap: map[string]string{},
+	}
+}
+
+func parseEngineConfig(raw map[string]any) *EngineConfig {
+	cfg := &EngineConfig{
+		General: GeneralConfig{
+			Mode:            "rule",
+			LogLevel:        "info",
+			BindAddress:     "*",
+			FindProcessMode: "strict",
+		},
+		Controller: &ControllerConfig{
+			Cors: ControllerCorsConfig{
+				AllowOrigins:        []string{"*"},
+				AllowPrivateNetwork: true,
+			},
+		},
+		SubRules: map[string][]string{},
+	}
+	if raw == nil {
+		return cfg
+	}
+
+	intField := func(m map[string]any, key string) (int, bool) {
+		v, ok := m[key]
+		if !ok || v == nil {
+			return 0, false
+		}
+		switch n := v.(type) {
+		case int:
+			return n, true
+		case int64:
+			return int(n), true
+		case float64:
+			return int(n), true
+		case json.Number:
+			i, err := n.Int64()
+			return int(i), err == nil
+		}
+		return 0, false
+	}
+	boolField := func(m map[string]any, key string) (bool, bool) {
+		v, ok := m[key].(bool)
+		return v, ok
+	}
+	strField := func(m map[string]any, key string) (string, bool) {
+		v, ok := m[key].(string)
+		return v, ok
+	}
+	strSlice := func(m map[string]any, key string) []string {
+		rawList, ok := m[key].([]any)
+		if !ok {
+			if s, ok := m[key].([]string); ok {
+				return append([]string(nil), s...)
+			}
+			return nil
+		}
+		out := make([]string, 0, len(rawList))
+		for _, item := range rawList {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+
+	if v, ok := intField(raw, "port"); ok {
+		cfg.General.Port = v
+	}
+	if v, ok := intField(raw, "socks-port"); ok {
+		cfg.General.SocksPort = v
+	}
+	if v, ok := intField(raw, "redir-port"); ok {
+		cfg.General.RedirPort = v
+	}
+	if v, ok := intField(raw, "tproxy-port"); ok {
+		cfg.General.TProxyPort = v
+	}
+	if v, ok := intField(raw, "mixed-port"); ok {
+		cfg.General.MixedPort = v
+	}
+	if v, ok := boolField(raw, "allow-lan"); ok {
+		cfg.General.AllowLan = v
+	}
+	if v, ok := strField(raw, "bind-address"); ok && v != "" {
+		cfg.General.BindAddress = v
+	}
+	if v, ok := strField(raw, "mode"); ok && v != "" {
+		cfg.General.Mode = strings.ToLower(v)
+	}
+	if v, ok := strField(raw, "log-level"); ok && v != "" {
+		cfg.General.LogLevel = strings.ToLower(v)
+	}
+	if v, ok := boolField(raw, "ipv6"); ok {
+		cfg.General.IPv6 = v
+	}
+	if v, ok := boolField(raw, "tcp-concurrent"); ok {
+		cfg.General.TCPConcurrent = v
+	}
+	if v, ok := boolField(raw, "unified-delay"); ok {
+		cfg.General.UnifiedDelay = v
+	}
+	if v, ok := strField(raw, "find-process-mode"); ok && v != "" {
+		cfg.General.FindProcessMode = strings.ToLower(v)
+	}
+	if v, ok := strField(raw, "interface-name"); ok {
+		cfg.General.Interface = v
+	}
+	if v, ok := strField(raw, "ss-config"); ok {
+		cfg.General.ShadowSocksConfig = v
+	}
+	if v, ok := strField(raw, "vmess-config"); ok {
+		cfg.General.VmessConfig = v
+	}
+	if sniffer, ok := raw["sniffer"].(map[string]any); ok {
+		if v, ok := boolField(sniffer, "enable"); ok {
+			cfg.General.Sniffing = v
 		}
 	}
-	return allProxies
-}
-
-// The reserved provider mirrors declared proxies. Walk it first, then actual
-// providers in stable order so a duplicate name never resolves by map order.
-func proxyProviderOrder(providers map[string]cp.ProxyProvider) []string {
-	names := slices.Sorted(maps.Keys(providers))
-	if i := slices.Index(names, provider.ReservedName); i > 0 {
-		copy(names[1:i+1], names[:i])
-		names[0] = provider.ReservedName
+	if tuic, ok := raw["tuic-server"].(map[string]any); ok {
+		if v, ok := boolField(tuic, "enable"); ok {
+			cfg.General.TuicServerEnable = v
+		}
 	}
-	return names
+
+	if v, ok := strField(raw, "external-controller"); ok {
+		cfg.Controller.ExternalController = v
+	}
+	if v, ok := strField(raw, "external-ui"); ok {
+		cfg.Controller.ExternalUI = v
+	}
+	if v, ok := strField(raw, "external-ui-url"); ok {
+		cfg.Controller.ExternalUIURL = v
+	}
+	if v, ok := strField(raw, "external-ui-name"); ok {
+		cfg.Controller.ExternalUIName = v
+	}
+	if v, ok := strField(raw, "secret"); ok {
+		cfg.Controller.Secret = v
+	}
+	if cors, ok := raw["external-controller-cors"].(map[string]any); ok {
+		if origins := strSlice(cors, "allow-origins"); origins != nil {
+			cfg.Controller.Cors.AllowOrigins = origins
+		}
+		if v, ok := boolField(cors, "allow-private-network"); ok {
+			cfg.Controller.Cors.AllowPrivateNetwork = v
+		}
+	}
+
+	if tunMap, ok := raw["tun"].(map[string]any); ok {
+		if v, ok := boolField(tunMap, "enable"); ok {
+			cfg.General.Tun.Enable = v
+		}
+		if v, ok := strField(tunMap, "device"); ok {
+			cfg.General.Tun.Device = v
+		}
+		if v, ok := strField(tunMap, "stack"); ok {
+			cfg.General.Tun.Stack = strings.ToLower(v)
+		}
+		cfg.General.Tun.DNSHijack = strSlice(tunMap, "dns-hijack")
+		if v, ok := boolField(tunMap, "auto-route"); ok {
+			cfg.General.Tun.AutoRoute = v
+		}
+		for _, item := range strSlice(tunMap, "route-address") {
+			if prefix, err := netip.ParsePrefix(item); err == nil {
+				cfg.General.Tun.RouteAddress = append(cfg.General.Tun.RouteAddress, prefix)
+			}
+		}
+		cfg.General.Tun.IncludePackage = strSlice(tunMap, "include-package")
+		cfg.General.Tun.ExcludePackage = strSlice(tunMap, "exclude-package")
+		if v, ok := intField(tunMap, "mtu"); ok && v > 0 {
+			cfg.General.Tun.MTU = uint32(v)
+		}
+	}
+
+	if list, ok := raw["listeners"].([]any); ok {
+		cfg.Listeners = list
+	}
+	if list, ok := raw["tunnels"].([]any); ok {
+		cfg.Tunnels = list
+	}
+	if subRules, ok := raw["sub-rules"].(map[string]any); ok {
+		for name, val := range subRules {
+			if rules := strSlice(map[string]any{"v": val}, "v"); len(rules) > 0 {
+				cfg.SubRules[name] = rules
+			}
+		}
+	}
+
+	return cfg
 }
 
-func computeMinHealthCheckInterval(rawConfig *config.RawConfig) {
+func computeMinHealthCheckInterval(rawConfig map[string]any) {
 	seconds := 300
 	include := func(value any) {
 		var interval int
@@ -96,334 +332,241 @@ func computeMinHealthCheckInterval(rawConfig *config.RawConfig) {
 			seconds = interval
 		}
 	}
-	for _, group := range rawConfig.ProxyGroup {
-		include(group["interval"])
-	}
-	for _, p := range rawConfig.ProxyProvider {
-		if check, ok := p["health-check"].(map[string]any); ok {
-			url, _ := check["url"].(string)
-			if check["enable"] == true && strings.TrimSpace(url) != "" {
-				include(check["interval"])
+	if groups, ok := rawConfig["proxy-groups"].([]any); ok {
+		for _, item := range groups {
+			if group, ok := item.(map[string]any); ok {
+				include(group["interval"])
 			}
 		}
 	}
-	// Touching providers only marks usage; mihomo owns the actual probe cadence.
-	minHealthCheckInterval = time.Duration(seconds) * time.Second
-	log.Infoln("[HealthCheck] computed min probe interval: %s", minHealthCheckInterval)
-}
-
-// extractProxyDescriptionsFromRaw caches custom server descriptions by proxy name.
-func extractProxyDescriptionsFromRaw(rawConfig *config.RawConfig) {
-	descriptions := make(map[string]string, len(rawConfig.Proxy))
-	for _, proxy := range rawConfig.Proxy {
-		nameValue, ok := proxy["name"]
-		if !ok {
-			continue
-		}
-		name, ok := nameValue.(string)
-		if !ok || name == "" {
-			continue
-		}
-		description := ""
-		if value, ok := proxy["serverDescription"]; ok {
-			if text, ok := value.(string); ok {
-				description = text
+	if providers, ok := rawConfig["proxy-providers"].(map[string]any); ok {
+		for _, item := range providers {
+			p, ok := item.(map[string]any)
+			if !ok {
+				continue
 			}
-		}
-		if description == "" {
-			if value, ok := proxy["server-description"]; ok {
-				if text, ok := value.(string); ok {
-					description = text
+			if check, ok := p["health-check"].(map[string]any); ok {
+				url, _ := check["url"].(string)
+				if check["enable"] == true && strings.TrimSpace(url) != "" {
+					include(check["interval"])
 				}
 			}
 		}
-		if description == "" {
-			continue
+	}
+	minHealthCheckInterval = time.Duration(seconds) * time.Second
+	coreLogInfof("[HealthCheck] computed min probe interval: %s", minHealthCheckInterval)
+}
+
+// extractProxyDescriptionsFromRaw caches custom server descriptions by proxy name.
+func extractProxyDescriptionsFromRaw(rawConfig map[string]any) {
+	descriptions := make(map[string]string)
+	if proxies, ok := rawConfig["proxies"].([]any); ok {
+		for _, item := range proxies {
+			proxy, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, ok := proxy["name"].(string)
+			if !ok || name == "" {
+				continue
+			}
+			description := ""
+			if value, ok := proxy["serverDescription"].(string); ok {
+				description = value
+			}
+			if description == "" {
+				if value, ok := proxy["server-description"].(string); ok {
+					description = value
+				}
+			}
+			if description != "" {
+				descriptions[name] = description
+			}
 		}
-		descriptions[name] = description
 	}
 	proxyDescMu.Lock()
 	proxyDescriptions = descriptions
 	proxyDescMu.Unlock()
 }
 
-// proxiesWithDescriptions injects serverDescription for each proxy in API response.
-func proxiesWithDescriptions() map[string]interface{} {
-	result := make(map[string]interface{})
-	for name, proxy := range proxiesWithProviders() {
-		data, err := json.Marshal(proxy)
+// proxiesWithDescriptions returns the Clash /proxies map enriched with serverDescription.
+func proxiesWithDescriptions() map[string]any {
+	if engine.Connected() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		groups, err := engine.ProxyGroups(ctx)
 		if err != nil {
-			continue
+			coreLogWarnf("[Proxies] proxy.groups failed: %v", err)
+			return map[string]any{}
 		}
-		item := make(map[string]interface{})
-		if err := json.Unmarshal(data, &item); err != nil {
-			continue
-		}
-		if providerName := proxy.ProxyInfo().ProviderName; providerName != "" {
-			item["provider-name"] = providerName
-		}
-		proxyDescMu.RLock()
-		desc, hasDesc := proxyDescriptions[name]
-		proxyDescMu.RUnlock()
-		if hasDesc && desc != "" {
-			item["serverDescription"] = desc
-		}
-		// mihomo's synthetic GLOBAL has no explicit hidden field. Upstream
-		// hides that selector in rule mode, while a configured GLOBAL remains
-		// a regular group. Only the synthetic selector uses the reserved provider.
-		if name == "GLOBAL" {
-			if group, ok := proxy.Adapter().(outboundgroup.ProxyGroup); ok {
-				for _, pd := range group.Providers() {
-					if pd.Name() == provider.ReservedName {
-						item["hidden"] = true
-						break
-					}
-				}
+		states, _ := engine.ProxyStates(ctx, nil)
+		return buildClashProxiesMap(groups, states)
+	}
+	// Fallback for host unit tests without libconcord.so.
+	return fallbackProxiesMap()
+}
+
+func currentListenerPorts() EnginePorts {
+	if !isRunning || currentConfig == nil {
+		return EnginePorts{}
+	}
+	if engine.Connected() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		general, err := engine.General(ctx)
+		cancel()
+		if err == nil && general != nil {
+			return EnginePorts{
+				Port:              int(general.Port),
+				SocksPort:         int(general.SocksPort),
+				RedirPort:         int(general.RedirPort),
+				TProxyPort:        int(general.TProxyPort),
+				MixedPort:         int(general.MixedPort),
+				ShadowSocksConfig: currentConfig.General.ShadowSocksConfig,
+				VmessConfig:       currentConfig.General.VmessConfig,
 			}
 		}
-		result[name] = item
 	}
-	return result
-}
-
-func getExternalProvidersRaw() map[string]cp.Provider {
-	eps := make(map[string]cp.Provider)
-	for n, p := range tunnel.Providers() {
-		if p.VehicleType() != cp.Compatible {
-			eps[n] = p
-		}
-	}
-	for n, p := range tunnel.RuleProviders() {
-		if p.VehicleType() != cp.Compatible {
-			eps[n] = p
-		}
-	}
-	return eps
-}
-
-func toExternalProvider(p cp.Provider) (*ExternalProvider, error) {
-	switch pp := p.(type) {
-	case *provider.ProxySetProvider:
-		// Get SubscriptionInfo via JSON marshal (field is unexported in original mihomo)
-		var subInfo *provider.SubscriptionInfo
-		data, err := json.Marshal(pp)
-		if err == nil {
-			var apiData struct {
-				SubscriptionInfo *provider.SubscriptionInfo `json:"subscriptionInfo"`
-			}
-			_ = json.Unmarshal(data, &apiData)
-			subInfo = apiData.SubscriptionInfo
-		}
-		return &ExternalProvider{
-			Name:             pp.Name(),
-			Type:             pp.Type().String(),
-			VehicleType:      pp.VehicleType().String(),
-			Count:            pp.Count(),
-			UpdateAt:         pp.UpdatedAt(),
-			Path:             pp.Vehicle().Path(),
-			SubscriptionInfo: subInfo,
-		}, nil
-	case *rp.RuleSetProvider:
-		return &ExternalProvider{
-			Name:        pp.Name(),
-			Type:        pp.Type().String(),
-			VehicleType: pp.VehicleType().String(),
-			Count:       pp.Count(),
-			UpdateAt:    pp.UpdatedAt(),
-			Path:        pp.Vehicle().Path(),
-		}, nil
-	default:
-		return nil, errors.New("not external provider")
+	return EnginePorts{
+		Port:              currentConfig.General.Port,
+		SocksPort:         currentConfig.General.SocksPort,
+		RedirPort:         currentConfig.General.RedirPort,
+		TProxyPort:        currentConfig.General.TProxyPort,
+		MixedPort:         currentConfig.General.MixedPort,
+		ShadowSocksConfig: currentConfig.General.ShadowSocksConfig,
+		VmessConfig:       currentConfig.General.VmessConfig,
 	}
 }
 
-func sideUpdateExternalProvider(p cp.Provider, bytes []byte) error {
-	switch pp := p.(type) {
-	case *provider.ProxySetProvider:
-		_, _, err := pp.SideUpdate(bytes)
-		if err != nil {
-			return err
-		}
-		return nil
-	case *rp.RuleSetProvider:
-		_, _, err := pp.SideUpdate(bytes)
-		if err != nil {
-			return err
-		}
-		return nil
-	default:
-		return errors.New("not external provider")
+func localInboundSocksPort() int {
+	runLock.RLock()
+	defer runLock.RUnlock()
+	if !isRunning || currentConfig == nil {
+		return 0
 	}
-}
-
-// updateListeners recreates all listeners from current config
-func updateListeners() {
-	if !isRunning {
-		if backendManaged.Load() {
-			// Close any mixed listener left by an earlier preparation.
-			listener.ReCreateMixed(0, trafficTunnel)
-		}
-		return
+	if currentConfig.General.MixedPort > 0 {
+		return currentConfig.General.MixedPort
 	}
-	if currentConfig == nil {
-		return
+	if currentConfig.General.SocksPort > 0 {
+		return currentConfig.General.SocksPort
 	}
-	listeners := currentConfig.Listeners
-	general := currentConfig.General
-	listener.PatchInboundListeners(listeners, trafficTunnel, true)
-	listener.SetAllowLan(general.AllowLan)
-	inbound.SetSkipAuthPrefixes(general.SkipAuthPrefixes)
-	inbound.SetAllowedIPs(general.LanAllowedIPs)
-	inbound.SetDisAllowedIPs(general.LanDisAllowedIPs)
-	listener.SetBindAddress(general.BindAddress)
-	listener.ReCreateHTTP(general.Port, trafficTunnel)
-	listener.ReCreateSocks(general.SocksPort, trafficTunnel)
-	listener.ReCreateRedir(general.RedirPort, trafficTunnel)
-	listener.ReCreateTProxy(general.TProxyPort, trafficTunnel)
-	listener.ReCreateMixed(general.MixedPort, trafficTunnel)
-	listener.ReCreateShadowSocks(general.ShadowSocksConfig, trafficTunnel)
-	listener.ReCreateVmess(general.VmessConfig, trafficTunnel)
-	listener.ReCreateTuic(general.TuicServer, trafficTunnel)
-	// Desktop builds may include the `cmfa` tag, so gate TUN only on Android.
-	if runtime.GOOS != "android" {
-		listener.ReCreateTun(general.Tun, trafficTunnel)
-	}
-}
-
-// stopListeners stops all active listeners
-func stopListeners() {
-	listener.ReCreateHTTP(0, trafficTunnel)
-	listener.ReCreateSocks(0, trafficTunnel)
-	listener.ReCreateRedir(0, trafficTunnel)
-	listener.ReCreateTProxy(0, trafficTunnel)
-	listener.ReCreateMixed(0, trafficTunnel)
-	listener.ReCreateShadowSocks("", trafficTunnel)
-	listener.ReCreateVmess("", trafficTunnel)
-	listener.ReCreateTuic(LC.TuicServer{}, trafficTunnel)
-	if runtime.GOOS != "android" {
-		listener.ReCreateTun(LC.Tun{}, trafficTunnel)
-	}
-	listener.Cleanup()
-}
-
-func patchSelectGroup(mapping map[string]string) {
-	for name, proxy := range proxiesWithProviders() {
-		outbound, ok := proxy.(*adapter.Proxy)
-		if !ok {
-			continue
-		}
-
-		selector, ok := outbound.ProxyAdapter.(outboundgroup.SelectAble)
-		if !ok {
-			continue
-		}
-
-		selected, exist := mapping[name]
-		if !exist {
-			continue
-		}
-
-		selector.ForceSet(selected)
-	}
-}
-
-func defaultSetupParams() *SetupParams {
-	return &SetupParams{
-		Config:      config.DefaultRawConfig(),
-		TestURL:     "https://www.gstatic.com/generate_204",
-		SelectedMap: map[string]string{},
-	}
+	return 0
 }
 
 func readFile(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-
-	return data, err
+	return os.ReadFile(path)
 }
 
-func updateConfig(params *UpdateParams) {
+func updateConfig(params *UpdateParams) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return updateConfigWithContext(ctx, params)
+}
+
+func updateConfigWithContext(ctx context.Context, params *UpdateParams) error {
+	if params == nil {
+		return nil
+	}
 	runLock.Lock()
 	defer runLock.Unlock()
 	if currentConfig == nil {
-		return
+		return errors.New("no applied engine configuration")
 	}
-	general := currentConfig.General
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	nextGeneral := currentConfig.General
+	patch := map[string]any{}
 	if params.AllowLan != nil {
-		general.AllowLan = *params.AllowLan
+		nextGeneral.AllowLan = *params.AllowLan
+		patch["allowLan"] = *params.AllowLan
 	}
 	if params.MixedPort != nil {
-		general.MixedPort = *params.MixedPort
+		nextGeneral.MixedPort = *params.MixedPort
+		patch["mixedPort"] = *params.MixedPort
 	}
 	if params.Sniffing != nil {
-		general.Sniffing = *params.Sniffing
-		tunnel.SetSniffing(general.Sniffing)
+		nextGeneral.Sniffing = *params.Sniffing
 	}
 	if params.FindProcessMode != nil {
-		general.FindProcessMode = *params.FindProcessMode
-		tunnel.SetFindProcessMode(general.FindProcessMode)
+		nextGeneral.FindProcessMode = strings.ToLower(*params.FindProcessMode)
+		patch["findProcessMode"] = nextGeneral.FindProcessMode
 	}
 	if params.TCPConcurrent != nil {
-		general.TCPConcurrent = *params.TCPConcurrent
-		dialer.SetTcpConcurrent(general.TCPConcurrent)
+		nextGeneral.TCPConcurrent = *params.TCPConcurrent
+		patch["tcpConcurrent"] = *params.TCPConcurrent
 	}
 	if params.Interface != nil {
-		general.Interface = *params.Interface
-		dialer.DefaultInterface.Store(general.Interface)
+		nextGeneral.Interface = *params.Interface
 	}
 	if params.UnifiedDelay != nil {
-		general.UnifiedDelay = *params.UnifiedDelay
-		adapter.UnifiedDelay.Store(general.UnifiedDelay)
+		nextGeneral.UnifiedDelay = *params.UnifiedDelay
+		patch["unifiedDelay"] = *params.UnifiedDelay
 	}
 	if params.Mode != nil {
-		general.Mode = *params.Mode
-		tunnel.SetMode(general.Mode)
+		nextGeneral.Mode = strings.ToLower(*params.Mode)
+		patch["mode"] = nextGeneral.Mode
 	}
 	if params.LogLevel != nil {
-		general.LogLevel = *params.LogLevel
-		log.SetLevel(general.LogLevel)
+		nextGeneral.LogLevel = strings.ToLower(*params.LogLevel)
+		patch["logLevel"] = nextGeneral.LogLevel
 	}
 	if params.IPv6 != nil {
-		general.IPv6 = *params.IPv6
-		resolver.DisableIPv6 = !general.IPv6
+		nextGeneral.IPv6 = *params.IPv6
+		patch["ipv6"] = *params.IPv6
 	}
-	if params.ExternalController != nil {
-		currentConfig.Controller.ExternalController = *params.ExternalController
-		if currentConfig.Controller.ExternalUI != "" {
-			route.SetUIPath(currentConfig.Controller.ExternalUI)
-		}
-		route.ReCreateServer(&route.Config{
-			Addr: currentConfig.Controller.ExternalController,
-		})
-	}
-
 	if params.Tun != nil {
-		general.Tun.Enable = params.Tun.Enable
-		pendingTunEnable = params.Tun.Enable
+		nextGeneral.Tun.Enable = params.Tun.Enable
 		if params.Tun.AutoRoute != nil {
-			general.Tun.AutoRoute = *params.Tun.AutoRoute
+			nextGeneral.Tun.AutoRoute = *params.Tun.AutoRoute
 		}
 		if params.Tun.Device != nil {
-			general.Tun.Device = *params.Tun.Device
+			nextGeneral.Tun.Device = *params.Tun.Device
 		}
 		if params.Tun.RouteAddress != nil {
-			general.Tun.RouteAddress = *params.Tun.RouteAddress
+			nextGeneral.Tun.RouteAddress = *params.Tun.RouteAddress
 		}
 		if params.Tun.DNSHijack != nil {
-			general.Tun.DNSHijack = *params.Tun.DNSHijack
+			nextGeneral.Tun.DNSHijack = *params.Tun.DNSHijack
 		}
 		if params.Tun.Stack != nil {
-			general.Tun.Stack = *params.Tun.Stack
+			nextGeneral.Tun.Stack = strings.ToLower(*params.Tun.Stack)
 		}
 	}
 
-	updateListeners()
+	if len(patch) > 0 && engine.Connected() {
+		if err := engine.PatchConfig(ctx, patch); err != nil {
+			coreLogWarnf("[Config] concord config.patch failed: %v", err)
+			return err
+		}
+	}
+
+	// Commit local general state immediately after Concord accepts the patch so
+	// a subsequent external-controller failure cannot leave MixedPort/Mode stale.
+	currentConfig.General = nextGeneral
+	if params.LogLevel != nil {
+		setCoreLogLevel(parseCoreLogLevel(currentConfig.General.LogLevel))
+	}
+	if params.Tun != nil {
+		pendingTunEnable = params.Tun.Enable
+	}
 	applyRuntimeUpdateToSnapshot(params)
+
+	if params.ExternalController != nil {
+		nextController := &ControllerConfig{}
+		if currentConfig.Controller != nil {
+			*nextController = *currentConfig.Controller
+		}
+		nextController.ExternalController = *params.ExternalController
+		if err := applyBackendController(ctx, nextController); err != nil {
+			return err
+		}
+		currentConfig.Controller = nextController
+	}
+	return nil
 }
 
 func setupConfig(params *SetupParams) error {
@@ -436,124 +579,88 @@ func setupConfigWithContext(ctx context.Context, params *SetupParams, fallback b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var err error
+	if params == nil {
+		params = defaultSetupParams()
+	}
+	raw := params.Config
+	if raw == nil {
+		raw = defaultRawConfigMap()
+	}
 
-	extractProxyDescriptionsFromRaw(params.Config)
-	computeMinHealthCheckInterval(params.Config)
+	extractProxyDescriptionsFromRaw(raw)
+	computeMinHealthCheckInterval(raw)
 	resetHealthCheckForwarderState()
 	if params.TestURL != "" || !fallback {
 		currentTestURL = params.TestURL
 	}
 
-	parseStart := time.Now()
-	parsedConfig, err := config.ParseRawConfig(params.Config)
-	effectiveRawConfig := params.Config
-	if err != nil {
-		if !fallback {
-			return err
-		}
-		log.Errorln("[Config] ParseRawConfig failed, falling back to default: %v", err)
-		effectiveRawConfig = config.DefaultRawConfig()
-		parsedConfig, _ = config.ParseRawConfig(effectiveRawConfig)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	currentConfig = parsedConfig
-	log.Infoln("[Setup] ParseRawConfig took %s", time.Since(parseStart))
-	currentRuntimeRawConfig = rawConfigMap(effectiveRawConfig)
-	pendingTunEnable = currentConfig.General.Tun.Enable
-	if runtime.GOOS == "android" || !isRunning {
-		currentConfig.General.Tun.Enable = false
-	}
-	applyStart := time.Now()
-	// Closing incoming providers cancels their HTTP fetchers, including the
-	// Initial calls awaited inside ApplyConfig. Wait for the whole application
-	// before returning so an obsolete apply cannot outlive coordinator fencing.
-	applyFinished := make(chan struct{})
-	cancelFinished := make(chan struct{})
-	go func() {
-		defer close(cancelFinished)
-		select {
-		case <-applyFinished:
-		case <-ctx.Done():
-			for _, p := range parsedConfig.Providers {
-				if closer, ok := p.(interface{ Close() error }); ok {
-					_ = closer.Close()
-				}
-			}
-			for _, p := range parsedConfig.RuleProviders {
-				if closer, ok := p.(interface{ Close() error }); ok {
-					_ = closer.Close()
-				}
-			}
-		}
-	}()
-	applyConfig := currentConfig
-	if backendManaged.Load() {
-		applyConfig = embeddedExecutorConfig(currentConfig, isRunning)
-	}
-	executor.ApplyConfig(applyConfig, true)
-	publishTrafficProxies(parsedConfig.Proxies, parsedConfig.Providers)
-	watchResolvers()
-	close(applyFinished)
-	<-cancelFinished
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	log.Infoln("[Setup] executor.ApplyConfig took %s", time.Since(applyStart))
-	go runtime.GC()
-	currentConfig.General.Tun.Enable = pendingTunEnable
-	// External-controller lifecycle is independent from TUN start/stop.
-	// Recreate API server during setup so it survives app restarts without
-	// requiring a manual UI toggle.
-	if currentConfig.Controller.ExternalUI != "" {
-		route.SetUIPath(currentConfig.Controller.ExternalUI)
-	}
-	if backendManaged.Load() {
-		if err := applyBackendController(ctx, currentConfig.Controller); err != nil {
-			return err
-		}
-	} else {
-		route.ReCreateServer(&route.Config{Addr: currentConfig.Controller.ExternalController})
-	}
-	patchSelectGroup(params.SelectedMap)
-	updateListeners()
+	parsedConfig := parseEngineConfig(raw)
+	setCoreLogLevel(parseCoreLogLevel(parsedConfig.General.LogLevel))
 
-	// Kick off pings immediately so the UI shows latencies as soon as the
-	// profile loads, without waiting for the user to start TUN or for each
-	// provider's own healthcheck-interval to elapse. The forwarder is started
-	// here (not only on Start) and keeps running until shutdown.
+	applyStart := time.Now()
+	requireEngine := runtime.GOOS == "android" || hasConcordDriverOverride()
+	if !engine.Connected() {
+		var initErr error
+		if home := engine.HomeDir(); home != "" {
+			initErr = engine.Init(ctx, home, int(version.Load()))
+		}
+		if !engine.Connected() {
+			if requireEngine {
+				if initErr != nil {
+					return initErr
+				}
+				return errConcordUnavailable
+			}
+			if initErr != nil && !errors.Is(initErr, errConcordUnavailable) {
+				return initErr
+			}
+		}
+	}
+	if requireEngine || engine.Connected() {
+		if err := engine.ApplyConfig(ctx, raw, params.SelectedMap, currentTestURL); err != nil {
+			if !fallback {
+				return err
+			}
+			coreLogErrorf("[Config] concord config.apply failed, falling back to default: %v", err)
+			raw = defaultRawConfigMap()
+			parsedConfig = parseEngineConfig(raw)
+			if fbErr := engine.ApplyConfig(ctx, raw, nil, currentTestURL); fbErr != nil {
+				return fbErr
+			}
+		}
+		if isRunning {
+			if err := engine.StartEngine(ctx); err != nil {
+				coreLogWarnf("[Setup] concord engine.start after apply failed: %v", err)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	currentConfig = parsedConfig
+	currentRuntimeRawConfig = cloneRuntimeRawConfig(raw)
+	pendingTunEnable = currentConfig.General.Tun.Enable
+	coreLogInfof("[Setup] concord config.apply took %s", time.Since(applyStart))
+	go runtime.GC()
+
+	// External-controller lifecycle is independent from TUN start/stop.
+	if err := applyBackendController(ctx, currentConfig.Controller); err != nil {
+		return err
+	}
+
+	// Kick off provider health checks so latencies populate immediately.
 	runInitialProviderHealthChecks()
 	startHealthCheckForwarder()
 
-	// Notify Flutter that all providers are loaded
 	sendMessage(Message{
 		Type: LoadedMessage,
 		Data: "all",
 	})
 
-	return err
+	return nil
 }
 
-func rawConfigMap(raw *config.RawConfig) map[string]any {
-	if raw == nil {
-		return map[string]any{}
-	}
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return map[string]any{}
-	}
-	result := map[string]any{}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return map[string]any{}
-	}
-	return result
-}
-
-// applyRuntimeUpdateToSnapshot keeps the core-owned, effective config in sync
-// with successful live updates. This is intentionally adjacent to updateConfig:
-// Flutter's compiled plan is not authoritative after a live mutation.
 func applyRuntimeUpdateToSnapshot(params *UpdateParams) {
 	if params == nil {
 		return
@@ -568,13 +675,13 @@ func applyRuntimeUpdateToSnapshot(params *UpdateParams) {
 		currentRuntimeRawConfig["sniffing"] = *params.Sniffing
 	}
 	if params.FindProcessMode != nil {
-		currentRuntimeRawConfig["find-process-mode"] = params.FindProcessMode.String()
+		currentRuntimeRawConfig["find-process-mode"] = *params.FindProcessMode
 	}
 	if params.Mode != nil {
-		currentRuntimeRawConfig["mode"] = params.Mode.String()
+		currentRuntimeRawConfig["mode"] = *params.Mode
 	}
 	if params.LogLevel != nil {
-		currentRuntimeRawConfig["log-level"] = params.LogLevel.String()
+		currentRuntimeRawConfig["log-level"] = *params.LogLevel
 	}
 	if params.IPv6 != nil {
 		currentRuntimeRawConfig["ipv6"] = *params.IPv6
@@ -602,7 +709,7 @@ func applyRuntimeUpdateToSnapshot(params *UpdateParams) {
 			tun["device"] = *params.Tun.Device
 		}
 		if params.Tun.Stack != nil {
-			tun["stack"] = params.Tun.Stack.String()
+			tun["stack"] = *params.Tun.Stack
 		}
 		if params.Tun.DNSHijack != nil {
 			tun["dns-hijack"] = *params.Tun.DNSHijack
@@ -616,18 +723,102 @@ func applyRuntimeUpdateToSnapshot(params *UpdateParams) {
 	}
 }
 
+var concordRuleKindToClash = map[string]string{
+	"Domain":              "DOMAIN",
+	"DomainSuffix":        "DOMAIN-SUFFIX",
+	"DomainKeyword":       "DOMAIN-KEYWORD",
+	"DomainRegex":         "DOMAIN-REGEX",
+	"DomainWildcard":      "DOMAIN-WILDCARD",
+	"GeoSite":             "GEOSITE",
+	"GeoIP":               "GEOIP",
+	"SrcGeoIP":            "SRC-GEOIP",
+	"IPASN":               "IP-ASN",
+	"SrcIPASN":            "SRC-IP-ASN",
+	"IPCIDR":              "IP-CIDR",
+	"SrcIPCIDR":           "SRC-IP-CIDR",
+	"IPSuffix":            "IP-SUFFIX",
+	"SrcIPSuffix":         "SRC-IP-SUFFIX",
+	"SrcPort":             "SRC-PORT",
+	"DstPort":             "DST-PORT",
+	"InPort":              "IN-PORT",
+	"DSCP":                "DSCP",
+	"InUser":              "IN-USER",
+	"InName":              "IN-NAME",
+	"RematchName":         "REMATCH-NAME",
+	"InType":              "IN-TYPE",
+	"ProcessName":         "PROCESS-NAME",
+	"ProcessPath":         "PROCESS-PATH",
+	"ProcessNameRegex":    "PROCESS-NAME-REGEX",
+	"ProcessPathRegex":    "PROCESS-PATH-REGEX",
+	"ProcessNameWildcard": "PROCESS-NAME-WILDCARD",
+	"ProcessPathWildcard": "PROCESS-PATH-WILDCARD",
+	"RuleSet":             "RULE-SET",
+	"Network":             "NETWORK",
+	"Uid":                 "UID",
+	"SubRules":            "SUB-RULES",
+	"URLRegex":            "URL-REGEX",
+	"UserAgent":           "USER-AGENT",
+	"Script":              "SCRIPT",
+	"Match":               "MATCH",
+	"AND":                 "AND",
+	"OR":                  "OR",
+	"NOT":                 "NOT",
+}
+
+func formatConcordRuleForSnapshot(r concordRuleEntry) string {
+	kind := r.Type
+	if mapped, ok := concordRuleKindToClash[kind]; ok {
+		kind = mapped
+	} else {
+		kind = strings.ToUpper(kind)
+	}
+	if r.Payload != "" {
+		return kind + "," + r.Payload + "," + r.Target
+	}
+	return kind + "," + r.Target
+}
+
 func handleRuntimeSnapshot() *RuntimeSnapshot {
 	runLock.RLock()
-	defer runLock.RUnlock()
+	cfg := cloneRuntimeRawConfig(currentRuntimeRawConfig)
+	listeners := currentListenerPorts()
+	running := isRunning
+
+	var liveRules []string
+	if engine.Connected() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		rules, err := engine.Rules(ctx)
+		cancel()
+		if err == nil && len(rules) > 0 {
+			liveRules = make([]string, 0, len(rules))
+			for _, r := range rules {
+				liveRules = append(liveRules, formatConcordRuleForSnapshot(r))
+			}
+		}
+	}
+	runLock.RUnlock()
+	if len(liveRules) > 0 {
+		cfg["rule"] = liveRules
+	} else if _, hasRule := cfg["rule"]; !hasRule {
+		if rawRules, hasRules := cfg["rules"]; hasRules {
+			cfg["rule"] = rawRules
+		} else {
+			cfg["rule"] = []string{}
+		}
+	}
+
 	return &RuntimeSnapshot{
-		Config:    cloneRuntimeRawConfig(currentRuntimeRawConfig),
-		Listeners: listener.GetPorts(),
-		Running:   isRunning,
+		Config:    cfg,
+		Listeners: listeners,
+		Running:   running,
 		TunUp:     tunUp.Load(),
 	}
 }
 
 func cloneRuntimeRawConfig(source map[string]any) map[string]any {
+	if source == nil {
+		return map[string]any{}
+	}
 	data, err := json.Marshal(source)
 	if err != nil {
 		return map[string]any{}
@@ -642,6 +833,16 @@ func cloneRuntimeRawConfig(source map[string]any) map[string]any {
 func UnmarshalJson(data []byte, v any) error {
 	decoder := json.NewDecoder(b.NewReader(data))
 	decoder.UseNumber()
-	err := decoder.Decode(v)
-	return err
+	return decoder.Decode(v)
+}
+
+func parseYAMLConfigBytes(raw []byte) (map[string]any, error) {
+	var parsed map[string]any
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	if parsed == nil {
+		parsed = map[string]any{}
+	}
+	return parsed, nil
 }

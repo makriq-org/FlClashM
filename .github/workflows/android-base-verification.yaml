@@ -30,6 +30,7 @@ permissions: {}
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   NDK_VERSION: "28.0.13004108"
+  RUST_VERSION: "1.100.0"
   GRADLE_OPTS: "-Dorg.gradle.caching=true"
 
 jobs:
@@ -83,7 +84,7 @@ jobs:
           else
             changed_files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
 
-            if grep -Eq '^(\.github/(workflows/|actions/)|analysis_options\.yaml$|android/|assets/|plugins/|core/|lib/|pubspec\.(yaml|lock)$|setup\.dart$|test/(product|tool|upstream_ui)/|tool/|Makefile$|CHANGELOG\.md$|\.github/(pre_)?release_template\.md$)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/(workflows/|actions/)|analysis_options\.yaml$|android/|assets/|plugins/|core/|third_party/concord$|lib/|pubspec\.(yaml|lock)$|setup\.dart$|test/(product|tool|upstream_ui)/|tool/|Makefile$|CHANGELOG\.md$|\.github/(pre_)?release_template\.md$)' <<< "$changed_files"; then
               verification=true
             fi
 
@@ -91,15 +92,15 @@ jobs:
               codegen=true
             fi
 
-            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|assets/|plugins/|core/|lib/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/|soar_client/))' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|assets/|plugins/|core/|third_party/concord$|lib/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|build_concord\.sh$|patches/|runtime_go_modules/|soar_client/))' <<< "$changed_files"; then
               android=true
             fi
 
-            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|plugins/|core/|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/runtime/)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|plugins/|core/|third_party/concord$|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|build_concord\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/runtime/)' <<< "$changed_files"; then
               full_matrix=true
             fi
 
-            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|\.github/scripts/run-android-emulator-e2e\.sh$|android/|plugins/|core/|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/(android|backend|bootstrap|runtime)/|lib/clash/|lib/(application|controller|main|state)\.dart$)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|\.github/scripts/run-android-emulator-e2e\.sh$|android/|plugins/|core/|third_party/concord$|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|build_concord\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/(android|backend|bootstrap|runtime)/|lib/clash/|lib/(application|controller|main|state)\.dart$)' <<< "$changed_files"; then
               e2e=true
             fi
           fi
@@ -223,6 +224,7 @@ jobs:
         include:
           - arch: arm
             target-platform: android-arm
+            rust-target: armv7-linux-androideabi
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -249,6 +251,20 @@ jobs:
         uses: ./.github/actions/setup-android-go
         with:
           arch: ${{ matrix.arch }}
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" \
+            --profile minimal \
+            --target "${{ matrix.rust-target }}"
+          rustup default "${RUST_VERSION}"
+
+      - name: Cache Concord Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "third_party/concord -> target"
+          key: concord-${{ matrix.rust-target }}
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Build Android core smoke artifact
         run: dart setup.dart android --arch ${{ matrix.arch }} --out core
@@ -302,6 +318,20 @@ jobs:
         uses: ./.github/actions/setup-android-go
         with:
           arch: amd64
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" \
+            --profile minimal \
+            --target x86_64-linux-android
+          rustup default "${RUST_VERSION}"
+
+      - name: Cache Concord Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "third_party/concord -> target"
+          key: concord-x86_64-linux-android
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Build x86_64 core and runtime assets
         run: dart setup.dart android --arch amd64 --out core

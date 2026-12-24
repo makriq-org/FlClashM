@@ -9,9 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/metacubex/mihomo/common/yaml"
-	cp "github.com/metacubex/mihomo/constant/provider"
-	rp "github.com/metacubex/mihomo/rules/provider"
+	"go.yaml.in/yaml/v3"
 )
 
 type RuleSetInfo struct {
@@ -32,34 +30,33 @@ func CompileRules(buf []byte, allowEmpty bool) (*RuleSetInfo, []byte, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return ruleSetInfo(cp.MrsRule, behavior), nil, nil
+		return ruleSetInfo(formatMrs, behavior), nil, nil
 	}
 	format, entries := ruleSetEntries(buf)
 	if len(entries) == 0 && allowEmpty {
-		return ruleSetInfo(format, cp.Classical), nil, nil
+		return ruleSetInfo(format, behaviorClassical), nil, nil
 	}
 	behavior, keys, err := classifyRuleSet(entries)
 	if err != nil {
 		return nil, nil, err
 	}
 	info := ruleSetInfo(format, behavior)
-	if behavior == cp.Classical {
+	if behavior == behaviorClassical {
 		return info, nil, nil
 	}
-	var mrs bytes.Buffer
-	// With an in-memory writer the only failure left is that no key parsed.
-	if err := rp.ConvertToMrs([]byte(strings.Join(keys, "\n")), behavior, cp.TextRule, &mrs); err != nil {
+	mrs, err := encodeMrs(behavior, keys)
+	if err != nil {
 		return nil, nil, errRuleSetEmpty
 	}
-	return info, mrs.Bytes(), nil
+	return info, mrs, nil
 }
 
-func ruleSetInfo(format cp.RuleFormat, behavior cp.RuleBehavior) *RuleSetInfo {
-	formats := map[cp.RuleFormat]string{cp.YamlRule: "yaml", cp.TextRule: "text", cp.MrsRule: "mrs"}
+func ruleSetInfo(format ruleFormat, behavior ruleBehavior) *RuleSetInfo {
+	formats := map[ruleFormat]string{formatYaml: "yaml", formatText: "text", formatMrs: "mrs"}
 	return &RuleSetInfo{Behavior: strings.ToLower(behavior.String()), Format: formats[format]}
 }
 
-func ruleSetEntries(buf []byte) (cp.RuleFormat, []string) {
+func ruleSetEntries(buf []byte) (ruleFormat, []string) {
 	var schema struct {
 		Payload *[]string `yaml:"payload"`
 		Rules   *[]string `yaml:"rules"`
@@ -76,7 +73,7 @@ func ruleSetEntries(buf []byte) (cp.RuleFormat, []string) {
 				}
 			}
 		}
-		return cp.YamlRule, entries
+		return formatYaml, entries
 	}
 	var entries []string
 	for _, line := range strings.Split(string(buf), "\n") {
@@ -86,12 +83,12 @@ func ruleSetEntries(buf []byte) (cp.RuleFormat, []string) {
 		}
 		entries = append(entries, line)
 	}
-	return cp.TextRule, entries
+	return formatText, entries
 }
 
-func classifyRuleSet(entries []string) (cp.RuleBehavior, []string, error) {
+func classifyRuleSet(entries []string) (ruleBehavior, []string, error) {
 	if len(entries) == 0 {
-		return cp.Classical, nil, errRuleSetEmpty
+		return behaviorClassical, nil, errRuleSetEmpty
 	}
 	if slices.ContainsFunc(entries, func(entry string) bool { return strings.Contains(entry, ",") }) {
 		behavior, keys := classifyClassical(entries)
@@ -105,49 +102,49 @@ func classifyRuleSet(entries []string) (cp.RuleBehavior, []string, error) {
 	}
 	switch len(cidrs) {
 	case 0:
-		return cp.Domain, entries, nil
+		return behaviorDomain, entries, nil
 	case len(entries):
-		return cp.IPCIDR, cidrs, nil
+		return behaviorIPCIDR, cidrs, nil
 	}
-	return cp.Classical, nil, errRuleSetMixed
+	return behaviorClassical, nil, errRuleSetMixed
 }
 
-func classifyClassical(entries []string) (cp.RuleBehavior, []string) {
+func classifyClassical(entries []string) (ruleBehavior, []string) {
 	domains := make([]string, 0, len(entries))
 	cidrs := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		ruleType, value, ok := strings.Cut(entry, ",")
 		if !ok || strings.Contains(value, ",") {
-			return cp.Classical, nil
+			return behaviorClassical, nil
 		}
 		value = strings.TrimSpace(value)
 		switch strings.ToUpper(strings.TrimSpace(ruleType)) {
 		case "DOMAIN":
 			if !plainDomain(value) {
-				return cp.Classical, nil
+				return behaviorClassical, nil
 			}
 			domains = append(domains, value)
 		case "DOMAIN-SUFFIX":
 			if !plainDomain(value) {
-				return cp.Classical, nil
+				return behaviorClassical, nil
 			}
 			domains = append(domains, "+."+value)
 		case "IP-CIDR", "IP-CIDR6":
 			if _, err := netip.ParsePrefix(value); err != nil {
-				return cp.Classical, nil
+				return behaviorClassical, nil
 			}
 			cidrs = append(cidrs, value)
 		default:
-			return cp.Classical, nil
+			return behaviorClassical, nil
 		}
 	}
 	switch {
 	case len(cidrs) == 0:
-		return cp.Domain, domains
+		return behaviorDomain, domains
 	case len(domains) == 0:
-		return cp.IPCIDR, cidrs
+		return behaviorIPCIDR, cidrs
 	}
-	return cp.Classical, nil
+	return behaviorClassical, nil
 }
 
 // A domain set reads a leading dot, "+" and "*" as wildcards.

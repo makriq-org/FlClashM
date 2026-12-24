@@ -7,32 +7,38 @@ import (
 
 	prepare "core/backend/compile"
 	"core/profilecodec"
-	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // Definitions come only from the applied private config or a trusted engine
 // provider cache; the UI supplies a name, never a file path or a URL to fetch.
 func readBackendProxyDefinition(ctx context.Context, name string) (map[string]any, error) {
-	runLock.Lock()
-	proxy := proxiesWithProviders()[name]
-	if proxy == nil {
-		runLock.Unlock()
+	if engine.Connected() {
+		if def, err := engine.ProxyDefinition(ctx, name); err == nil && len(def) > 0 {
+			return def, nil
+		}
+	}
+
+	runLock.RLock()
+	proxies := proxiesWithDescriptions()
+	proxyMap, _ := proxies[name].(map[string]any)
+	encoded, err := json.Marshal(currentRuntimeRawConfig)
+	runLock.RUnlock()
+	if proxyMap == nil {
 		return nil, errors.New("proxy not found")
 	}
-	provider := proxy.ProxyInfo().ProviderName
-	encoded, err := json.Marshal(currentRuntimeRawConfig)
-	runLock.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	var config map[string]any
-	if err = json.Unmarshal(encoded, &config); err != nil {
+	provider, _ := proxyMap["provider-name"].(string)
+
+	var cfg map[string]any
+	if err = json.Unmarshal(encoded, &cfg); err != nil {
 		return nil, err
 	}
-	definitions, _ := config["proxies"].([]any)
+	definitions, _ := cfg["proxies"].([]any)
 	override := map[string]any{}
 	if provider != "" {
-		providers, _ := config["proxy-providers"].(map[string]any)
+		providers, _ := cfg["proxy-providers"].(map[string]any)
 		mapping, _ := providers[provider].(map[string]any)
 		if mapping == nil {
 			return nil, errors.New("provider definition unavailable")
@@ -93,16 +99,18 @@ func inspectBackendProxy(_ context.Context, name string) (map[string]any, error)
 	if name == "" {
 		return nil, errors.New("proxy name is required")
 	}
-	runLock.Lock()
-	proxy := proxiesWithProviders()[name]
+	runLock.RLock()
+	proxies := proxiesWithDescriptions()
 	proxyDescMu.RLock()
 	serverDesc := proxyDescriptions[name]
 	proxyDescMu.RUnlock()
-	runLock.Unlock()
-	if proxy == nil {
+	runLock.RUnlock()
+
+	rawItem, ok := proxies[name]
+	if !ok || rawItem == nil {
 		return nil, errors.New("proxy not found")
 	}
-	raw, err := json.Marshal(proxy)
+	raw, err := json.Marshal(rawItem)
 	if err != nil {
 		return nil, err
 	}
@@ -121,17 +129,6 @@ func inspectBackendProxy(_ context.Context, name string) (map[string]any, error)
 		item["history"] = history[len(history)-10:]
 	}
 	delete(item, "extra")
-	active := 0
-	if snap := statistic.DefaultManager.Snapshot(); snap != nil {
-		for _, conn := range snap.Connections {
-			for _, hop := range conn.Chain {
-				if hop == name {
-					active++
-					break
-				}
-			}
-		}
-	}
-	item["activeConnections"] = active
+	item["activeConnections"] = engine.ActiveConnectionsForProxy(name)
 	return item, nil
 }

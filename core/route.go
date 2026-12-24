@@ -7,20 +7,17 @@ import (
 	"time"
 )
 
-// mihomo has no hook for a health check moving a URLTest or Fallback pick, so
-// the picks are re-read on this timer while the host watches.
 const routePollInterval = time.Second
 
 type routeTracker struct {
-	mu               sync.Mutex
-	epoch            uint64
-	picksVersion     uint64
-	picks            map[string]string
-	providerVersions map[string]uint32
-	ruleSets         map[string]any
-	watched          bool
-	watchSeq         uint64
-	stopPoll         context.CancelFunc
+	mu             sync.Mutex
+	epoch          uint64
+	picksVersion   uint64
+	picks          map[string]string
+	providerStamps map[string]int64
+	watched        bool
+	watchSeq       uint64
+	stopPoll       context.CancelFunc
 }
 
 var (
@@ -87,52 +84,63 @@ func routeStamp() (epoch, picksVersion uint64) {
 	return currentRoute.epoch, currentRoute.picksVersion
 }
 
-func readPicks() (map[string]string, map[string]uint32) {
-	picks := map[string]string{}
-	for name, proxy := range allProxies() {
-		if group, ok := adapterAs[pickableGroup](proxy); ok {
-			picks[name] = group.Now()
+func readPicks() (picks map[string]string, picksOK bool, stamps map[string]int64, stampsOK bool) {
+	picks = map[string]string{}
+	stamps = map[string]int64{}
+
+	if engine.Connected() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		groups, err := engine.ProxyGroups(ctx)
+		if err == nil && groups != nil {
+			picksOK = true
+			for _, g := range groups.Groups {
+				if g.Now != "" {
+					picks[g.Name] = g.Now
+				}
+			}
+		}
+		providers, err := engine.Providers(ctx)
+		if err == nil {
+			stampsOK = true
+			for _, p := range providers {
+				var ts int64
+				if p.UpdatedAt != nil {
+					ts = *p.UpdatedAt
+				}
+				stamps[p.Type+":"+p.Name] = ts
+			}
+		}
+		cancel()
+		return picks, picksOK, stamps, stampsOK
+	}
+
+	// Fallback for unit tests using testProxies without libconcord.so.
+	testProxiesMu.RLock()
+	for name, proxy := range testProxies {
+		if pick := proxy.Pick(); pick != nil {
+			picks[name] = pick.Name()
 		}
 	}
-	providers := providersSnapshot()
-	versions := make(map[string]uint32, len(providers))
-	for name, p := range providers {
-		versions[name] = p.Version()
-	}
-	return picks, versions
+	testProxiesMu.RUnlock()
+	return picks, true, stamps, true
 }
 
-// mihomo swaps in a new strategy each time a rule set, manually or on its
-// interval, loads new content.
-func readRuleSets() map[string]any {
-	providers := ruleProvidersSnapshot()
-	ruleSets := make(map[string]any, len(providers))
-	for name, p := range providers {
-		ruleSets[name] = p.Strategy()
-	}
-	return ruleSets
-}
-
-// A provider that swapped its list is a structural change: the names may
-// survive while the servers behind them do not. The caller holds selectMu.
+// A provider that swapped its list is a structural change. The caller holds selectMu.
 func refreshRouteLocked(structural bool) {
-	picks, versions := readPicks()
-	ruleSets := readRuleSets()
+	picks, picksOK, stamps, stampsOK := readPicks()
 
 	currentRoute.mu.Lock()
-	if currentRoute.providerVersions != nil && !maps.Equal(versions, currentRoute.providerVersions) {
-		structural = true
+	if stampsOK {
+		if currentRoute.providerStamps != nil && !maps.Equal(stamps, currentRoute.providerStamps) {
+			structural = true
+		}
+		currentRoute.providerStamps = stamps
 	}
-	if currentRoute.ruleSets != nil && !maps.Equal(ruleSets, currentRoute.ruleSets) {
-		structural = true
-	}
-	currentRoute.providerVersions = versions
-	currentRoute.ruleSets = ruleSets
 	if structural {
 		currentRoute.epoch++
 	}
 	changed := structural
-	if !maps.Equal(picks, currentRoute.picks) {
+	if picksOK && !maps.Equal(picks, currentRoute.picks) {
 		currentRoute.picks = picks
 		currentRoute.picksVersion++
 		changed = true
@@ -179,8 +187,6 @@ func handleWatchRoute(watch bool, seq uint64) RouteState {
 	return routeStateLocked()
 }
 
-// The stop takes its own place in the call order: a watch dispatched before
-// it, the newest one included, may still be waiting to run.
 func stopRouteWatch() {
 	currentRoute.mu.Lock()
 	defer currentRoute.mu.Unlock()
@@ -196,8 +202,6 @@ func stopRoutePollLocked() {
 	}
 }
 
-// With the listeners down the host pins every probe to DIRECT, so the picks
-// do not matter until they come back.
 func pollRoute(ctx context.Context) {
 	ticker := time.NewTicker(routePollInterval)
 	defer ticker.Stop()

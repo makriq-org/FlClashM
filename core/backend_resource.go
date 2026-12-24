@@ -6,12 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-
-	proxyprovider "github.com/metacubex/mihomo/adapter/provider"
-	"github.com/metacubex/mihomo/constant"
-	cp "github.com/metacubex/mihomo/constant/provider"
-	ruleprovider "github.com/metacubex/mihomo/rules/provider"
-	"github.com/metacubex/mihomo/tunnel"
+	"strings"
 )
 
 // A UI resource name is resolved against the current engine namespace. The UI
@@ -21,30 +16,25 @@ func readBackendProviderResource(ctx context.Context, name, kind string) ([]byte
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	runLock.Lock()
-	var provider cp.Provider
-	switch kind {
-	case "proxy":
-		provider = tunnel.Providers()[name]
-	case "rule":
-		provider = tunnel.RuleProviders()[name]
-	default:
-		runLock.Unlock()
+	if kind != "proxy" && kind != "rule" {
 		return nil, errors.New("unsupported provider type")
 	}
-	if provider == nil || provider.VehicleType() == cp.Compatible || provider.VehicleType() == cp.Inline {
-		runLock.Unlock()
-		return nil, errors.New("provider has no cached resource")
-	}
+	home := engine.HomeDir()
 	var path string
-	switch provider := provider.(type) {
-	case *proxyprovider.ProxySetProvider:
-		path = provider.Vehicle().Path()
-	case *ruleprovider.RuleSetProvider:
-		path = provider.Vehicle().Path()
+	if engine.Connected() {
+		info, err := engine.Provider(ctx, name)
+		if err != nil || info == nil {
+			return nil, errors.New("provider has no cached resource")
+		}
+		if !strings.EqualFold(info.Type, kind) {
+			return nil, errors.New("provider has no cached resource")
+		}
+		vehicle := strings.ToLower(info.VehicleType)
+		if vehicle == "compatible" || vehicle == "inline" {
+			return nil, errors.New("provider has no cached resource")
+		}
+		path = info.Path
 	}
-	home := constant.Path.HomeDir()
-	runLock.Unlock()
 	if path == "" {
 		return nil, errors.New("provider has no cached resource")
 	}

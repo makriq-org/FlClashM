@@ -3,26 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"math"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outboundgroup"
-	"github.com/metacubex/mihomo/adapter/provider"
-	"github.com/metacubex/mihomo/constant"
-	cp "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/tunnel"
 )
 
 func TestLegacyDelayPayloadMeasuresTheRequestedNode(t *testing.T) {
 	server := probeServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		// URLTest reports milliseconds; make a successful result nonzero.
 		time.Sleep(5 * time.Millisecond)
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -47,34 +37,37 @@ func TestLegacyDelayPayloadMeasuresTheRequestedNode(t *testing.T) {
 	}
 }
 
-func TestProxyDiagnosticsHideOnlySyntheticGlobalAndKeepProfileOrder(t *testing.T) {
-	for _, providerName := range []string{provider.ReservedName, "configured-global"} {
-		t.Run(providerName, func(t *testing.T) {
-			members := []constant.Proxy{namedProxy("DIRECT")}
-			pd, err := provider.NewCompatibleProvider(providerName, members, provider.NewHealthCheck(members, "", 0, 0, true, nil))
-			if err != nil {
-				t.Fatal(err)
-			}
-			selector, err := outboundgroup.NewSelector(outboundgroup.GroupCommonOption{Name: "GLOBAL"}, outboundgroup.SelectorOption{}, namedProxy("COMPATIBLE"), []cp.ProxyProvider{pd})
-			if err != nil {
-				t.Fatal(err)
-			}
-			proxies := map[string]constant.Proxy{"GLOBAL": adapter.NewProxy(selector), "DIRECT": members[0]}
-			for _, name := range []string{"z-group", "a-group"} {
-				group, err := outboundgroup.NewSelector(outboundgroup.GroupCommonOption{Name: name}, outboundgroup.SelectorOption{}, namedProxy("COMPATIBLE"), []cp.ProxyProvider{pd})
-				if err != nil {
-					t.Fatal(err)
+func TestProxyDiagnosticsKeepProfileOrderAndGlobalHidden(t *testing.T) {
+	for _, hidden := range []bool{true, false} {
+		name := "visible-global"
+		if hidden {
+			name = "hidden-global"
+		}
+		t.Run(name, func(t *testing.T) {
+			withMockConcord(t, func(method string, _ json.RawMessage, _ *mockConcordSession) (any, error) {
+				if method == "proxy.groups" {
+					return concordProxyGroups{
+						Order: []string{"GLOBAL", "z-group", "a-group"},
+						Groups: []concordGroupInfo{
+							{Name: "GLOBAL", Type: "Selector", All: []string{"DIRECT"}, Now: "DIRECT", Hidden: hidden},
+							{Name: "z-group", Type: "Selector", All: []string{"DIRECT"}, Now: "DIRECT"},
+							{Name: "a-group", Type: "Selector", All: []string{"DIRECT"}, Now: "DIRECT"},
+						},
+						Nodes: []concordNodeInfo{
+							{Name: "DIRECT", Type: "Direct"},
+						},
+					}, nil
 				}
-				proxies[name] = adapter.NewProxy(group)
-			}
-			previousConfig := currentRuntimeRawConfig
-			previousProxies, previousProviders := tunnel.Proxies(), tunnel.Providers()
-			t.Cleanup(func() {
-				currentRuntimeRawConfig = previousConfig
-				tunnel.UpdateProxies(previousProxies, previousProviders)
+				return nil, nil
 			})
-			currentRuntimeRawConfig = map[string]any{"proxy-groups": []any{map[string]any{"name": "z-group"}, map[string]any{"name": "a-group"}}}
-			tunnel.UpdateProxies(proxies, nil)
+			previousConfig := currentRuntimeRawConfig
+			t.Cleanup(func() { currentRuntimeRawConfig = previousConfig })
+			currentRuntimeRawConfig = map[string]any{
+				"proxy-groups": []any{
+					map[string]any{"name": "z-group"},
+					map[string]any{"name": "a-group"},
+				},
+			}
 			value, err, handled := diagnosticAction(&Action{Method: "getProxiesData"})
 			if !handled || err != nil {
 				t.Fatalf("diagnostic request rejected: %v", err)
@@ -84,8 +77,8 @@ func TestProxyDiagnosticsHideOnlySyntheticGlobalAndKeepProfileOrder(t *testing.T
 				t.Fatalf("profile group order lost: %v", view.All)
 			}
 			global := view.Proxies["GLOBAL"].(map[string]any)
-			if got := global["hidden"] == true; got != (providerName == provider.ReservedName) {
-				t.Fatalf("GLOBAL hidden=%v for provider %q", global["hidden"], providerName)
+			if got := global["hidden"] == true; got != hidden {
+				t.Fatalf("GLOBAL hidden=%v, want %v", global["hidden"], hidden)
 			}
 		})
 	}
@@ -183,68 +176,52 @@ func TestMissingDelayProxyKeepsRequestedURL(t *testing.T) {
 	}
 }
 
-func TestExternalProviderActionsUseLiveTunnelProviders(t *testing.T) {
-	home := t.TempDir()
-	previousHome := constant.Path.HomeDir()
-	constant.SetHomeDir(home)
-	t.Cleanup(func() { constant.SetHomeDir(previousHome) })
-	path := filepath.Join(home, "sub.yaml")
-	initial := "proxies:\n  - {name: node-a, type: socks5, server: 127.0.0.1, port: 1080}\n"
-	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
-		t.Fatal(err)
-	}
-	// Do not call p.Initial(): for a file provider that starts mihomo's
-	// fswatch goroutine, which races on Fetcher.hash when SideUpdate writes
-	// the file. handleUpdateExternalProvider loads the initial file directly.
-	p, err := provider.ParseProxyProvider("sub", map[string]any{
-		"type": "file",
-		"path": path,
-	}, tunnel.Tunnel)
-	if err != nil {
-		t.Fatal(err)
-	}
-	previousProxies, previousProviders := tunnel.Proxies(), tunnel.Providers()
-	runLock.Lock()
-	previousCached := externalProviders
-	externalProviders = map[string]cp.Provider{}
-	runLock.Unlock()
-	t.Cleanup(func() {
-		tunnel.UpdateProxies(previousProxies, previousProviders)
-		runLock.Lock()
-		externalProviders = previousCached
-		runLock.Unlock()
-		if closer, ok := p.(io.Closer); ok {
-			_ = closer.Close()
+func TestExternalProviderActionsForwardToConcord(t *testing.T) {
+	var updated atomic.Bool
+	var sideloaded atomic.Bool
+	withMockConcord(t, func(method string, params json.RawMessage, _ *mockConcordSession) (any, error) {
+		switch method {
+		case "provider.update":
+			var p struct{ Name string }
+			if json.Unmarshal(params, &p) == nil && p.Name == "sub" {
+				updated.Store(true)
+			}
+			return map[string]any{}, nil
+		case "provider.sideLoad":
+			var p struct{ Name, Data string }
+			if json.Unmarshal(params, &p) == nil && p.Name == "sub" && strings.Contains(p.Data, "node-b") {
+				sideloaded.Store(true)
+			}
+			return map[string]any{}, nil
 		}
+		return nil, nil
 	})
-	tunnel.UpdateProxies(previousProxies, map[string]cp.ProxyProvider{"sub": p})
 
 	updateDone := make(chan string, 1)
 	handleUpdateExternalProvider("sub", func(value string) { updateDone <- value })
 	select {
 	case msg := <-updateDone:
 		if msg != "" {
-			t.Fatalf("handleUpdateExternalProvider failed with empty cache: %q", msg)
+			t.Fatalf("handleUpdateExternalProvider failed: %q", msg)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("handleUpdateExternalProvider timed out")
 	}
-	if proxies := p.Proxies(); len(proxies) != 1 || proxies[0].Name() != "node-a" {
-		t.Fatalf("update did not load live provider: %+v", proxies)
+	if !updated.Load() {
+		t.Fatal("provider.update was not forwarded to Concord")
 	}
 
-	sideloaded := "proxies:\n  - {name: node-b, type: socks5, server: 127.0.0.1, port: 1081}\n"
 	sideloadDone := make(chan string, 1)
-	handleSideLoadExternalProvider("sub", []byte(sideloaded), func(value string) { sideloadDone <- value })
+	handleSideLoadExternalProvider("sub", []byte("proxies:\n  - {name: node-b, type: socks5, server: 127.0.0.1, port: 1081}\n"), func(value string) { sideloadDone <- value })
 	select {
 	case msg := <-sideloadDone:
 		if msg != "" {
-			t.Fatalf("handleSideLoadExternalProvider failed with empty cache: %q", msg)
+			t.Fatalf("handleSideLoadExternalProvider failed: %q", msg)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("handleSideLoadExternalProvider timed out")
 	}
-	if proxies := p.Proxies(); len(proxies) != 1 || proxies[0].Name() != "node-b" {
-		t.Fatalf("sideload did not update live provider: %+v", proxies)
+	if !sideloaded.Load() {
+		t.Fatal("provider.sideLoad was not forwarded to Concord")
 	}
 }

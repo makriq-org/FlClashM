@@ -15,13 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outboundgroup"
-	"github.com/metacubex/mihomo/constant"
-	cp "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/tunnel"
-	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 const (
@@ -30,45 +23,73 @@ const (
 	maxDiagnosticBytes              = 1 << 20
 )
 
-// Route tracking is a projection of the coordinator-owned engine. It never
-// applies settings or selections. Follow the existing engine lock order.
+// Route tracking is a projection of the coordinator-owned engine.
 var selectMu = &runLock
 var methodCallSeq atomic.Uint64
 
-type pickableGroup interface {
-	outboundgroup.ProxyGroup
-	outboundgroup.SelectAble
+// Optional test proxy registry for unit tests without libconcord.so.
+var (
+	testProxiesMu sync.RWMutex
+	testProxies   map[string]engineProxy
+)
+
+func setTestProxies(proxies map[string]engineProxy) func() {
+	testProxiesMu.Lock()
+	prev := testProxies
+	testProxies = proxies
+	testProxiesMu.Unlock()
+	return func() {
+		testProxiesMu.Lock()
+		testProxies = prev
+		testProxiesMu.Unlock()
+	}
 }
 
-func allProxies() map[string]constant.Proxy             { return proxiesWithProviders() }
-func lookupProxy(name string) constant.Proxy            { return allProxies()[name] }
-func providersSnapshot() map[string]cp.ProxyProvider    { return tunnel.Providers() }
-func ruleProvidersSnapshot() map[string]cp.RuleProvider { return tunnel.RuleProviders() }
-func adapterAs[T any](proxy constant.Proxy) (value T, ok bool) {
-	p, ok := proxy.(*adapter.Proxy)
-	if !ok {
-		return value, false
+func lookupTestProxy(name string) engineProxy {
+	testProxiesMu.RLock()
+	defer testProxiesMu.RUnlock()
+	if testProxies == nil {
+		return nil
 	}
-	value, ok = p.ProxyAdapter.(T)
-	return value, ok
+	return testProxies[name]
 }
+
+func fallbackProxiesMap() map[string]any {
+	testProxiesMu.RLock()
+	defer testProxiesMu.RUnlock()
+	out := make(map[string]any, len(testProxies))
+	for name, p := range testProxies {
+		item := map[string]any{
+			"name": name,
+			"type": p.Type(),
+		}
+		if pick := p.Pick(); pick != nil {
+			item["now"] = pick.Name()
+		}
+		if members := p.Members(); len(members) > 0 {
+			all := make([]string, 0, len(members))
+			for _, m := range members {
+				all = append(all, m.Name())
+			}
+			item["all"] = all
+		}
+		proxyDescMu.RLock()
+		if desc := proxyDescriptions[name]; desc != "" {
+			item["serverDescription"] = desc
+		}
+		proxyDescMu.RUnlock()
+		out[name] = item
+	}
+	return out
+}
+
 func diagnosticRunning() bool {
-	runLock.Lock()
-	defer runLock.Unlock()
+	runLock.RLock()
+	defer runLock.RUnlock()
 	return isRunning || tunUp.Load()
 }
+
 func hostWantsEvents() bool { return uiActive.Load() }
-func findTracker(matches func(*statistic.TrackerInfo) bool) statistic.Tracker {
-	var found statistic.Tracker
-	statistic.DefaultManager.Range(func(tracker statistic.Tracker) bool {
-		if matches(tracker.Info()) {
-			found = tracker
-			return false
-		}
-		return true
-	})
-	return found
-}
 
 var dnsDelivery struct {
 	once  sync.Once
@@ -197,9 +218,10 @@ func diagnosticAction(action *Action) (any, error, bool) {
 		defer cancel()
 		ext := backendNodeCompiler.Load()
 		if ext == nil {
-			// Without the Android backend no remote list can be fetched.
 			ext = &prepare.ExternalCompiler{}
 		}
+		var concordIndices []int
+		var concordInputs []map[string]any
 		for i, mapping := range values {
 			if handled, err := ext.ValidateExternalProxy(ctx, mapping); handled {
 				if err != nil {
@@ -208,9 +230,7 @@ func diagnosticAction(action *Action) (any, error, bool) {
 				continue
 			}
 			if backendManaged.Load() {
-				// Parsing a proxy can create auxiliary listeners. Production
-				// validation must stay in the isolated Android validator process.
-				err := validateThroughHost(ctx, constant.Path.HomeDir(), prepare.Object{
+				err := validateThroughHost(ctx, engine.HomeDir(), prepare.Object{
 					"proxies": []any{mapping}, "rules": []string{"MATCH,DIRECT"},
 				})
 				if err != nil {
@@ -218,26 +238,36 @@ func diagnosticAction(action *Action) (any, error, bool) {
 				}
 				continue
 			}
-			p, err := adapter.ParseProxy(mapping)
+			concordIndices = append(concordIndices, i)
+			concordInputs = append(concordInputs, mapping)
+		}
+		if len(concordInputs) > 0 && engine.Connected() {
+			issues, err := engine.ValidateProxies(ctx, concordInputs)
 			if err != nil {
-				results[i] = err.Error()
+				for _, origIdx := range concordIndices {
+					results[origIdx] = err.Error()
+				}
 			} else {
-				_ = p.Close()
+				for idx, msg := range issues {
+					if idx < len(concordIndices) {
+						results[concordIndices[idx]] = msg
+					}
+				}
+			}
+		} else if len(concordInputs) > 0 {
+			for _, origIdx := range concordIndices {
+				results[origIdx] = errConcordUnavailable.Error()
 			}
 		}
 		return results, nil, true
 	case "getConnectionCount":
-		count := 0
-		statistic.DefaultManager.Range(func(statistic.Tracker) bool { count++; return true })
-		return count, nil, true
+		return engine.ConnectionCount(), nil, true
 	case "getMemoryStats":
 		return diagnosticMemory(), nil, true
 	case "getProxiesData":
-		runLock.Lock()
-		defer runLock.Unlock()
-		proxies := proxiesWithDescriptions()
 		names := []string{}
 		seen := map[string]bool{}
+		runLock.RLock()
 		if groups, ok := currentRuntimeRawConfig["proxy-groups"].([]any); ok {
 			for _, value := range groups {
 				if group, ok := value.(map[string]any); ok {
@@ -248,9 +278,15 @@ func diagnosticAction(action *Action) (any, error, bool) {
 				}
 			}
 		}
+		runLock.RUnlock()
+		proxies := proxiesWithDescriptions()
 		remaining := []string{}
-		for name, p := range allProxies() {
-			if _, ok := p.Adapter().(outboundgroup.ProxyGroup); ok && !seen[name] {
+		for name, rawItem := range proxies {
+			item, ok := rawItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, hasAll := item["all"]; hasAll && !seen[name] {
 				remaining = append(remaining, name)
 			}
 		}
@@ -262,8 +298,6 @@ func diagnosticAction(action *Action) (any, error, bool) {
 }
 
 func diagnosticMemory() MemoryStats {
-	// Read Go memory classes via runtime/metrics instead of runtime.ReadMemStats
-	// to avoid triggering a Stop-The-World pause every 2 seconds while polling.
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/heap/objects:bytes"},
 		{Name: "/memory/classes/heap/unused:bytes"},

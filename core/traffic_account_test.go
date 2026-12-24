@@ -1,100 +1,68 @@
 package main
 
 import (
-	"io"
-	"net"
+	"encoding/json"
 	"testing"
 	"time"
-
-	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outbound"
-	"github.com/metacubex/mihomo/component/proxydialer"
-	"github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/tunnel"
-	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
-// The TUN listener asserts provider.Tunnel unchecked; the wrapper must offer it.
-func TestTrafficTunnelOffersEveryInterfaceMihomoAsserts(t *testing.T) {
-	if _, ok := trafficTunnel.(provider.Tunnel); !ok {
-		t.Fatal("trafficTunnel does not satisfy provider.Tunnel; TUN start panics")
-	}
-	if _, ok := trafficTunnel.(proxydialer.Tunnel); !ok {
-		t.Fatal("trafficTunnel does not satisfy proxydialer.Tunnel")
-	}
-	rp := trafficTunnel.(provider.Tunnel)
-	if rp.RuleUpdateCallback() != tunnel.Tunnel.RuleUpdateCallback() {
-		t.Fatal("rule update callback must be mihomo's own, not a fresh one")
-	}
-}
+func TestTrafficWatchSeparatesAllAndProxiedTraffic(t *testing.T) {
+	_, sess := withMockConcord(t, nil)
 
-func registerTracker(t *testing.T, metadata *constant.Metadata) statistic.Tracker {
-	t.Helper()
-	local, remote := net.Pipe()
-	go func() { _, _ = io.Copy(io.Discard, remote) }()
-	direct := outbound.NewDirectWithOption(outbound.DirectOption{Name: "DIRECT"})
-	tracker := statistic.NewTCPTracker(
-		outbound.NewConn(local, direct),
-		statistic.DefaultManager,
-		metadata,
-		nil,
-		0,
-		0,
-		true,
-	)
-	t.Cleanup(func() {
-		_ = tracker.Close()
-		_ = remote.Close()
-	})
-	return tracker
-}
-
-func TestTrafficAccountKeepsLookingForATrackerRegisteredAfterTheBurst(t *testing.T) {
-	metadata := &constant.Metadata{}
-	account := trafficAccount{metadata: metadata}
-	for packet := 0; packet <= routeLookupBurst; packet++ {
-		account.add(1, 0)
-	}
-	if account.route != routeUnknown || account.up != routeLookupBurst+1 {
-		t.Fatalf("before the tracker: route %d, waiting %d bytes", account.route, account.up)
+	allSub := sess.subFor("traffic.watch:all")
+	proxySub := sess.subFor("traffic.watch:proxy")
+	if allSub == 0 || proxySub == 0 {
+		t.Fatalf("expected both traffic subscriptions, got all=%d proxy=%d", allSub, proxySub)
 	}
 
-	tracker := registerTracker(t, metadata)
-	account.lookedUp = time.Now().Add(time.Hour)
-	account.add(1, 0)
-	if account.route != routeUnknown {
-		t.Fatal("looked the tracker up again inside the gap")
-	}
+	sess.emitEvent(allSub, 1, []any{
+		map[string]int64{"up": 100, "down": 200, "totalUp": 1000, "totalDown": 2000},
+	}, false)
+	sess.emitEvent(proxySub, 1, []any{
+		map[string]int64{"up": 40, "down": 80, "totalUp": 400, "totalDown": 800},
+	}, false)
 
-	account.lookedUp = time.Now().Add(-routeLookupGap)
-	account.add(1, 0)
-	if account.route != routeDirect || account.trackerID != tracker.ID() {
-		t.Fatalf("after the gap: route %d, tracker %q; want direct and %q", account.route, account.trackerID, tracker.ID())
-	}
-	if account.up != 0 {
-		t.Fatalf("%d bytes still waiting after the session was attributed", account.up)
-	}
-}
-
-func TestTrafficClassificationDoesNotWaitForConfigurationLock(t *testing.T) {
-	previous := activeTrafficProxies.Load()
-	t.Cleanup(func() { activeTrafficProxies.Store(previous) })
-	direct := outbound.NewDirectWithOption(outbound.DirectOption{Name: "bypass"})
-	publishTrafficProxies(map[string]constant.Proxy{"bypass": adapter.NewProxy(direct)}, nil)
-	captured := activeTrafficProxies.Load()
-	publishTrafficProxies(nil, nil)
-	runLock.Lock()
-	done := make(chan bool, 1)
-	go func() { done <- captured.isDirect(constant.Chain{"bypass"}) }()
-	select {
-	case direct := <-done:
-		runLock.Unlock()
-		if !direct {
-			t.Fatal("captured direct alias changed with replacement config")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if engine.Traffic(false).TotalDown == 2000 && engine.Traffic(true).TotalDown == 800 {
+			break
 		}
-	case <-time.After(time.Second):
-		runLock.Unlock()
-		t.Fatal("traffic accounting waited for configuration lock")
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	var allNow, proxyNow, allTotal, proxyTotal map[string]int64
+	_ = json.Unmarshal([]byte(handleGetTrafficFiltered(false)), &allNow)
+	_ = json.Unmarshal([]byte(handleGetTrafficFiltered(true)), &proxyNow)
+	_ = json.Unmarshal([]byte(handleGetTotalTrafficFiltered(false)), &allTotal)
+	_ = json.Unmarshal([]byte(handleGetTotalTrafficFiltered(true)), &proxyTotal)
+
+	if allNow["up"] != 100 || allNow["down"] != 200 {
+		t.Fatalf("all traffic now = %v, want up=100 down=200", allNow)
+	}
+	if proxyNow["up"] != 40 || proxyNow["down"] != 80 {
+		t.Fatalf("proxy traffic now = %v, want up=40 down=80", proxyNow)
+	}
+	if allTotal["up"] != 1000 || allTotal["down"] != 2000 {
+		t.Fatalf("all traffic total = %v, want up=1000 down=2000", allTotal)
+	}
+	if proxyTotal["up"] != 400 || proxyTotal["down"] != 800 {
+		t.Fatalf("proxy traffic total = %v, want up=400 down=800", proxyTotal)
+	}
+
+	handleResetTraffic()
+	if got := engine.Traffic(false); got.TotalUp != 0 || got.TotalDown != 0 {
+		t.Fatalf("traffic not reset: %+v", got)
+	}
+}
+
+func TestProxiedTrafficFallbackCounterAndReset(t *testing.T) {
+	resetProxiedTraffic()
+	proxiedTraffic.add(120, 340)
+	if proxiedTraffic.up.Load() != 120 || proxiedTraffic.down.Load() != 340 {
+		t.Fatalf("unexpected totals: up=%d down=%d", proxiedTraffic.up.Load(), proxiedTraffic.down.Load())
+	}
+	resetProxiedTraffic()
+	if proxiedTraffic.up.Load() != 0 || proxiedTraffic.down.Load() != 0 {
+		t.Fatal("resetProxiedTraffic did not clear counters")
 	}
 }

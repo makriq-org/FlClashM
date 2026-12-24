@@ -7,11 +7,9 @@ import (
 	"net"
 	"net/url"
 	"strings"
-
-	"github.com/metacubex/mihomo/common/convert"
 )
 
-// Each link is written for convert.ConvertsV2Ray to read back, so the two
+// Each link is written for DecodeLinks to read back, so the two
 // stay in step; a type with no link form, or a mapping whose server, plugin or
 // transport the converter cannot read back from a link, encodes to "".
 func EncodeLinks(mappings []map[string]any) []string {
@@ -25,30 +23,13 @@ func EncodeLinks(mappings []map[string]any) []string {
 func DecodeLinks(lines []string) [][]map[string]any {
 	results := make([][]map[string]any, len(lines))
 	for i, line := range lines {
-		proxies, err := convert.ConvertsV2Ray([]byte(line))
+		proxies, err := decodeV2RaySubscription([]byte(line))
 		if err != nil {
 			proxies = []map[string]any{}
-		}
-		for _, proxy := range proxies {
-			unescapeHysteria2Password(proxy)
 		}
 		results[i] = proxies
 	}
 	return results
-}
-
-// The converter keeps a hysteria2 password as the link's escaped user info, so
-// a password holding a reserved character would come back escaped and the
-// proxy would fail to authenticate.
-func unescapeHysteria2Password(proxy map[string]any) {
-	if proxy["type"] != "hysteria2" || proxy["realm-opts"] != nil {
-		return
-	}
-	if password, ok := proxy["password"].(string); ok {
-		if unescaped, err := url.PathUnescape(password); err == nil {
-			proxy["password"] = unescaped
-		}
-	}
 }
 
 type proxyFields map[string]any

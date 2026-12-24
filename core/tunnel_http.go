@@ -13,9 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/metacubex/mihomo/listener/inner"
-	"github.com/metacubex/mihomo/tunnel"
 )
 
 const (
@@ -27,9 +24,8 @@ const (
 
 var tunnelHTTPRequests sync.Map // map[string]context.CancelFunc
 
-// handleTunnelHTTPRequest performs a client-owned HTTP request without
-// creating or using an inbound listener. DialContext hands the connection to
-// mihomo's internal inbound, so normal rules, DNS and selected proxies apply.
+// handleTunnelHTTPRequest performs a client-owned HTTP request routed through
+// Concord's loopback inbound so normal rules, DNS and selected proxies apply.
 func handleTunnelHTTPRequest(paramsString string) (*TunnelHTTPResponse, error) {
 	var params TunnelHTTPRequest
 	if err := json.Unmarshal([]byte(paramsString), &params); err != nil {
@@ -66,7 +62,7 @@ func handleTunnelHTTPRequest(paramsString string) (*TunnelHTTPResponse, error) {
 			if network != "tcp" && network != "tcp4" && network != "tcp6" {
 				return nil, fmt.Errorf("unsupported network %q", network)
 			}
-			return inner.HandleTcp(tunnel.Tunnel, address, "")
+			return engine.DialTunnelTCP(ctx, address)
 		},
 		ForceAttemptHTTP2: false,
 	}

@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"unsafe"
-
-	"github.com/metacubex/mihomo/constant"
 )
 
 type Action struct {
@@ -195,7 +193,7 @@ func handleAction(action *Action, result ActionResult) {
 		result.success(cancelTunnelHTTPRequest(requestID))
 		return
 	case getCoreVersionMethod:
-		result.success(constant.Version)
+		result.success(currentCoreVersion())
 		return
 	case closeConnectionMethod:
 		id, ok := action.Data.(string)
