@@ -148,18 +148,16 @@ pub fn inspect_profile_input_with_dir(
     let is_custom = profile.metadata.get("type").and_then(Value::as_str) == Some("custom");
 
     let (config, source_for_digest) = if is_custom {
-        let mut cfg = build_custom_config_with_dir(
-            profile,
-            &input.profiles,
-            input.authoring.as_ref(),
-            profiles_dir,
-        )?;
+        let cols: Collections =
+            collections_from_value(input.authoring.as_ref()).map_err(|err| err.to_string())?;
+        let mut cfg = build_custom_config_base(profile, &input.profiles, &cols)?;
         apply_key_overrides(
             &mut cfg,
             &input.settings,
             &profile.metadata,
             &input.capabilities.platform,
         )?;
+        inject_rule_providers(&mut cfg, profile, &cols, profiles_dir)?;
         let encoded = serde_json::to_string(&cfg).unwrap_or_default();
         (cfg, encoded)
     } else {
@@ -296,6 +294,16 @@ pub fn build_custom_config_with_dir(
     profiles_dir: &str,
 ) -> Result<Map<String, Value>, String> {
     let cols: Collections = collections_from_value(authoring_val).map_err(|err| err.to_string())?;
+    let mut config = build_custom_config_base(profile, provider_profiles, &cols)?;
+    inject_rule_providers(&mut config, profile, &cols, profiles_dir)?;
+    Ok(config)
+}
+
+fn build_custom_config_base(
+    profile: &RawProfile,
+    provider_profiles: &BTreeMap<String, RawProfile>,
+    cols: &Collections,
+) -> Result<Map<String, Value>, String> {
     let id = &profile.id;
 
     let mut groups: Vec<Value> = Vec::new();
@@ -486,7 +494,6 @@ pub fn build_custom_config_with_dir(
     config.insert("proxy-providers".to_owned(), Value::Object(providers));
     config.insert("rule-providers".to_owned(), Value::Object(Map::new()));
     config.insert("rules".to_owned(), Value::Array(rules));
-    inject_rule_providers(&mut config, profile, &cols, profiles_dir)?;
 
     Ok(config)
 }

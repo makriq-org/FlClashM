@@ -174,12 +174,17 @@ pub struct BackendService {
     state: Mutex<ServiceState>,
 }
 
+struct ActiveOpControl {
+    cancelled: Arc<AtomicBool>,
+    committing: bool,
+}
+
 struct ServiceState {
     closed: bool,
     journal: ApplicationJournal,
     app_receipts: BTreeMap<String, Receipt>,
     app_receipt_order: VecDeque<String>,
-    active_ops: BTreeMap<String, Arc<AtomicBool>>,
+    active_ops: BTreeMap<String, ActiveOpControl>,
 }
 
 #[derive(Debug)]
@@ -719,8 +724,8 @@ impl BackendService {
         {
             let mut guard = lock_unpoisoned(&self.state);
             guard.closed = true;
-            for flag in guard.active_ops.values() {
-                flag.store(true, Ordering::SeqCst);
+            for op in guard.active_ops.values() {
+                op.cancelled.store(true, Ordering::SeqCst);
             }
         }
         self.op_cv.notify_all();
@@ -955,15 +960,23 @@ impl BackendService {
                         .app_receipts
                         .get(&target_id)
                         .and_then(|r| r.runtime_operation_id.clone());
-                    if let Some(flag) = guard.active_ops.get(&target_id) {
-                        flag.store(true, Ordering::SeqCst);
+                    let is_committing = guard
+                        .active_ops
+                        .get(&target_id)
+                        .is_some_and(|op| op.committing);
+                    if is_committing {
+                        (false, None)
+                    } else {
+                        if let Some(op) = guard.active_ops.get(&target_id) {
+                            op.cancelled.store(true, Ordering::SeqCst);
+                        }
+                        let did = cancel_receipt_in_map(&mut guard.app_receipts, &target_id);
+                        if did {
+                            let _ = self.persist_journal_locked(&mut guard);
+                            self.op_cv.notify_all();
+                        }
+                        (did, linked)
                     }
-                    let did = cancel_receipt_in_map(&mut guard.app_receipts, &target_id);
-                    if did {
-                        let _ = self.persist_journal_locked(&mut guard);
-                        self.op_cv.notify_all();
-                    }
-                    (did, linked)
                 };
                 if let Some(rt_id) = linked_runtime {
                     cancelled = self.runtime.cancel(&rt_id) || cancelled;
@@ -1338,6 +1351,10 @@ impl BackendService {
         command: ApplicationCommandMethod,
         params: Option<Value>,
     ) -> ResponseEnvelope<Value> {
+        // Capture `reset_generation` BEFORE checking `resetting` so a concurrent
+        // `data.reset` that completes before we acquire `self.state` below is always
+        // detected when we re-check both `resetting` and `reset_generation` under lock.
+        let start_reset_gen = self.reset_generation.load(Ordering::SeqCst);
         if self.resetting.load(Ordering::SeqCst) {
             return rejected(op_id, ErrorCode::Failed, "data reset in progress");
         }
@@ -1429,9 +1446,13 @@ impl BackendService {
         // Check idempotency / conflict under lock and persist initial `accepted` receipt
         // before publishing it in memory so a journal persistence error never strands `op_id`.
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let start_reset_gen = self.reset_generation.load(Ordering::SeqCst);
         {
             let mut guard = lock_unpoisoned(&self.state);
+            if self.resetting.load(Ordering::SeqCst)
+                || self.reset_generation.load(Ordering::SeqCst) != start_reset_gen
+            {
+                return rejected(op_id, ErrorCode::Failed, "data reset in progress");
+            }
             if let Some(existing) = guard.app_receipts.get(&op_id) {
                 if existing.method.as_deref() != Some(command.as_str())
                     || existing.fingerprint.as_deref() != Some(fingerprint.as_str())
@@ -1460,9 +1481,13 @@ impl BackendService {
             guard.app_receipts = next_receipts;
             guard.app_receipt_order = next_order;
             guard.journal = next_journal;
-            guard
-                .active_ops
-                .insert(op_id.clone(), Arc::clone(&cancel_flag));
+            guard.active_ops.insert(
+                op_id.clone(),
+                ActiveOpControl {
+                    cancelled: Arc::clone(&cancel_flag),
+                    committing: false,
+                },
+            );
         }
 
         let outcome = self.perform_application_command(
@@ -1913,7 +1938,7 @@ impl BackendService {
                     check_alive,
                     |meta, src, expected_rev| {
                         let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                        check_alive()?;
+                        self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
                         self.profiles
                             .put(meta, src, expected_rev)
                             .map_err(Into::into)
@@ -1964,7 +1989,7 @@ impl BackendService {
                     check_alive,
                     |meta, src, expected_rev| {
                         let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                        check_alive()?;
+                        self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
                         self.profiles
                             .put(meta, src, expected_rev)
                             .map_err(Into::into)
@@ -2277,14 +2302,15 @@ impl BackendService {
                 }
                 let reset_res = (|| -> Result<Receipt, CommandFailure> {
                     // Advance reset generation and signal all other in-flight operations
-                    // so stale downloads cannot re-insert profiles after reset completes.
+                    // under `self.state` lock so a racing command either gets cancelled here
+                    // or observes the incremented generation on registration.
                     let _write_barrier = self
                         .reset_barrier
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
-                    self.reset_generation.fetch_add(1, Ordering::SeqCst);
                     {
                         let mut guard = lock_unpoisoned(&self.state);
+                        self.reset_generation.fetch_add(1, Ordering::SeqCst);
                         let other_ids: Vec<String> = guard
                             .active_ops
                             .keys()
@@ -2292,8 +2318,8 @@ impl BackendService {
                             .cloned()
                             .collect();
                         for other_id in &other_ids {
-                            if let Some(flag) = guard.active_ops.get(other_id) {
-                                flag.store(true, Ordering::SeqCst);
+                            if let Some(op) = guard.active_ops.get(other_id) {
+                                op.cancelled.store(true, Ordering::SeqCst);
                             }
                             let _ = cancel_receipt_in_map(&mut guard.app_receipts, other_id);
                         }
@@ -2352,6 +2378,39 @@ impl BackendService {
             result.revision = Some(self.profiles.revision());
         }
         Ok(result)
+    }
+
+    /// Atomically verifies that `op_id` has not been cancelled or invalidated by a
+    /// concurrent `data.reset` and marks it as entering irreversible profile commit
+    /// so `operation.cancel` can no longer return `true` once persistence begins.
+    fn enter_irreversible_commit(
+        &self,
+        op_id: &str,
+        cancel_flag: &Arc<AtomicBool>,
+        start_reset_gen: u64,
+    ) -> Result<(), crate::subscriptions::SubscriptionError> {
+        let mut guard = lock_unpoisoned(&self.state);
+        if cancel_flag.load(Ordering::SeqCst)
+            || guard
+                .app_receipts
+                .get(op_id)
+                .is_some_and(|r| r.status == ReceiptStatus::Cancelled)
+        {
+            return Err(crate::subscriptions::SubscriptionError {
+                message: "operation cancelled".to_owned(),
+                error_code: ErrorCode::Cancelled,
+                details: BTreeMap::new(),
+            });
+        }
+        if self.reset_generation.load(Ordering::SeqCst) != start_reset_gen {
+            return Err(crate::subscriptions::SubscriptionError::failed(
+                "operation invalidated by data reset",
+            ));
+        }
+        if let Some(op) = guard.active_ops.get_mut(op_id) {
+            op.committing = true;
+        }
+        Ok(())
     }
 
     fn clear_profile_artifacts(&self) -> Result<(), CommandFailure> {

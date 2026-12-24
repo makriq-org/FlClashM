@@ -283,7 +283,7 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
 
         if let Some(existing) = guard.receipts.get(operation_id) {
             let existing_method = existing.method.as_deref().unwrap_or("");
-            if existing_method.starts_with("engine.") {
+            if existing_method == "engine.command" || existing_method.starts_with("engine.") {
                 return Err(RuntimeDelegateError::failed(
                     "operationId reused for a different command",
                 ));
@@ -464,10 +464,9 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
         command: EngineCommand,
     ) -> Result<Receipt, RuntimeDelegateError> {
         let guard = lock_unpoisoned(&self.state);
-        let expected_method = format!("engine.{}", command.method);
-        let expected_fp = engine_command_fingerprint(&expected_method, &command.params);
+        let expected_fp = engine_command_fingerprint(&command);
         if let Some(existing) = guard.receipts.get(operation_id) {
-            if existing.method.as_deref() != Some(expected_method.as_str())
+            if existing.method.as_deref() != Some("engine.command")
                 || existing.fingerprint.as_deref() != Some(expected_fp.as_str())
             {
                 return Err(RuntimeDelegateError::failed(
@@ -491,13 +490,54 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
     }
 }
 
-fn engine_command_fingerprint(method: &str, params: &Option<Value>) -> String {
-    let payload = serde_json::json!({
-        "method": method,
-        "params": params.as_ref().unwrap_or(&Value::Null),
-    });
-    let raw = serde_json::to_vec(&payload).unwrap_or_default();
+/// Computes the Go-compatible SHA-256 fingerprint for `engine.command`
+/// (`Request{apiVersion: 1, operationId: "", method: "engine.command", params: canonical(cmd)}`).
+pub fn engine_command_fingerprint(command: &EngineCommand) -> String {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GoEngineFingerprintRequest<'a> {
+        api_version: u32,
+        operation_id: &'a str,
+        method: &'a str,
+        params: Value,
+    }
+
+    let mut cmd_map = BTreeMap::new();
+    cmd_map.insert("method".to_owned(), Value::String(command.method.clone()));
+    if let Some(params) = &command.params {
+        cmd_map.insert("params".to_owned(), canonicalize_json(params));
+    }
+    let mut canonical_cmd = Map::new();
+    for (k, v) in cmd_map {
+        canonical_cmd.insert(k, v);
+    }
+
+    let wire = GoEngineFingerprintRequest {
+        api_version: API_VERSION,
+        operation_id: "",
+        method: "engine.command",
+        params: Value::Object(canonical_cmd),
+    };
+    let raw = serde_json::to_vec(&wire).unwrap_or_default();
     sha256_hex(&raw)
+}
+
+fn canonicalize_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut out = Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
 }
 
 fn canonical_runtime_method(method: &str, desired_running: bool) -> &str {

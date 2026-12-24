@@ -1613,4 +1613,402 @@ mod tests {
             "concurrent check_notices must deliver each threshold notice only once"
         );
     }
+
+    #[test]
+    fn custom_inspect_injects_rule_providers_from_global_dns_overrides() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flclashm-global-dns-rp-{}",
+            crate::store::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut meta = serde_json::Map::new();
+        meta.insert("id".to_owned(), json!("custom-global-dns"));
+        meta.insert("type".to_owned(), json!("custom"));
+
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "patchClashConfig".to_owned(),
+            json!({
+                "dns-override-keys": ["nameserver-policy"],
+                "dns": {
+                    "enable": true,
+                    "nameserver-policy": {
+                        "rule-set:global-dns-rp": "1.1.1.1"
+                    }
+                }
+            }),
+        );
+
+        let input = CompileInput {
+            profile: Some(flclashm_compiler::RawProfile {
+                id: "custom-global-dns".to_owned(),
+                metadata: meta,
+                text: "{}".to_owned(),
+                revision: 1,
+                source_missing: false,
+            }),
+            settings,
+            authoring: Some(json!({
+                "clashProviders": [
+                    {
+                        "id": 42,
+                        "label": "global-dns-rp",
+                        "url": "https://example.invalid/global-dns.yaml",
+                        "behavior": "domain",
+                        "format": "yaml"
+                    }
+                ]
+            })),
+            ..Default::default()
+        };
+
+        let inspected =
+            crate::inspect::inspect_profile_input_with_dir(&input, &tmp.to_string_lossy()).unwrap();
+        let rule_providers = inspected.config["rule-providers"].as_object().unwrap();
+        assert_eq!(
+            rule_providers["global-dns-rp"]["type"],
+            json!("http"),
+            "global DNS override rule-set must be injected into rule-providers"
+        );
+        let rendered =
+            crate::inspect::build_profile_config_with_dir(&input, &tmp.to_string_lossy()).unwrap();
+        assert!(rendered["rule-providers"]["global-dns-rp"].is_object());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn runtime_delegate_accepts_go_migrated_engine_command_replay_and_rejects_param_mismatch() {
+        let cmd = EngineCommand {
+            method: "dns.clear".to_owned(),
+            params: Some(json!({ "z": 2, "a": 1 })),
+        };
+        // Exact Go wire bytes for `Request{APIVersion: 1, OperationID: "", Method: "engine.command", Input: canonical(cmd)}`.
+        let expected_go_wire = r#"{"apiVersion":1,"operationId":"","method":"engine.command","params":{"method":"dns.clear","params":{"a":1,"z":2}}}"#;
+        let expected_go_fp = crate::store::sha256_hex(expected_go_wire.as_bytes());
+        assert_eq!(
+            crate::runtime_delegate::engine_command_fingerprint(&cmd),
+            expected_go_fp
+        );
+
+        let store = Arc::new(InMemoryStore::new());
+        let mut doc = RuntimeDocument {
+            generation: 3,
+            ..Default::default()
+        };
+        doc.receipts.push(Receipt {
+            permission_required: false,
+            operation_id: "eng-go-1".to_owned(),
+            fingerprint: Some(expected_go_fp),
+            method: Some("engine.command".to_owned()),
+            status: ReceiptStatus::Succeeded,
+            generation: Some(3),
+            revision: None,
+            profile_id: None,
+            runtime_operation_id: None,
+            blob: None,
+            error: None,
+            error_code: None,
+            error_details: BTreeMap::new(),
+        });
+        store.save_runtime(&doc).unwrap();
+
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let delegate =
+            crate::runtime_delegate::LocalRuntimeDelegate::open("inst-go-eng", compiler, store)
+                .unwrap();
+
+        // Exact replay (even with different JSON key order) returns migrated receipt.
+        let replayed = delegate
+            .submit_engine_command(
+                "eng-go-1",
+                EngineCommand {
+                    method: "dns.clear".to_owned(),
+                    params: Some(json!({ "a": 1, "z": 2 })),
+                },
+            )
+            .unwrap();
+        assert_eq!(replayed.status, ReceiptStatus::Succeeded);
+        assert_eq!(replayed.method.as_deref(), Some("engine.command"));
+
+        // Different params with same operationId must be rejected.
+        let param_conflict = delegate.submit_engine_command(
+            "eng-go-1",
+            EngineCommand {
+                method: "dns.clear".to_owned(),
+                params: Some(json!({ "a": 999, "z": 2 })),
+            },
+        );
+        assert!(param_conflict.is_err());
+
+        // Different engine command method must be rejected.
+        let method_conflict = delegate.submit_engine_command(
+            "eng-go-1",
+            EngineCommand {
+                method: "cache.clear".to_owned(),
+                params: Some(json!({ "a": 1, "z": 2 })),
+            },
+        );
+        assert!(method_conflict.is_err());
+
+        // Reusing engine.command operationId for a runtime command must be rejected.
+        let runtime_conflict = delegate.submit_runtime("eng-go-1", "stop", None, None);
+        assert!(runtime_conflict.is_err());
+    }
+
+    #[test]
+    fn operation_cancel_during_irreversible_profile_commit_is_rejected_by_blocking_validator() {
+        struct FastHttp;
+        impl crate::http::HttpClient for FastHttp {
+            fn get(
+                &self,
+                _request: &crate::http::HttpRequest,
+            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+                Ok(crate::http::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
+                })
+            }
+        }
+
+        let in_validator = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_validator = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let iv = Arc::clone(&in_validator);
+        let rv = Arc::clone(&release_validator);
+
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-cancel-commit"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let mut opts = ServiceOptions::new("inst-cancel-commit", host, compiler, store);
+        opts.http_client = Some(Arc::new(FastHttp));
+        opts.validate_source = Some(Arc::new(move |_src: &str| {
+            {
+                let mut entered = iv.0.lock().unwrap();
+                *entered = true;
+                iv.1.notify_all();
+            }
+            {
+                let mut rel = rv.0.lock().unwrap();
+                while !*rel {
+                    rel = rv.1.wait(rel).unwrap();
+                }
+            }
+            Ok(())
+        }));
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+
+        let svc_imp = Arc::clone(&service);
+        let imp_thread = thread::spawn(move || {
+            let req = serde_json::to_vec(&json!({
+                "apiVersion": 1,
+                "operationId": "imp-commit-1",
+                "method": "profile.import.url",
+                "params": {
+                    "metadata": {
+                        "id": "p-commit",
+                        "label": "CommitMe",
+                        "url": "https://example.invalid/sub"
+                    }
+                }
+            }))
+            .unwrap();
+            svc_imp.handle_raw(&req)
+        });
+
+        // Wait until `profiles.put` has entered the blocking validator (past irreversible commit gate).
+        {
+            let mut entered = in_validator.0.lock().unwrap();
+            while !*entered {
+                entered = in_validator.1.wait(entered).unwrap();
+            }
+        }
+
+        // Cancel must return `false` because the profile commit is already in progress.
+        let cancel_raw = service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"cancel-late","method":"operation.cancel","params":{"operationId":"imp-commit-1"}}"#,
+        );
+        let cancel_resp: ResponseEnvelope<bool> = serde_json::from_slice(&cancel_raw).unwrap();
+        assert_eq!(cancel_resp.result, Some(false));
+
+        // Release validator and confirm import completes as Succeeded with profile persisted.
+        {
+            let mut rel = release_validator.0.lock().unwrap();
+            *rel = true;
+            release_validator.1.notify_all();
+        }
+        let imp_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&imp_thread.join().unwrap()).unwrap();
+        assert_eq!(imp_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+        assert!(service.profile_source("p-commit").is_ok());
+    }
+
+    #[test]
+    fn dispatch_rejects_import_when_reset_completes_between_initial_check_and_registration() {
+        struct CountingHttp(std::sync::atomic::AtomicUsize);
+        impl crate::http::HttpClient for CountingHttp {
+            fn get(
+                &self,
+                _request: &crate::http::HttpRequest,
+            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::http::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
+                })
+            }
+        }
+
+        struct ResetInjectingRuntime {
+            inner: crate::runtime_delegate::LocalRuntimeDelegate,
+            hook_op_id: String,
+            service_slot: Mutex<Option<Arc<BackendService>>>,
+            triggered: std::sync::atomic::AtomicBool,
+        }
+
+        impl RuntimeDelegate for ResetInjectingRuntime {
+            fn snapshot(&self) -> RuntimeSnapshot {
+                self.inner.snapshot()
+            }
+            fn applied(&self) -> Option<(Arc<RuntimePlan>, Value)> {
+                self.inner.applied()
+            }
+            fn runtime_inputs(&self) -> (Option<Value>, Option<Value>) {
+                self.inner.runtime_inputs()
+            }
+            fn operation(&self, operation_id: &str) -> Option<Receipt> {
+                // Runs right after `dispatch_application_command` checked `resetting == false`
+                // and BEFORE it acquires `self.state` to register the operation.
+                if operation_id == self.hook_op_id
+                    && !self
+                        .triggered
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    && let Some(svc) = self.service_slot.lock().unwrap().clone()
+                {
+                    let reset_raw = svc.handle_raw(
+                        br#"{"apiVersion":1,"operationId":"interleaved-reset","method":"data.reset","params":{}}"#,
+                    );
+                    let reset_resp: ResponseEnvelope<Receipt> =
+                        serde_json::from_slice(&reset_raw).unwrap();
+                    assert_eq!(reset_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+                }
+                self.inner.operation(operation_id)
+            }
+            fn cancel(&self, operation_id: &str) -> bool {
+                self.inner.cancel(operation_id)
+            }
+            fn submit_runtime(
+                &self,
+                operation_id: &str,
+                method: &str,
+                input: Option<CompileInput>,
+                expected_generation: Option<u64>,
+            ) -> Result<Receipt, RuntimeDelegateError> {
+                self.inner
+                    .submit_runtime(operation_id, method, input, expected_generation)
+            }
+            fn submit_engine_command(
+                &self,
+                operation_id: &str,
+                command: EngineCommand,
+            ) -> Result<Receipt, RuntimeDelegateError> {
+                self.inner.submit_engine_command(operation_id, command)
+            }
+        }
+
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-reset-window"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let http = Arc::new(CountingHttp(std::sync::atomic::AtomicUsize::new(0)));
+        let runtime = Arc::new(ResetInjectingRuntime {
+            inner: crate::runtime_delegate::LocalRuntimeDelegate::open(
+                "inst-reset-window",
+                Arc::clone(&compiler) as Arc<dyn flclashm_compiler::ProfileCompiler>,
+                Arc::clone(&store) as Arc<dyn BackendStore>,
+            )
+            .unwrap(),
+            hook_op_id: "raced-import".to_owned(),
+            service_slot: Mutex::new(None),
+            triggered: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let mut opts = ServiceOptions::new("inst-reset-window", host, compiler, store);
+        opts.http_client = Some(Arc::clone(&http) as Arc<dyn crate::http::HttpClient>);
+        opts.runtime = Some(Arc::clone(&runtime) as Arc<dyn RuntimeDelegate>);
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        *runtime.service_slot.lock().unwrap() = Some(Arc::clone(&service));
+
+        let req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "raced-import",
+            "method": "profile.import.url",
+            "params": {
+                "metadata": {
+                    "id": "raced-p1",
+                    "label": "Raced",
+                    "url": "https://example.invalid/raced"
+                }
+            }
+        }))
+        .unwrap();
+        let resp: ResponseEnvelope<Value> =
+            serde_json::from_slice(&service.handle_raw(&req)).unwrap();
+        assert!(
+            resp.error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("data reset in progress")),
+            "import racing past reset must be rejected before registration, got: {resp:?}"
+        );
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(service.profile_source("raced-p1").is_err());
+
+        // Break Arc cycle cleanly before dropping.
+        *runtime.service_slot.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn in_memory_store_prune_sources_preserves_currently_referenced_catalog_digests() {
+        let store = InMemoryStore::new();
+        let src_a = "rules: ['MATCH,DIRECT']\n";
+        let src_b = "rules: ['MATCH,REJECT']\n";
+        let hash_a = crate::store::sha256_hex(src_a.as_bytes());
+        let hash_b = crate::store::sha256_hex(src_b.as_bytes());
+
+        let mut doc = CatalogDocument {
+            revision: 1,
+            migrated: true,
+            ..Default::default()
+        };
+        doc.profiles.push(flclashm_api::CatalogProfile {
+            source_missing: false,
+            metadata: serde_json::Map::from_iter([("id".to_owned(), json!("a"))]),
+            revision: 1,
+            digest: Some(hash_a.clone()),
+        });
+        doc.profiles.push(flclashm_api::CatalogProfile {
+            source_missing: false,
+            metadata: serde_json::Map::from_iter([("id".to_owned(), json!("b"))]),
+            revision: 1,
+            digest: Some(hash_b.clone()),
+        });
+        store
+            .commit_catalog(
+                &doc,
+                0,
+                &[
+                    (hash_a.clone(), src_a.to_owned()),
+                    (hash_b.clone(), src_b.to_owned()),
+                ],
+                false,
+            )
+            .unwrap();
+
+        // A stale caller prunes using a snapshot containing only `hash_a`:
+        // `hash_b` is still referenced by the current stored catalog and must survive.
+        let stale_keep = std::collections::BTreeSet::from([hash_a.clone()]);
+        store.prune_sources(&stale_keep).unwrap();
+        assert_eq!(store.read_source(&hash_a).unwrap(), src_a);
+        assert_eq!(store.read_source(&hash_b).unwrap(), src_b);
+    }
 }

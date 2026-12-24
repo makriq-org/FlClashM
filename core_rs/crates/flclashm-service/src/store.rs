@@ -384,16 +384,7 @@ pub trait BackendStore: Send + Sync {
         &self,
         doc: &CatalogDocument,
         expected_revision: u64,
-    ) -> Result<(), StorageError> {
-        let current = self.load_catalog()?;
-        if current.revision != expected_revision {
-            return Err(StorageError::Conflict {
-                expected: expected_revision,
-                actual: current.revision,
-            });
-        }
-        self.save_catalog(doc)
-    }
+    ) -> Result<(), StorageError>;
 
     /// Atomically checks `expected_revision`, writes `new_sources`, replaces the catalog with
     /// `doc`, and optionally prunes unreferenced source files under a single shared lock.
@@ -403,28 +394,7 @@ pub trait BackendStore: Send + Sync {
         expected_revision: u64,
         new_sources: &[(String, String)],
         prune_unreferenced: bool,
-    ) -> Result<(), StorageError> {
-        let current = self.load_catalog()?;
-        if current.revision != expected_revision {
-            return Err(StorageError::Conflict {
-                expected: expected_revision,
-                actual: current.revision,
-            });
-        }
-        for (hash, source) in new_sources {
-            self.write_source(hash, source)?;
-        }
-        self.save_catalog_cas(doc, expected_revision)?;
-        if prune_unreferenced {
-            let keep: BTreeSet<String> = doc
-                .profiles
-                .iter()
-                .filter_map(|p| p.digest.clone())
-                .collect();
-            let _ = self.prune_sources(&keep);
-        }
-        Ok(())
-    }
+    ) -> Result<(), StorageError>;
 
     fn load_journal(&self) -> Result<ApplicationJournal, StorageError>;
     fn save_journal(&self, doc: &ApplicationJournal) -> Result<(), StorageError>;
@@ -605,9 +575,14 @@ impl BackendStore for InMemoryStore {
     }
 
     fn prune_sources(&self, keep_hashes: &BTreeSet<String>) -> Result<(), StorageError> {
-        lock_unpoisoned(&self.state)
-            .sources
-            .retain(|hash, _| keep_hashes.contains(hash));
+        let mut guard = lock_unpoisoned(&self.state);
+        let mut combined = keep_hashes.clone();
+        for profile in &guard.catalog.profiles {
+            if let Some(digest) = &profile.digest {
+                combined.insert(digest.clone());
+            }
+        }
+        guard.sources.retain(|hash, _| combined.contains(hash));
         Ok(())
     }
 }
