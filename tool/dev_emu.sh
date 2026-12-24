@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Быстрый цикл разработки FlClashM на Android-эмуляторе или устройстве:
-# - кэшированная сборка Go-ядра только под один ABI (по умолчанию x86_64/amd64);
+# - кэшированная сборка Rust-ядра libflclashm.so только под один ABI (по умолчанию x86_64/amd64);
 # - живая сессия `flutter run` с мгновенным Hot Reload (USR1) и Hot Restart (USR2).
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,7 +12,6 @@ PID_FILE="$STATE_DIR/flutter.pid"
 PID_META_FILE="$STATE_DIR/flutter.meta"
 LOG_FILE="$STATE_DIR/flutter.log"
 DEVICE_FILE="$STATE_DIR/device"
-VENDOR_STAMP="$STATE_DIR/vendor.sha256"
 REQUIRED_RUNTIME_LIBS=(
   libflclashm_byedpi.so
   libflclashm_naiveproxy.so
@@ -25,7 +24,7 @@ REQUIRED_RUNTIME_LIBS=(
 usage() {
   cat <<'EOF'
 Использование:
-  bash tool/dev_emu.sh core [--arch amd64|arm64|arm] [--force-vendor]
+  bash tool/dev_emu.sh core [--arch amd64|arm64|arm]
   bash tool/dev_emu.sh start [--device <id>] [--background] [--rebuild-core] [-- <flutter args>]
   bash tool/dev_emu.sh reload
   bash tool/dev_emu.sh restart
@@ -47,22 +46,6 @@ read_core_version() {
   printf '%s\n' "$version"
 }
 
-read_stormdns_sha256() {
-  local abi="$1"
-  local sha
-  sha="$(awk -v abi="$abi" '
-    $0 ~ "'"'"'" abi "'"'"':" { in_block = 1 }
-    in_block && /sha256:/ {
-      if (match($0, /'\''([0-9a-f]{64})'\''/, m)) {
-        print m[1]
-        exit
-      }
-    }
-  ' "$PROJECT_ROOT/lib/product/runtime/stormdns_release.dart")"
-  [[ -n "$sha" ]] || die "Не найден stormDNS SHA-256 для ABI $abi"
-  printf '%s\n' "$sha"
-}
-
 resolve_ndk_root() {
   local ndk_root="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
   if [[ -z "$ndk_root" ]]; then
@@ -72,41 +55,6 @@ resolve_ndk_root() {
   fi
   [[ -d "$ndk_root" ]] || die "Каталог NDK не найден: $ndk_root"
   printf '%s\n' "$ndk_root"
-}
-
-resolve_ndk_bin() {
-  local ndk_root
-  ndk_root="$(resolve_ndk_root)"
-  local bin_dir
-  bin_dir="$(find "$ndk_root/toolchains/llvm/prebuilt" -maxdepth 2 -mindepth 2 -type d -name bin 2>/dev/null | head -n 1)"
-  [[ -d "$bin_dir" ]] || die "Не найден LLVM prebuilt/bin внутри NDK: $ndk_root"
-  printf '%s\n' "$bin_dir"
-}
-
-vendor_fingerprint() {
-  (
-    cd "$PROJECT_ROOT"
-    {
-      sha256sum core/go.mod core/go.sum tool/prepare_core.sh
-      find tool/patches -maxdepth 1 -type f | LC_ALL=C sort | xargs -r sha256sum
-    } | sha256sum | awk '{print $1}'
-  )
-}
-
-ensure_vendor_ready() {
-  local force="${1:-0}"
-  mkdir -p "$STATE_DIR"
-  local current_hash
-  current_hash="$(vendor_fingerprint)"
-  if [[ "$force" != "1" && -d "$PROJECT_ROOT/core/vendor" && -f "$VENDOR_STAMP" ]]; then
-    if [[ "$(cat "$VENDOR_STAMP")" == "$current_hash" ]]; then
-      echo "dev_emu: core/vendor актуален (пропускаем prepare_core.sh)"
-      return 0
-    fi
-  fi
-  echo "dev_emu: обновляем core/vendor и патчи..."
-  bash "$PROJECT_ROOT/tool/prepare_core.sh"
-  printf '%s\n' "$current_hash" > "$VENDOR_STAMP"
 }
 
 ensure_runtime_assets_for_abi() {
@@ -147,7 +95,6 @@ arch_to_meta() {
 
 cmd_core() {
   local arch="amd64"
-  local force_vendor="0"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --arch)
@@ -156,7 +103,7 @@ cmd_core() {
         shift 2
         ;;
       --force-vendor)
-        force_vendor="1"
+        # Сохраняем совместимость флага для старых локальных скриптов.
         shift
         ;;
       *)
@@ -165,99 +112,23 @@ cmd_core() {
     esac
   done
 
-  local abi goarch goarm toolchain _platform
-  read -r abi goarch goarm toolchain _platform <<<"$(arch_to_meta "$arch")"
+  local abi _goarch _goarm _toolchain _platform
+  read -r abi _goarch _goarm _toolchain _platform <<<"$(arch_to_meta "$arch")"
 
   ensure_runtime_assets_for_abi "$abi"
-  ensure_vendor_ready "$force_vendor"
 
-  local ndk_root ndk_bin core_version stormdns_sha goroot gomodcache pidfd_src overlay_dir
+  local ndk_root out_dir
   ndk_root="$(resolve_ndk_root)"
-  ndk_bin="$(resolve_ndk_bin)"
-  core_version="$(read_core_version)"
-  stormdns_sha="$(read_stormdns_sha256 "$abi")"
+  out_dir="$PROJECT_ROOT/libclash/android/$abi"
+  mkdir -p "$out_dir"
 
-  local go_toolchain_env=""
-  goroot="$(cd "$PROJECT_ROOT/core" && go env GOROOT)"
-  gomodcache="$(cd "$PROJECT_ROOT/core" && go env GOMODCACHE)"
-  # go build -overlay запрещает подмену файлов внутри GOMODCACHE (авто-скачанный toolchain).
-  if [[ -n "$gomodcache" && "$goroot" == "$gomodcache"* ]]; then
-    go_toolchain_env="local"
-    goroot="$(cd "$PROJECT_ROOT/core" && GOTOOLCHAIN=local go env GOROOT)"
-  fi
-  pidfd_src="$goroot/src/os/pidfd_linux.go"
-  [[ -f "$pidfd_src" ]] || die "Не найден $pidfd_src"
-
-  overlay_dir="$(mktemp -d "${TMPDIR:-/tmp}/flclashm-go-overlay-XXXXXX")"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$overlay_dir'" RETURN
-
-  # Тот же обход pidfd для Android, что в setup.dart.
-  awk '
-    /func checkPidfd\(\) error \{/ && !done {
-      print $0
-      print "\tif runtime.GOOS == \"android\" { return syscall.ENOSYS }"
-      done = 1
-      next
-    }
-    { print }
-    END { if (!done) exit 1 }
-  ' "$pidfd_src" > "$overlay_dir/pidfd_linux.go" || die "Не удалось пропатчить pidfd_linux.go"
-
-  cat > "$overlay_dir/overlay.json" <<EOF
-{"Replace":{"$pidfd_src":"$overlay_dir/pidfd_linux.go"}}
-EOF
-
-  local out_dir="$PROJECT_ROOT/libclash/android/$abi"
-  local inc_dir="$PROJECT_ROOT/libclash/android/includes/$abi"
-  mkdir -p "$out_dir" "$inc_dir"
-
-  echo "dev_emu: собираем libconcord.so для $abi..."
-  bash "$PROJECT_ROOT/tool/build_concord.sh" \
+  echo "dev_emu: собираем libflclashm.so для $abi..."
+  bash "$PROJECT_ROOT/tool/build_flclashm.sh" \
     --arch "$abi" \
     --ndk "$ndk_root" \
     --release \
-    --out "$out_dir/libconcord.so"
-
-  local tmp_so="$overlay_dir/libclash.so"
-  local tmp_h="$overlay_dir/libclash.h"
-  local ldflags="-w -s -X main.coreVersion=$core_version -X core/backend/compile.stormDNSBinarySHA256=$stormdns_sha"
-
-  echo "dev_emu: собираем libclash.so для $abi..."
-  (
-    cd "$PROJECT_ROOT/core"
-    export GOOS=android
-    export GOARCH="$goarch"
-    export CGO_ENABLED=1
-    export CC="$ndk_bin/$toolchain"
-    export CFLAGS="-O2 -Werror"
-    if [[ -n "$go_toolchain_env" ]]; then
-      export GOTOOLCHAIN="$go_toolchain_env"
-    fi
-    if [[ "$goarm" != "-" ]]; then
-      export GOARM="$goarm"
-    else
-      unset GOARM || true
-    fi
-    go build \
-      "-overlay=$overlay_dir/overlay.json" \
-      -mod=vendor \
-      "-ldflags=$ldflags" \
-      -buildmode=c-shared \
-      -o "$tmp_so"
-  )
-
-  # Обновляем .so атомарно и не трогаем .h, если он не изменился (экономим пересборку CMake).
-  mv "$tmp_so" "$out_dir/libclash.so"
-  if [[ -f "$tmp_h" ]]; then
-    if [[ ! -f "$inc_dir/libclash.h" ]] || ! cmp -s "$tmp_h" "$inc_dir/libclash.h"; then
-      mv "$tmp_h" "$inc_dir/libclash.h"
-      echo "dev_emu: обновлён заголовок $inc_dir/libclash.h"
-    fi
-  fi
-  echo "dev_emu: готово -> libclash/android/$abi/{libclash.so,libconcord.so}"
-  rm -rf "$overlay_dir"
-  trap - RETURN
+    --out "$out_dir/libflclashm.so"
+  echo "dev_emu: готово -> libclash/android/$abi/libflclashm.so"
 }
 
 resolve_device() {
@@ -415,7 +286,7 @@ cmd_start() {
   [[ -n "$device_abi" ]] || die "Не удалось определить ABI устройства $device"
   read -r abi _goarch _goarm _toolchain _target_platform <<<"$(arch_to_meta "$device_abi")"
 
-  if [[ "$rebuild_core" == "1" || ! -f "$PROJECT_ROOT/libclash/android/$abi/libclash.so" || ! -f "$PROJECT_ROOT/libclash/android/$abi/libconcord.so" ]]; then
+  if [[ "$rebuild_core" == "1" || ! -f "$PROJECT_ROOT/libclash/android/$abi/libflclashm.so" ]]; then
     cmd_core --arch "$abi"
   else
     ensure_runtime_assets_for_abi "$abi"

@@ -81,37 +81,13 @@ go-check:
 
 rust-check:
 	bash -n tool/build_concord.sh
+	bash -n tool/build_flclashm.sh
 	cd core_rs && cargo-fmt --all -- --check
 	cd core_rs && cargo-clippy --locked --workspace --all-targets -- -D warnings
 	cd core_rs && cargo test --locked --workspace
-	@bash -euo pipefail -c ' \
-	ndk="$${ANDROID_NDK_HOME:-$${ANDROID_NDK_LATEST_HOME:-$${ANDROID_NDK_ROOT:-$${ANDROID_NDK:-}}}}"; \
-	if [ -z "$$ndk" ] && [ -d "$${ANDROID_SDK_ROOT:-$${ANDROID_HOME:-/usr/local/lib/android/sdk}}/ndk" ]; then \
-		ndk="$$(ls -1d "$${ANDROID_SDK_ROOT:-$${ANDROID_HOME:-/usr/local/lib/android/sdk}}"/ndk/* 2>/dev/null | sort -V | tail -n1)"; \
-	fi; \
-	if [ -z "$$ndk" ] || [ ! -d "$$ndk/toolchains/llvm/prebuilt" ]; then \
-		echo "Android NDK not found (set ANDROID_NDK_HOME or ANDROID_NDK_LATEST_HOME)" >&2; \
-		exit 1; \
-	fi; \
-	prebuilt="$$(ls -1d "$$ndk"/toolchains/llvm/prebuilt/* | head -n1)"; \
-	for spec in \
-		"aarch64-linux-android:aarch64-linux-android:aarch64_linux_android" \
-		"armv7-linux-androideabi:armv7a-linux-androideabi:armv7_linux_androideabi" \
-		"x86_64-linux-android:x86_64-linux-android:x86_64_linux_android"; do \
-		IFS=: read -r target prefix under <<< "$$spec"; \
-		( \
-			cd core_rs; \
-			unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH NIX_CFLAGS_COMPILE; \
-			export "CC_$${under}=$$prebuilt/bin/$${prefix}24-clang"; \
-			export "AR_$${under}=$$prebuilt/bin/llvm-ar"; \
-			export "CLANG_PATH=$$prebuilt/bin/$${prefix}24-clang"; \
-			if [ -f "$$prebuilt/lib/libclang.so" ]; then \
-				export "LIBCLANG_PATH=$$prebuilt/lib"; \
-			fi; \
-			export "BINDGEN_EXTRA_CLANG_ARGS_$${under}=--sysroot=$$prebuilt/sysroot --target=$${prefix}24"; \
-			cargo check --locked --target "$$target" -p flclashm-android; \
-		); \
-	done'
+	@for arch in arm64 arm amd64; do \
+		bash tool/build_flclashm.sh --arch "$$arch" --check || exit 1; \
+	done
 
 release: deps
 	@test -f android/app/keystore.jks || { \

@@ -35,6 +35,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: recursive
+
+      - name: Install native build dependencies for concord
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            nasm \
+            clang \
+            libclang-dev \
+            perl
 
       - name: Validate experimental tag and branch
         env:
@@ -93,6 +105,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: recursive
+
+      - name: Install native build dependencies for concord
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            nasm \
+            clang \
+            libclang-dev \
+            perl
 
       - name: Setup Rust toolchain
         run: |
@@ -117,11 +141,9 @@ jobs:
           TAG_PREVIEW: ${{ inputs.tag_preview }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
-          cd core_rs
-          cargo check --locked --release --target aarch64-linux-android -p flclashm-android
-          cargo check --locked --release --target armv7-linux-androideabi -p flclashm-android
-          cargo check --locked --release --target x86_64-linux-android -p flclashm-android
-          cd ..
+          for arch in arm64 arm amd64; do
+            bash tool/build_flclashm.sh --arch "$arch" --release --check
+          done
 
           mkdir -p dist-rust
           release_label="${REF_NAME}"
