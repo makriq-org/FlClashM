@@ -13,6 +13,7 @@ if (NOT "${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
 endif ()
 
 set(LIB_CLASH_PATH "${CMAKE_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libclash.so")
+set(LIB_CONCORD_PATH "${CMAKE_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libconcord.so")
 
 message("LIB_CLASH_PATH ${LIB_CLASH_PATH}")
 if (EXISTS ${LIB_CLASH_PATH})
@@ -23,8 +24,15 @@ if (EXISTS ${LIB_CLASH_PATH})
     add_library(${CMAKE_PROJECT_NAME} SHARED
             jni_helper.cpp
             core.cpp)
-    target_link_libraries(${CMAKE_PROJECT_NAME}
-            clash)
+    if (EXISTS ${LIB_CONCORD_PATH})
+        message("Found libconcord.so for ABI ${ANDROID_ABI}")
+        target_link_libraries(${CMAKE_PROJECT_NAME}
+                clash
+                concord)
+    else ()
+        target_link_libraries(${CMAKE_PROJECT_NAME}
+                clash)
+    endif ()
 else ()
     message("Not found libclash.so for ABI ${ANDROID_ABI}")
     add_library(${CMAKE_PROJECT_NAME} SHARED

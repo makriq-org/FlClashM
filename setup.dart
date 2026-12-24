@@ -185,17 +185,18 @@ AndroidArch _requireArch(String name) {
 // Go's pidfd probe can be intercepted by Android's native signal handler in a
 // c-shared process. Android 10/11 seccomp kills the process instead of returning
 // an error. Use Go's PID fallback for Android builds until the toolchain fixes it.
-Future<void> _withAndroidGoOverlay(Future<void> Function(String) build) async {
-  final result = await Process.run(
-    'go',
-    ['env', 'GOROOT'],
-    workingDirectory: _projectPath(_coreDir),
-  );
-  if (result.exitCode != 0) {
-    throw StateError('Cannot locate Go toolchain: ${result.stderr}');
+Future<void> _withAndroidGoOverlay(
+  Future<void> Function(String overlayPath, Map<String, String> extraEnv) build,
+) async {
+  var goEnv = await _readGoEnv(['GOROOT', 'GOMODCACHE']);
+  final extraEnv = <String, String>{};
+  final goModCache = goEnv['GOMODCACHE'] ?? '';
+  if (goModCache.isNotEmpty && (goEnv['GOROOT'] ?? '').startsWith(goModCache)) {
+    extraEnv['GOTOOLCHAIN'] = 'local';
+    goEnv = await _readGoEnv(['GOROOT'], extraEnv: extraEnv);
   }
   final source = File(_join(
-    (result.stdout as String).trim(), 'src', 'os', 'pidfd_linux.go',
+    goEnv['GOROOT'] ?? '', 'src', 'os', 'pidfd_linux.go',
   ));
   final contents = source.readAsStringSync();
   const marker = 'func checkPidfd() error {';
@@ -211,10 +212,31 @@ Future<void> _withAndroidGoOverlay(Future<void> Function(String) build) async {
       ));
     final overlay = File(_join(directory.path, 'overlay.json'))
       ..writeAsStringSync(jsonEncode({'Replace': {source.path: patched.path}}));
-    await build(overlay.path);
+    await build(overlay.path, extraEnv);
   } finally {
     directory.deleteSync(recursive: true);
   }
+}
+
+Future<Map<String, String>> _readGoEnv(
+  List<String> keys, {
+  Map<String, String> extraEnv = const {},
+}) async {
+  final result = await Process.run(
+    'go',
+    ['env', ...keys],
+    workingDirectory: _projectPath(_coreDir),
+    environment: extraEnv.isEmpty ? null : {...Platform.environment, ...extraEnv},
+  );
+  if (result.exitCode != 0) {
+    throw StateError('Cannot locate Go toolchain: ${result.stderr}');
+  }
+  final lines = (result.stdout as String).trim().split('\n');
+  final map = <String, String>{};
+  for (var i = 0; i < keys.length && i < lines.length; i++) {
+    map[keys[i]] = lines[i].trim();
+  }
+  return map;
 }
 
 Future<void> _buildAndroidCore({
@@ -224,7 +246,7 @@ Future<void> _buildAndroidCore({
   await _exec(
     ['bash', _projectPath('tool', 'prepare_core.sh')],
     workingDirectory: _projectRoot,
-    name: 'prepare patched mihomo dependencies',
+    name: 'prepare core Go vendor dependencies',
   );
   final ndkBin = _resolveNdkBinDir();
   final targetRoot = Directory(_projectPath(_libclashDir));
@@ -263,26 +285,40 @@ Future<void> _buildAndroidCore({
       env['GOARM'] = arch.goArm!;
     }
 
+    final concordOutFile = _join(abiDir.path, 'libconcord.so');
+    await _exec(
+      [
+        'bash',
+        _projectPath('tool', 'build_concord.sh'),
+        '--arch',
+        arch.cliName,
+        '--release',
+        '--out',
+        concordOutFile,
+      ],
+      workingDirectory: _projectRoot,
+      name: 'build concord engine ${arch.abi}',
+    );
+
     final outFile = _join(abiDir.path, 'libclash.so');
     final stormDnsSha256 = stormDnsReleaseAssets[arch.abi]!.sha256;
     final linkerFlags = [
       '-w -s',
-      '-X github.com/metacubex/mihomo/constant.Version=$coreVersion',
+      '-X main.coreVersion=$coreVersion',
       '-X core/backend/compile.stormDNSBinarySHA256=$stormDnsSha256',
     ].join(' ');
-    await _withAndroidGoOverlay((overlay) => _exec(
+    await _withAndroidGoOverlay((overlay, extraEnv) => _exec(
       [
         'go',
         'build',
         '-overlay=$overlay',
         '-mod=vendor',
         '-ldflags=$linkerFlags',
-        '-tags=with_gvisor,cmfa',
         '-buildmode=c-shared',
         '-o',
         outFile,
       ],
-      environment: env,
+      environment: {...env, ...extraEnv},
       workingDirectory: _projectPath(_coreDir),
       name: 'build android core ${arch.abi}',
     ));
@@ -575,18 +611,30 @@ void _collectHeaders({
 }
 
 Future<String> _extractCoreVersion() async {
-  final goMod = File(_projectPath(_coreDir, 'go.mod'));
-  if (!goMod.existsSync()) {
-    throw StateError('core/go.mod file not found');
+  final concordDir = _projectPath('third_party', 'concord');
+  final gitResult = await Process.run(
+    'git',
+    ['-C', concordDir, 'describe', '--tags', '--exact-match'],
+  );
+  if (gitResult.exitCode == 0) {
+    final tag = (gitResult.stdout as String).trim();
+    if (tag.isNotEmpty) {
+      return tag;
+    }
   }
-  final content = await goMod.readAsString();
+  final cargoToml = File(_join(concordDir, 'Cargo.toml'));
+  if (!cargoToml.existsSync()) {
+    throw StateError('third_party/concord/Cargo.toml not found');
+  }
+  final content = await cargoToml.readAsString();
   final match = RegExp(
-    r'github\.com/metacubex/mihomo\s+(v[\d.]+)',
+    r'^\s*version\s*=\s*"(\d+\.\d+\.\d+[^"]*)"',
+    multiLine: true,
   ).firstMatch(content);
   if (match == null) {
-    throw StateError('Could not extract mihomo version from core/go.mod');
+    throw StateError('Could not extract concord version from third_party/concord/Cargo.toml');
   }
-  return match.group(1)!;
+  return 'v${match.group(1)!}';
 }
 
 Future<void> _syncCoreVersionDartFile() async {
@@ -594,9 +642,9 @@ Future<void> _syncCoreVersionDartFile() async {
   final out = File(_projectPath(_coreVersionFile));
   out.parent.createSync(recursive: true);
   await out.writeAsString(
-    "// GENERATED by setup.dart from core/constant/version.go — do not edit by hand\n"
+    "// GENERATED by setup.dart from third_party/concord — do not edit by hand\n"
     "// ignore_for_file: constant_identifier_names\n\n"
-    "/// Embedded mihomo version (see core/constant/version.go).\n"
+    "/// Embedded Concord core version (see third_party/concord/Cargo.toml).\n"
     "const String kCoreVersionFromSource = '$version';\n",
   );
 }

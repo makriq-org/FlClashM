@@ -27,6 +27,21 @@ runs:
       with:
         arch: arm64
 
+    - name: Setup Rust toolchain
+      shell: bash
+      run: |
+        rustup toolchain install "1.100.0" \
+          --profile minimal \
+          --target aarch64-linux-android
+        rustup default "1.100.0"
+
+    - name: Cache Concord Cargo build
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: "third_party/concord -> target"
+        key: concord-aarch64-linux-android
+        save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
     - name: Build Android core smoke artifact
       shell: bash
       run: dart setup.dart android --arch arm64 --out core
