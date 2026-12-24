@@ -1,0 +1,21 @@
+[package]
+name = "flclashm-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flclashm-api = { workspace = true }
+flclashm-compiler = { workspace = true }
+flclashm-platform = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+flclashm-platform = { workspace = true, features = ["test-support"] }

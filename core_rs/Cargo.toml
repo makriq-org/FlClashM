@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/flclashm-platform",
+    "crates/flclashm-api",
+    "crates/flclashm-compiler",
+    "crates/flclashm-service",
+    "crates/flclashm-engine",
+    "crates/flclashm-coordinator",
+    "bins/android",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+flclashm-platform = { path = "crates/flclashm-platform" }
+flclashm-api = { path = "crates/flclashm-api" }
+flclashm-compiler = { path = "crates/flclashm-compiler" }
+flclashm-service = { path = "crates/flclashm-service" }
+flclashm-engine = { path = "crates/flclashm-engine" }
+flclashm-coordinator = { path = "crates/flclashm-coordinator" }
+
+async-trait = "0.1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
