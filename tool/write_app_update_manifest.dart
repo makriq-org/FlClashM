@@ -131,6 +131,7 @@ Future<AppUpdateManifest> buildAppUpdateManifest(
     body: releaseNotes.readAsStringSync(),
     htmlUrl: '$sourceForgeProjectUrl/files/releases/${options.tagName}/',
     assets: assets,
+    applicationId: releaseContract.applicationId,
     minimumVersion: options.minimumVersion,
     minimumVersionCode: options.minimumVersionCode,
   );

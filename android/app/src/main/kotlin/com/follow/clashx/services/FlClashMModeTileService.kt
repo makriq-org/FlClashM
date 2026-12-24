@@ -9,6 +9,7 @@ import android.service.quicksettings.TileService
 import androidx.annotation.RequiresApi
 import androidx.lifecycle.Observer
 import com.follow.clashx.GlobalState
+import com.follow.clashx.R
 
 /**
  * Quick Settings tile for cycling routing mode (Rule / Global / Direct)
@@ -90,12 +91,13 @@ class FlClashMModeTileService : TileService() {
     }
 
     private fun updateTileLabels(tile: Tile, mode: String) {
+        val appLabel = getString(R.string.fl_clashm)
         val label = modeLabel(mode)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.label = "FlClashM"
+            tile.label = appLabel
             tile.subtitle = label
         } else {
-            tile.label = "FlClashM · $label"
+            tile.label = "$appLabel · $label"
         }
         tile.updateTile()
     }

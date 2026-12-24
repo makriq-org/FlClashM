@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart';
+import 'package:flclashx/common/constant.dart';
 import 'package:flclashx/product/android/android_update_bridge.dart';
 import 'package:flclashx/product/services/app_update_http.dart';
 import 'package:flclashx/product/services/app_update_install_journal.dart';
@@ -47,6 +48,8 @@ class _FakeMirrors implements AppUpdateMirrorSource {
 
 class _FakeHttpClient implements AppUpdateHttpClient {
   final documents = <String, AppUpdateHttpResponse>{};
+  final jsonLists = <String, List<dynamic>>{};
+  final texts = <String, String?>{};
   final downloads = <String, List<int>>{};
   final failedDownloads = <String>{};
   final requested = <String>[];
@@ -81,11 +84,20 @@ class _FakeHttpClient implements AppUpdateHttpClient {
   }
 
   @override
-  Future<List<dynamic>> readJsonList(String url) async =>
+  Future<List<dynamic>> readJsonList(String url) async {
+    requested.add(url);
+    final list = jsonLists[url];
+    if (list == null) {
       throw StateError('no GitHub answer in this test');
+    }
+    return list;
+  }
 
   @override
-  Future<String?> readText(String url) async => null;
+  Future<String?> readText(String url) async {
+    requested.add(url);
+    return texts[url];
+  }
 
   @override
   Future<void> download(
@@ -153,6 +165,7 @@ void main() {
 
   Map<String, dynamic> manifestJson({
     String channel = 'stable',
+    String? applicationId = packageName,
     String tagName = 'v1.2.3',
     int versionCode = 2026111801,
     String publishedAt = '2026-11-18T10:00:00.000Z',
@@ -162,6 +175,7 @@ void main() {
   }) => {
     'schemaVersion': 1,
     'channel': channel,
+    'applicationId': ?applicationId,
     'minVersion': ?minimumVersion,
     'minVersionCode': ?minimumVersionCode,
     'release': {
@@ -206,6 +220,7 @@ void main() {
     _FakeHttpClient client, {
     _FakeMirrors? mirrors,
     _FakeJournal? journal,
+    String expectedApplicationId = packageName,
     DateTime? clock,
   }) => AndroidUpdateBridge(
     httpClient: client,
@@ -214,6 +229,7 @@ void main() {
     ),
     mirrorSource: mirrors ?? _FakeMirrors(),
     installJournal: journal ?? _FakeJournal(),
+    expectedApplicationId: expectedApplicationId,
     now: clock == null ? _utcNow : () => clock,
   );
 
@@ -469,6 +485,130 @@ void main() {
         isNull,
       );
     });
+
+    test(
+      'ignores a main-package signed catalog without advancing the rollback floor',
+      () async {
+        final foreignClient = _FakeHttpClient();
+        await publish(
+          foreignClient,
+          officialStable,
+          manifestJson(
+            applicationId: null,
+            tagName: 'v9.9.9',
+            versionCode: 2026999901,
+            publishedAt: '2026-12-20T10:00:00.000Z',
+          ),
+        );
+        expect(
+          await buildBridge(
+            foreignClient,
+            expectedApplicationId: 'com.makriq.flclash.rust',
+          ).checkForAppUpdate(includePrerelease: false, skippedTagName: ''),
+          isNull,
+        );
+
+        final ownClient = _FakeHttpClient();
+        await publish(
+          ownClient,
+          officialStable,
+          manifestJson(
+            applicationId: 'com.makriq.flclash.rust',
+            tagName: 'v1.2.3',
+            versionCode: 2026111801,
+            publishedAt: '2026-11-18T10:00:00.000Z',
+          ),
+        );
+        final ownRelease = await buildBridge(
+          ownClient,
+          expectedApplicationId: 'com.makriq.flclash.rust',
+        ).checkForAppUpdate(includePrerelease: false, skippedTagName: '');
+        expect(ownRelease?.tagName, 'v1.2.3');
+      },
+    );
+
+    test(
+      'GitHub fallback skips releases targeting another applicationId without occupying the channel slot',
+      () async {
+        const releasesUrl =
+            'https://api.github.com/repos/$repository/releases?per_page=20';
+        final client = _FakeHttpClient();
+        client.jsonLists[releasesUrl] = [
+          {
+            'tag_name': 'v2.0.0',
+            'body': '- основной релиз',
+            'html_url': 'https://github.com/$repository/releases/tag/v2.0.0',
+            'prerelease': false,
+            'draft': false,
+            'assets': [
+              {
+                'name': 'FlClashM-android-universal.apk',
+                'browser_download_url': 'https://example.com/v2.0.0.apk',
+                'size': 4,
+              },
+              {
+                'name': 'FlClashM-android-release-metadata.json',
+                'browser_download_url': 'https://example.com/v2.0.0-meta.json',
+                'size': 4,
+              },
+            ],
+          },
+          {
+            'tag_name': 'v1.5.0',
+            'body': '- релиз без метаданных',
+            'html_url': 'https://github.com/$repository/releases/tag/v1.5.0',
+            'prerelease': false,
+            'draft': false,
+            'assets': [
+              {
+                'name': 'FlClashM-android-universal.apk',
+                'browser_download_url': 'https://example.com/v1.5.0.apk',
+                'size': 4,
+              },
+            ],
+          },
+          {
+            'tag_name': 'v1.4.0',
+            'body': '- релиз ветки rust',
+            'html_url': 'https://github.com/$repository/releases/tag/v1.4.0',
+            'prerelease': false,
+            'draft': false,
+            'assets': [
+              {
+                'name': 'FlClashM-android-universal.apk',
+                'browser_download_url': 'https://example.com/v1.4.0.apk',
+                'size': 4,
+              },
+              {
+                'name': 'FlClashM-android-release-metadata.json',
+                'browser_download_url': 'https://example.com/v1.4.0-meta.json',
+                'size': 4,
+              },
+            ],
+          },
+        ];
+        client.texts['https://example.com/v2.0.0-meta.json'] = jsonEncode({
+          'schemaVersion': 1,
+          'applicationId': 'com.makriq.flclash',
+          'tagName': 'v2.0.0',
+          'versionCode': 2026120101,
+        });
+        client.texts['https://example.com/v1.4.0-meta.json'] = jsonEncode({
+          'schemaVersion': 1,
+          'applicationId': 'com.makriq.flclash.rust',
+          'tagName': 'v1.4.0',
+          'versionCode': 2026111901,
+        });
+
+        final release = await buildBridge(
+          client,
+          expectedApplicationId: 'com.makriq.flclash.rust',
+        ).checkForAppUpdate(includePrerelease: false, skippedTagName: '');
+
+        expect(release?.tagName, 'v1.4.0');
+        expect(release?.versionCode, 2026111901);
+      },
+    );
   });
 
   group('downloadReleaseAsset', () {

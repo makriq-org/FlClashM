@@ -52,8 +52,10 @@ void main() {
       manifestBytes: bytes,
       signatureBytes: signature,
       expectedChannel: AppUpdateChannel.stable,
+      expectedApplicationId: manifest.applicationId,
     );
 
+    expect(verified.applicationId, 'com.makriq.flclash.rust');
     expect(verified.assets, hasLength(1));
     expect(verified.versionCode, 2026073401);
     expect(verified.assets.single.versionCode, 2026073401);

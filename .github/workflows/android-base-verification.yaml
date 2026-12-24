@@ -354,7 +354,9 @@ jobs:
       - name: Checkout E2E runner script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/scripts/run-android-emulator-e2e.sh
+          sparse-checkout: |
+            .github/scripts/run-android-emulator-e2e.sh
+            tool/release_continuity_baseline.json
           persist-credentials: false
 
       - name: Download E2E APKs

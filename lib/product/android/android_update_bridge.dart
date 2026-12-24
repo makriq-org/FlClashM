@@ -167,6 +167,7 @@ class AndroidUpdateBridge implements AppUpdatePlatformBridge {
     this.packageInspector = const MethodChannelAndroidPackageInspector(),
     this.mirrorSource = const ProfileAppUpdateMirrors(),
     this.installJournal = const SharedPreferencesAppUpdateInstallJournal(),
+    this.expectedApplicationId = packageName,
     this.now = _utcNow,
   });
 
@@ -176,6 +177,7 @@ class AndroidUpdateBridge implements AppUpdatePlatformBridge {
   final AndroidPackageInstaller packageInstaller;
   final AndroidPackageInspector packageInspector;
   final AppUpdateMirrorSource mirrorSource;
+  final String expectedApplicationId;
 
   @override
   final AppUpdateInstallJournal installJournal;
@@ -326,6 +328,7 @@ class AndroidUpdateBridge implements AppUpdatePlatformBridge {
       manifestBytes: manifestBytes,
       signatureBytes: signatureBytes,
       expectedChannel: channel,
+      expectedApplicationId: expectedApplicationId,
     );
   }
 
@@ -339,19 +342,17 @@ class AndroidUpdateBridge implements AppUpdatePlatformBridge {
       final releases = <AppRelease>[];
       var hasStable = false;
       var hasPrerelease = false;
-      // GitHub returns releases newest first. Only the current candidate for
-      // each enabled channel needs its metadata sidecar fetched.
+      final requireExplicitMetadata =
+          expectedApplicationId != appUpdateLegacyApplicationId;
+      // GitHub returns releases newest first. Only the current matching
+      // candidate for each enabled channel needs its metadata sidecar kept;
+      // releases targeting another applicationId do not occupy the slot.
       for (final item in data.whereType<Map>()) {
         var release = AppRelease.fromJson(Map<String, dynamic>.from(item));
         if (release.draft ||
             (release.prerelease && !includePrerelease) ||
             (release.prerelease ? hasPrerelease : hasStable)) {
           continue;
-        }
-        if (release.prerelease) {
-          hasPrerelease = true;
-        } else {
-          hasStable = true;
         }
         ReleaseAsset? metadataAsset;
         for (final asset in release.assets) {
@@ -365,15 +366,31 @@ class AndroidUpdateBridge implements AppUpdatePlatformBridge {
             final metadata = await httpClient.readText(
               metadataAsset.browserDownloadUrl,
             );
-            if (metadata != null) {
-              release = applyAppReleaseMetadata(release, metadata);
+            if (metadata == null) {
+              if (requireExplicitMetadata) {
+                continue;
+              }
+            } else {
+              release = applyAppReleaseMetadata(
+                release,
+                metadata,
+                expectedApplicationId: expectedApplicationId,
+              );
             }
           } catch (error) {
             commonPrint.log(
-              'Failed to read GitHub release metadata for '
-              '${release.tagName}: $error',
+              'Skipped GitHub release ${release.tagName} due to incompatible '
+              'or unreadable metadata: $error',
             );
+            continue;
           }
+        } else if (requireExplicitMetadata) {
+          continue;
+        }
+        if (release.prerelease) {
+          hasPrerelease = true;
+        } else {
+          hasStable = true;
         }
         releases.add(release);
         if (hasStable && (!includePrerelease || hasPrerelease)) {
