@@ -11,14 +11,39 @@ workspace = true
 
 [features]
 default = []
+concord-native = [
+    "dep:concord-common",
+    "dep:concord-engine",
+    "dep:concord-platform",
+]
 test-support = []
 
 [dependencies]
 async-trait = { workspace = true }
+base64 = "0.23"
 flclashm-api = { workspace = true }
 flclashm-platform = { workspace = true }
+hex = { workspace = true }
+rand = "0.10"
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = "0.11"
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = { workspace = true }
+
+concord-common = { path = "../../../third_party/concord/crates/common", default-features = false, features = ["io"], optional = true }
+concord-engine = { path = "../../../third_party/concord/crates/engine", default-features = false, optional = true }
+concord-platform = { path = "../../../third_party/concord/crates/platform", optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+concord-common = { path = "../../../third_party/concord/crates/common", default-features = false, features = ["io"] }
+concord-engine = { path = "../../../third_party/concord/crates/engine", default-features = false }
+concord-platform = { path = "../../../third_party/concord/crates/platform" }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+flclashm-compiler = { workspace = true }
+flclashm-coordinator = { workspace = true }
+flclashm-platform = { workspace = true, features = ["test-support"] }
+tempfile = "3"
