@@ -5,14 +5,15 @@ import (
 	"net/http"
 	"net/netip"
 	"time"
-
-	"github.com/metacubex/mihomo/adapter/provider"
-	P "github.com/metacubex/mihomo/component/process"
-	"github.com/metacubex/mihomo/config"
-	"github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/log"
-	"github.com/metacubex/mihomo/tunnel"
 )
+
+// coreVersion is injected at build time via -ldflags "-X main.coreVersion=..."
+// and returned by getCoreVersionMethod.
+var coreVersion = "v0.1.1+3"
+
+func currentCoreVersion() string {
+	return coreVersion
+}
 
 type InitParams struct {
 	HomeDir string `json:"home-dir"`
@@ -20,29 +21,28 @@ type InitParams struct {
 }
 
 type SetupParams struct {
-	Config      *config.RawConfig `json:"config"`
+	Config      map[string]any    `json:"config"`
 	SelectedMap map[string]string `json:"selected-map"`
 	TestURL     string            `json:"test-url"`
 }
 
 type UpdateParams struct {
-	Tun                *tunSchema         `json:"tun"`
-	AllowLan           *bool              `json:"allow-lan"`
-	MixedPort          *int               `json:"mixed-port"`
-	FindProcessMode    *P.FindProcessMode `json:"find-process-mode"`
-	Mode               *tunnel.TunnelMode `json:"mode"`
-	LogLevel           *log.LogLevel      `json:"log-level"`
-	IPv6               *bool              `json:"ipv6"`
-	Sniffing           *bool              `json:"sniffing"`
-	TCPConcurrent      *bool              `json:"tcp-concurrent"`
-	ExternalController *string            `json:"external-controller"`
-	Interface          *string            `json:"interface-name"`
-	UnifiedDelay       *bool              `json:"unified-delay"`
+	Tun                *tunSchema `json:"tun"`
+	AllowLan           *bool      `json:"allow-lan"`
+	MixedPort          *int       `json:"mixed-port"`
+	FindProcessMode    *string    `json:"find-process-mode"`
+	Mode               *string    `json:"mode"`
+	LogLevel           *string    `json:"log-level"`
+	IPv6               *bool      `json:"ipv6"`
+	Sniffing           *bool      `json:"sniffing"`
+	TCPConcurrent      *bool      `json:"tcp-concurrent"`
+	ExternalController *string    `json:"external-controller"`
+	Interface          *string    `json:"interface-name"`
+	UnifiedDelay       *bool      `json:"unified-delay"`
 }
 
-// TunnelHTTPRequest is an internal control-plane request. It deliberately has
-// no proxy address: the request always enters mihomo through tunnel.Tunnel and
-// is then routed by the active profile just like any other connection.
+// TunnelHTTPRequest is an internal control-plane request routed through the
+// active engine's loopback inbound so normal rules, DNS and selected proxies apply.
 type TunnelHTTPRequest struct {
 	URL            string            `json:"url"`
 	Method         string            `json:"method"`
@@ -71,12 +71,12 @@ type RuntimeSnapshot struct {
 }
 
 type tunSchema struct {
-	Enable       bool               `yaml:"enable" json:"enable"`
-	Device       *string            `yaml:"device" json:"device"`
-	Stack        *constant.TUNStack `yaml:"stack" json:"stack"`
-	DNSHijack    *[]string          `yaml:"dns-hijack" json:"dns-hijack"`
-	AutoRoute    *bool              `yaml:"auto-route" json:"auto-route"`
-	RouteAddress *[]netip.Prefix    `yaml:"route-address" json:"route-address,omitempty"`
+	Enable       bool            `yaml:"enable" json:"enable"`
+	Device       *string         `yaml:"device" json:"device"`
+	Stack        *string         `yaml:"stack" json:"stack"`
+	DNSHijack    *[]string       `yaml:"dns-hijack" json:"dns-hijack"`
+	AutoRoute    *bool           `yaml:"auto-route" json:"auto-route"`
+	RouteAddress *[]netip.Prefix `yaml:"route-address" json:"route-address,omitempty"`
 }
 
 type ChangeProxyParams struct {
@@ -90,14 +90,23 @@ type TestDelayParams struct {
 	Timeout   int64  `json:"timeout"`
 }
 
+// SubscriptionInfo matches lib/models/core.dart subscriptionInfoFormCore
+// (capitalized JSON keys matching mihomo's original wire format).
+type SubscriptionInfo struct {
+	Upload   int64 `json:"Upload"`
+	Download int64 `json:"Download"`
+	Total    int64 `json:"Total"`
+	Expire   int64 `json:"Expire"`
+}
+
 type ExternalProvider struct {
-	Name             string                     `json:"name"`
-	Type             string                     `json:"type"`
-	VehicleType      string                     `json:"vehicle-type"`
-	Count            int                        `json:"count"`
-	Path             string                     `json:"path"`
-	UpdateAt         time.Time                  `json:"update-at"`
-	SubscriptionInfo *provider.SubscriptionInfo `json:"subscription-info"`
+	Name             string            `json:"name"`
+	Type             string            `json:"type"`
+	VehicleType      string            `json:"vehicle-type"`
+	Count            int               `json:"count"`
+	Path             string            `json:"path"`
+	UpdateAt         time.Time         `json:"update-at"`
+	SubscriptionInfo *SubscriptionInfo `json:"subscription-info"`
 }
 
 const (

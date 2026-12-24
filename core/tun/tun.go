@@ -1,16 +1,8 @@
-//go:build android && cgo
-
 package tun
 
-import "C"
 import (
 	"core/state"
 	"fmt"
-	"github.com/metacubex/mihomo/constant"
-	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/sing_tun"
-	"github.com/metacubex/mihomo/log"
-	"net"
 	"net/netip"
 )
 
@@ -24,64 +16,35 @@ type Props struct {
 	Dns6     string `json:"dns6"`
 }
 
-func Start(fd int, cfg LC.Tun, ipv6Address string, trafficTunnel constant.Tunnel) (listener *sing_tun.Listener, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Errorln("startTUN panic recovered: %v", r)
-			listener = nil
-			err = fmt.Errorf("tun init panic: %v", r)
-		}
-	}()
-	var prefix4 []netip.Prefix
-	tempPrefix4, err := netip.ParsePrefix(state.DefaultIpv4Address)
-	if err != nil {
-		log.Errorln("startTUN error:", err)
-		return nil, err
-	}
-	prefix4 = append(prefix4, tempPrefix4)
+// InheritedConfig holds the network parameters passed to Concord's tun.start RPC
+// alongside an adopted Android VpnService file descriptor handle.
+type InheritedConfig struct {
+	MTU       uint32
+	Addresses []string
+	DNS       []string
+}
 
-	var prefix6 []netip.Prefix
+// BuildInheritedConfig constructs the Concord tun.start parameters from
+// FlClashM's TUN configuration and Android VPN state.
+func BuildInheritedConfig(mtu uint32, ipv6Address string, dnsHijack []string) (InheritedConfig, error) {
+	if _, err := netip.ParsePrefix(state.DefaultIpv4Address); err != nil {
+		return InheritedConfig{}, fmt.Errorf("invalid TUN IPv4 address: %w", err)
+	}
+	addresses := []string{state.DefaultIpv4Address}
 	if ipv6Address != "" {
-		prefix, err := netip.ParsePrefix(ipv6Address)
-		if err != nil {
-			return nil, fmt.Errorf("invalid TUN IPv6 address: %w", err)
+		if _, err := netip.ParsePrefix(ipv6Address); err != nil {
+			return InheritedConfig{}, fmt.Errorf("invalid TUN IPv6 address: %w", err)
 		}
-		prefix6 = append(prefix6, prefix)
+		addresses = append(addresses, ipv6Address)
 	}
-
-	var dnsHijack []string
-	if len(cfg.DNSHijack) > 0 {
-		dnsHijack = cfg.DNSHijack
-	} else {
-		dnsHijack = append(dnsHijack, net.JoinHostPort(state.GetDnsServerAddress(), "53"))
+	dns := []string{state.GetDnsServerAddress()}
+	if mtu == 0 {
+		mtu = 9000
 	}
-
-	options := LC.Tun{
-		Enable:                 true,
-		FileDescriptor:         fd,
-		Stack:                  cfg.Stack,
-		DNSHijack:              dnsHijack,
-		Inet4Address:           prefix4,
-		Inet6Address:           prefix6,
-		EndpointIndependentNat: cfg.EndpointIndependentNat,
-		UDPTimeout:             cfg.UDPTimeout,
-		DisableICMPForwarding:  cfg.DisableICMPForwarding,
-	}
-
-	// The system/mixed-stack NAT forwarder must be bound to the tun interface.
-	// FlVpnService excludes our own uid from VPN routing (built-in nodes can't
-	// protect their sockets), so without SO_BINDTODEVICE the kernel routes the
-	// forwarder's SYN-ACKs by uid rules — out the physical network instead of
-	// back into tun — and every TCP flow through the system stack blackholes.
-	// mihomo ≤1.19.23 bound the forwarder automatically for fd-based tun;
-	// e38aa82a23 removed that, leaving this exported knob (used on Windows).
-	sing_tun.EnforceBindInterface = true
-
-	listener, err = sing_tun.New(options, trafficTunnel)
-	if err != nil {
-		log.Errorln("startTUN error:", err)
-		return nil, err
-	}
-
-	return listener, nil
+	_ = dnsHijack
+	return InheritedConfig{
+		MTU:       mtu,
+		Addresses: addresses,
+		DNS:       dns,
+	}, nil
 }

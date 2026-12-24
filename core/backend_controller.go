@@ -6,41 +6,42 @@ import (
 	"core/backend"
 	application "core/backend/service"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"github.com/metacubex/mihomo/component/resolver"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	controlhttp "github.com/metacubex/http"
-	"github.com/metacubex/mihomo/config"
-	"github.com/metacubex/mihomo/hub/route"
 )
 
 var backendController struct {
-	server        *controlhttp.Server
+	mu            sync.Mutex
+	server        *http.Server
 	configuration string
 }
 
 type controllerWork struct {
-	handler  controlhttp.Handler
-	request  *controlhttp.Request
+	handler  http.Handler
+	request  *http.Request
 	response *controllerResponse
 }
 
 var controllerCommands sync.Map
 
 type controllerResponse struct {
-	headers controlhttp.Header
+	headers http.Header
 	status  int
 	body    bytes.Buffer
 }
 
-func (r *controllerResponse) Header() controlhttp.Header { return r.headers }
+func (r *controllerResponse) Header() http.Header { return r.headers }
 func (r *controllerResponse) WriteHeader(code int) {
 	if r.status == 0 {
 		r.status = code
@@ -56,9 +57,23 @@ func (r *controllerResponse) Write(data []byte) (int, error) {
 	return r.body.Write(data)
 }
 
-// Called under the engine adapter's serialized application, never from an
-// asynchronous route.ReCreateServer goroutine.
-func applyBackendController(ctx context.Context, controller *config.Controller) error {
+func closeBackendController() {
+	backendController.mu.Lock()
+	defer backendController.mu.Unlock()
+	if backendController.server != nil {
+		_ = backendController.server.Close()
+		backendController.server = nil
+		backendController.configuration = ""
+	}
+}
+
+// Called under the engine adapter's serialized application.
+func applyBackendController(ctx context.Context, controller *ControllerConfig) error {
+	backendController.mu.Lock()
+	defer backendController.mu.Unlock()
+	if controller == nil {
+		controller = &ControllerConfig{}
+	}
 	raw, _ := json.Marshal(controller)
 	key := string(raw)
 	if backendController.configuration == key {
@@ -76,21 +91,333 @@ func applyBackendController(ctx context.Context, controller *config.Controller) 
 		backendController.configuration = key
 		return nil
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", controller.ExternalController)
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", controller.ExternalController)
 	if err != nil {
 		return err
 	}
-	route.SetEmbedMode(true)
-	route.SetUIPath(controller.ExternalUI)
-	server := &controlhttp.Server{Handler: route.NewEmbeddedRouter(&route.Config{Secret: controller.Secret, Cors: route.Cors{AllowOrigins: controller.Cors.AllowOrigins, AllowPrivateNetwork: controller.Cors.AllowPrivateNetwork}}, backendControllerGate), ReadHeaderTimeout: 15 * time.Second}
+	router := newEmbeddedControllerRouter(controller, backendControllerGate)
+	server := &http.Server{
+		Handler:           router,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
 	backendController.server = server
 	backendController.configuration = key
-	go func() { _ = server.Serve(listener) }()
+	go func() { _ = server.Serve(ln) }()
 	return nil
 }
 
-func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
-	return controlhttp.HandlerFunc(func(w controlhttp.ResponseWriter, r *controlhttp.Request) {
+// newEmbeddedControllerRouter builds a Clash-compatible HTTP controller where
+// CORS and secret authentication always run before the command gate.
+func newEmbeddedControllerRouter(cfg *ControllerConfig, gate func(http.Handler) http.Handler) http.Handler {
+	if cfg == nil {
+		cfg = &ControllerConfig{}
+	}
+	coreHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveControllerEndpoint(w, r, cfg)
+	})
+	handler := http.Handler(coreHandler)
+	if gate != nil {
+		handler = gate(handler)
+	}
+	return withControllerCORS(cfg.Cors, withControllerAuth(cfg.Secret, handler))
+}
+
+func withControllerCORS(cors ControllerCorsConfig, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			allowed := false
+			allowAll := len(cors.AllowOrigins) == 0
+			for _, candidate := range cors.AllowOrigins {
+				if candidate == "*" {
+					allowAll = true
+					allowed = true
+					break
+				}
+				if candidate == origin {
+					allowed = true
+					break
+				}
+			}
+			if allowAll {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			} else if allowed {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+			}
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			if cors.AllowPrivateNetwork && r.Header.Get("Access-Control-Request-Private-Network") == "true" {
+				w.Header().Set("Access-Control-Allow-Private-Network", "true")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func withControllerAuth(secret string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if secret == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Allow static UI files under /ui without Authorization header.
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		token := ""
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			if rest, ok := strings.CutPrefix(auth, "Bearer "); ok {
+				token = rest
+			}
+		}
+		if token == "" {
+			token = r.URL.Query().Get("token")
+		}
+		if subtle.ConstantTimeCompare([]byte(token), []byte(secret)) != 1 {
+			writeControllerJSON(w, http.StatusUnauthorized, map[string]string{"message": "Unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeControllerJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func serveControllerEndpoint(w http.ResponseWriter, r *http.Request, cfg *ControllerConfig) {
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	if path == "" {
+		path = "/"
+	}
+
+	switch {
+	case r.Method == http.MethodGet && path == "/":
+		if cfg.ExternalUI != "" {
+			http.Redirect(w, r, "/ui/", http.StatusFound)
+			return
+		}
+		writeControllerJSON(w, http.StatusOK, map[string]string{"hello": "concord"})
+		return
+
+	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && (path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")):
+		if cfg.ExternalUI == "" {
+			http.NotFound(w, r)
+			return
+		}
+		uiDir := cfg.ExternalUI
+		if !filepath.IsAbs(uiDir) && engine.HomeDir() != "" {
+			uiDir = filepath.Join(engine.HomeDir(), uiDir)
+		}
+		if _, err := os.Stat(uiDir); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		http.StripPrefix("/ui", http.FileServer(http.Dir(uiDir))).ServeHTTP(w, r)
+		return
+
+	case r.Method == http.MethodGet && path == "/version":
+		writeControllerJSON(w, http.StatusOK, map[string]any{
+			"meta":    true,
+			"version": currentCoreVersion(),
+		})
+		return
+
+	case r.Method == http.MethodGet && path == "/configs":
+		runLock.RLock()
+		cfgCopy := currentConfig
+		runLock.RUnlock()
+		if cfgCopy == nil {
+			writeControllerJSON(w, http.StatusOK, map[string]any{"mode": "rule"})
+			return
+		}
+		writeControllerJSON(w, http.StatusOK, map[string]any{
+			"port":              cfgCopy.General.Port,
+			"socks-port":        cfgCopy.General.SocksPort,
+			"redir-port":        cfgCopy.General.RedirPort,
+			"tproxy-port":       cfgCopy.General.TProxyPort,
+			"mixed-port":        cfgCopy.General.MixedPort,
+			"allow-lan":         cfgCopy.General.AllowLan,
+			"bind-address":      cfgCopy.General.BindAddress,
+			"mode":              cfgCopy.General.Mode,
+			"log-level":         cfgCopy.General.LogLevel,
+			"ipv6":              cfgCopy.General.IPv6,
+			"find-process-mode": cfgCopy.General.FindProcessMode,
+			"tcp-concurrent":    cfgCopy.General.TCPConcurrent,
+			"unified-delay":     cfgCopy.General.UnifiedDelay,
+			"interface-name":    cfgCopy.General.Interface,
+		})
+		return
+
+	case r.Method == http.MethodGet && path == "/proxies":
+		writeControllerJSON(w, http.StatusOK, map[string]any{
+			"proxies": handleGetProxies(),
+		})
+		return
+
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/proxies/") && strings.HasSuffix(path, "/delay"):
+		encoded := strings.TrimSuffix(strings.TrimPrefix(r.URL.EscapedPath(), "/proxies/"), "/delay")
+		name, err := url.PathUnescape(encoded)
+		if err != nil || name == "" {
+			writeControllerJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid proxy name"})
+			return
+		}
+		testURL := r.URL.Query().Get("url")
+		if testURL == "" {
+			runLock.RLock()
+			testURL = currentTestURL
+			runLock.RUnlock()
+		}
+		timeoutMs, _ := strconv.ParseInt(r.URL.Query().Get("timeout"), 10, 64)
+		timeout := timeoutFromMillis(timeoutMs, 5*time.Second)
+		delay, tested := measureProxyDelay(r.Context(), name, testURL, timeout)
+		if !tested || delay <= 0 {
+			writeControllerJSON(w, http.StatusGatewayTimeout, map[string]string{"message": "delay test failed"})
+			return
+		}
+		writeControllerJSON(w, http.StatusOK, map[string]int32{"delay": delay})
+		return
+
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/proxies/"):
+		name, err := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/proxies/"))
+		if err != nil {
+			writeControllerJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid proxy name"})
+			return
+		}
+		proxies := proxiesWithDescriptions()
+		item, ok := proxies[name]
+		if !ok {
+			writeControllerJSON(w, http.StatusNotFound, map[string]string{"message": "proxy not found"})
+			return
+		}
+		writeControllerJSON(w, http.StatusOK, item)
+		return
+
+	case r.Method == http.MethodGet && path == "/rules":
+		rules := []concordRuleEntry{}
+		if engine.Connected() {
+			if fetched, err := engine.Rules(r.Context()); err == nil {
+				rules = fetched
+			}
+		}
+		out := make([]map[string]any, 0, len(rules))
+		for _, rule := range rules {
+			out = append(out, map[string]any{
+				"type":    rule.Type,
+				"payload": rule.Payload,
+				"proxy":   rule.Target,
+			})
+		}
+		writeControllerJSON(w, http.StatusOK, map[string]any{"rules": out})
+		return
+
+	case r.Method == http.MethodGet && path == "/connections":
+		writeControllerJSON(w, http.StatusOK, engine.ConnectionsSnapshot())
+		return
+
+	case r.Method == http.MethodDelete && path == "/connections":
+		handleCloseConnections()
+		w.WriteHeader(http.StatusNoContent)
+		return
+
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/connections/"):
+		id := strings.TrimPrefix(path, "/connections/")
+		handleCloseConnection(id)
+		w.WriteHeader(http.StatusNoContent)
+		return
+
+	case r.Method == http.MethodGet && path == "/providers/proxies":
+		providers := map[string]any{}
+		if engine.Connected() {
+			if list, err := engine.Providers(r.Context()); err == nil {
+				for _, p := range list {
+					if strings.EqualFold(p.Type, "proxy") {
+						providers[p.Name] = concordProviderToExternal(p)
+					}
+				}
+			}
+		}
+		writeControllerJSON(w, http.StatusOK, map[string]any{"providers": providers})
+		return
+
+	case r.Method == http.MethodGet && path == "/providers/rules":
+		providers := map[string]any{}
+		if engine.Connected() {
+			if list, err := engine.Providers(r.Context()); err == nil {
+				for _, p := range list {
+					if strings.EqualFold(p.Type, "rule") {
+						providers[p.Name] = concordProviderToExternal(p)
+					}
+				}
+			}
+		}
+		writeControllerJSON(w, http.StatusOK, map[string]any{"providers": providers})
+		return
+
+	case r.Method == http.MethodPut && (strings.HasPrefix(path, "/providers/proxies/") || strings.HasPrefix(path, "/providers/rules/")):
+		var encoded string
+		if strings.HasPrefix(r.URL.EscapedPath(), "/providers/proxies/") {
+			encoded = strings.TrimPrefix(r.URL.EscapedPath(), "/providers/proxies/")
+		} else {
+			encoded = strings.TrimPrefix(r.URL.EscapedPath(), "/providers/rules/")
+		}
+		name, err := url.PathUnescape(strings.TrimSuffix(encoded, "/"))
+		if err != nil || name == "" {
+			writeControllerJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid provider name"})
+			return
+		}
+		if err := engine.UpdateProvider(r.Context(), name); err != nil {
+			writeControllerJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+
+	case r.Method == http.MethodPost && path == "/cache/fakeip/flush":
+		if engine.Connected() {
+			_ = engine.FlushFakeIP(r.Context())
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+
+	case r.Method == http.MethodPost && path == "/dns/flush":
+		if engine.Connected() {
+			_ = engine.ClearDNSCache(r.Context())
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+
+	case r.Method == http.MethodGet && path == "/memory":
+		writeControllerJSON(w, http.StatusOK, map[string]uint64{
+			"inuse":   currentCoreMemory(),
+			"oslimit": 0,
+		})
+		return
+
+	case r.Method == http.MethodGet && path == "/traffic":
+		t := engine.Traffic(false)
+		writeControllerJSON(w, http.StatusOK, map[string]int64{
+			"up":   t.Up,
+			"down": t.Down,
+		})
+		return
+
+	default:
+		writeControllerJSON(w, http.StatusNotFound, map[string]string{"message": "not found"})
+	}
+}
+
+func backendControllerGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" {
 			next.ServeHTTP(w, r)
 			return
@@ -99,23 +426,23 @@ func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
 		app := applicationBackend
 		applicationMu.Unlock()
 		if app == nil {
-			controlhttp.Error(w, "backend is not ready", 503)
+			http.Error(w, "backend is not ready", 503)
 			return
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, backend.MaxRequestBytes+1))
 		if err != nil || len(body) > backend.MaxRequestBytes {
-			controlhttp.Error(w, "invalid controller request", 400)
+			http.Error(w, "invalid controller request", 400)
 			return
 		}
 		path := strings.TrimSuffix(r.URL.Path, "/")
 		if r.Method == "PATCH" && path == "/configs" {
 			var patch map[string]json.RawMessage
 			if json.Unmarshal(body, &patch) != nil {
-				controlhttp.Error(w, "invalid settings", 400)
+				http.Error(w, "invalid settings", 400)
 				return
 			}
 			if err = runApplicationCommand(r.Context(), app, "settings.patch", map[string]any{"patch": map[string]any{"patchClashConfig": patch}}); err != nil {
-				controlhttp.Error(w, err.Error(), 400)
+				http.Error(w, err.Error(), 400)
 				return
 			}
 			w.WriteHeader(204)
@@ -127,11 +454,11 @@ func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
 				Path    string `json:"path"`
 			}
 			if len(body) > 0 && json.Unmarshal(body, &request) != nil {
-				controlhttp.Error(w, "invalid configuration request", 400)
+				http.Error(w, "invalid configuration request", 400)
 				return
 			}
 			if request.Path != "" {
-				controlhttp.Error(w, "use a profile payload to replace the active profile", 400)
+				http.Error(w, "use a profile payload to replace the active profile", 400)
 				return
 			}
 			if request.Payload == "" {
@@ -143,7 +470,7 @@ func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
 				raw, _ := app.ExportSettings()
 				_ = json.Unmarshal(raw, &settings)
 				if settings.ID == "" {
-					controlhttp.Error(w, "no active profile", 400)
+					http.Error(w, "no active profile", 400)
 					return
 				}
 				var revision uint64
@@ -158,7 +485,7 @@ func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
 				err = runApplicationCommand(r.Context(), app, "profile.put", map[string]any{"metadata": map[string]string{"id": settings.ID}, "source": request.Payload, "expectedRevision": revision})
 			}
 			if err != nil {
-				controlhttp.Error(w, err.Error(), 400)
+				http.Error(w, err.Error(), 400)
 				return
 			}
 			w.WriteHeader(204)
@@ -167,36 +494,33 @@ func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
 		if strings.HasPrefix(path, "/proxies/") && (r.Method == "PUT" || r.Method == "DELETE") {
 			group, decodeErr := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/proxies/"))
 			if decodeErr != nil {
-				controlhttp.Error(w, "invalid group", 400)
+				http.Error(w, "invalid group", 400)
 				return
 			}
 			var request struct {
 				Name string `json:"name"`
 			}
 			if r.Method == "PUT" && (json.Unmarshal(body, &request) != nil || request.Name == "") {
-				controlhttp.Error(w, "proxy name is required", 400)
+				http.Error(w, "proxy name is required", 400)
 				return
 			}
 			params := map[string]any{"group": group, "proxy": request.Name, "reset": r.Method == "DELETE"}
 			if err = runApplicationCommand(r.Context(), app, "proxy.select", params); err != nil {
-				controlhttp.Error(w, err.Error(), 400)
+				http.Error(w, err.Error(), 400)
 				return
 			}
 			w.WriteHeader(204)
 			return
 		}
-		// File, process-upgrade and arbitrary config-path endpoints are not
-		// embedding mechanisms. All supported transient effects run in the same
-		// coordinator queue as native/UI engine commands.
 		allowed := strings.HasPrefix(path, "/connections") || strings.HasPrefix(path, "/providers/") || strings.HasPrefix(path, "/cache/") || path == "/dns/flush"
 		if !allowed {
-			controlhttp.Error(w, "unsupported embedded controller command", 400)
+			http.Error(w, "unsupported embedded controller command", 400)
 			return
 		}
 		id := "controller-" + rand.Text()
 		copyRequest := r.Clone(context.Background())
 		copyRequest.Body = io.NopCloser(bytes.NewReader(body))
-		response := &controllerResponse{headers: controlhttp.Header{}}
+		response := &controllerResponse{headers: http.Header{}}
 		controllerCommands.Store(id, controllerWork{next, copyRequest, response})
 		params, _ := json.Marshal(map[string]string{"token": id})
 		result := make(chan error, 1)
@@ -210,7 +534,7 @@ func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
 		case err = <-result:
 		}
 		if err != nil {
-			controlhttp.Error(w, err.Error(), 400)
+			http.Error(w, err.Error(), 400)
 			return
 		}
 		for name, values := range response.headers {
@@ -227,6 +551,7 @@ func backendControllerGate(next controlhttp.Handler) controlhttp.Handler {
 func runApplicationCommand(ctx context.Context, app *application.App, method string, params any) error {
 	return runApplicationCommandWithID(ctx, app, "control-"+rand.Text(), method, params)
 }
+
 func runApplicationCommandWithID(ctx context.Context, app *application.App, id, method string, params any) error {
 	request, _ := json.Marshal(map[string]any{"apiVersion": 1, "operationId": id, "method": method, "params": params})
 	var response struct {
@@ -284,9 +609,6 @@ func (backendEngine) Command(ctx context.Context, command backend.EngineCommand)
 		work.handler.ServeHTTP(work.response, work.request.WithContext(ctx))
 		return ctx.Err()
 	case "provider.refresh", "provider.sideload", "geo.update":
-		// Legacy library operations have no context API. Keep the coordinator's
-		// effect lock until completion, including after cancellation: an old
-		// provider must never finish mutating a replacement generation.
 		completed := make(chan string, 1)
 		done := func(value string) { completed <- value }
 		switch command.Method {
@@ -312,8 +634,10 @@ func (backendEngine) Command(ctx context.Context, command backend.EngineCommand)
 	case "connections.reset":
 		handleResetConnections()
 	case "dns.clear":
-		resolver.ClearCache()
-		resolver.ResetConnection()
+		if engine.Connected() {
+			_ = engine.ClearDNSCache(ctx)
+			_ = engine.ResetNetwork(ctx)
+		}
 		bumpRouteEpoch()
 	case "traffic.reset":
 		handleResetTraffic()

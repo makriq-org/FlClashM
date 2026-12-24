@@ -2,37 +2,12 @@
 
 package main
 
-import (
-	"fmt"
-	"os"
-	"strings"
-	"sync"
-
-	"github.com/metacubex/mihomo/log"
-)
+import "sync"
 
 var diagnosticLogOnce sync.Once
 
 func startDiagnosticLog() {
 	diagnosticLogOnce.Do(func() {
-		subscription := log.Subscribe()
-		go func() {
-			for event := range subscription {
-				alwaysKeep := event.LogLevel >= log.WARNING &&
-					event.LogLevel < log.SILENT
-				if event.LogLevel < log.Level() && !alwaysKeep {
-					continue
-				}
-				if strings.Contains(event.Payload, "http: Server closed") {
-					continue
-				}
-				_, _ = fmt.Fprintf(
-					os.Stderr,
-					"[mihomo][%v] %s\n",
-					event.LogLevel,
-					event.Payload,
-				)
-			}
-		}()
+		logEmitStderr.Store(true)
 	})
 }

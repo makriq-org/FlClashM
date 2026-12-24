@@ -5,19 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/metacubex/bbolt"
-	"github.com/metacubex/mihomo/component/geodata"
-	"github.com/metacubex/mihomo/component/profile/cachefile"
-	"github.com/metacubex/mihomo/component/resolver"
-	"github.com/metacubex/mihomo/constant"
 )
 
 // Called only inside the coordinator effect queue. Immutable RuntimePlans and
 // provider files can still be referenced by recovery, so never unlink those.
-// Compilation itself is fresh on every request; there is no mutable per-profile
-// compiled-config cache to invalidate. A profile clear also flushes observations
-// which could otherwise mask its next compilation/lookup.
 func clearBackendCache(ctx context.Context, raw json.RawMessage) error {
 	var params struct {
 		ProfileID string `json:"profileId"`
@@ -28,10 +23,23 @@ func clearBackendCache(ctx context.Context, raw json.RawMessage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	resolver.ClearCache()
-	geodata.ClearGeoIPCache()
-	geodata.ClearGeoSiteCache()
-	return clearTransientCache(cachefile.Cache().DB)
+	if engine.Connected() {
+		_ = engine.ClearDNSCache(ctx)
+	}
+	home := engine.HomeDir()
+	if home == "" {
+		return nil
+	}
+	cachePath := filepath.Join(home, "cache.db")
+	if _, err := os.Stat(cachePath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	db, err := bbolt.Open(cachePath, 0o600, &bbolt.Options{Timeout: time.Second})
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	return clearTransientCache(db)
 }
 
 func clearTransientCache(db *bbolt.DB) error {
@@ -56,10 +64,11 @@ func collectBackendCache(ctx context.Context, raw json.RawMessage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// The pre-Bolt cache has a fixed trusted name and no current readers.
-	// Source-blob reachability collection is performed by the Go repository.
-	// Unknown files and all plan/provider/node artifacts remain pinned.
-	return removeObsoleteCache(constant.Path.OldCache())
+	home := engine.HomeDir()
+	if home == "" {
+		return nil
+	}
+	return removeObsoleteCache(filepath.Join(home, ".cache"))
 }
 
 func removeObsoleteCache(path string) error {

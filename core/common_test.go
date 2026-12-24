@@ -4,10 +4,6 @@ import (
 	"context"
 	"testing"
 	"time"
-
-	"github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/log"
-	"github.com/metacubex/mihomo/tunnel"
 )
 
 func TestApplyRuntimeUpdateToSnapshot(t *testing.T) {
@@ -22,9 +18,9 @@ func TestApplyRuntimeUpdateToSnapshot(t *testing.T) {
 	allowLan := true
 	sniffing := true
 	interfaceName := "wlan0"
-	mode := tunnel.Global
-	logLevel := log.ERROR
-	stack := constant.TunMixed
+	mode := "global"
+	logLevel := "error"
+	stack := "mixed"
 	device := "flclash"
 	params := &UpdateParams{
 		MixedPort: &mixedPort,
@@ -54,18 +50,18 @@ func TestApplyRuntimeUpdateToSnapshot(t *testing.T) {
 	if actual := currentRuntimeRawConfig["interface-name"]; actual != interfaceName {
 		t.Fatalf("interface-name = %v, want %q", actual, interfaceName)
 	}
-	if actual := currentRuntimeRawConfig["mode"]; actual != mode.String() {
-		t.Fatalf("mode = %v, want %q", actual, mode.String())
+	if actual := currentRuntimeRawConfig["mode"]; actual != mode {
+		t.Fatalf("mode = %v, want %q", actual, mode)
 	}
-	if actual := currentRuntimeRawConfig["log-level"]; actual != logLevel.String() {
-		t.Fatalf("log-level = %v, want %q", actual, logLevel.String())
+	if actual := currentRuntimeRawConfig["log-level"]; actual != logLevel {
+		t.Fatalf("log-level = %v, want %q", actual, logLevel)
 	}
 	tunConfig := currentRuntimeRawConfig["tun"].(map[string]any)
 	if actual := tunConfig["enable"]; actual != true {
 		t.Fatalf("tun.enable = %v, want true", actual)
 	}
-	if actual := tunConfig["stack"]; actual != stack.String() {
-		t.Fatalf("tun.stack = %v, want %q", actual, stack.String())
+	if actual := tunConfig["stack"]; actual != stack {
+		t.Fatalf("tun.stack = %v, want %q", actual, stack)
 	}
 }
 

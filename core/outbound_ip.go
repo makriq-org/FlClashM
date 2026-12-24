@@ -2,12 +2,11 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/metacubex/http"
 )
 
 const (
@@ -38,8 +37,7 @@ type OutboundIpResult struct {
 }
 
 // handleOutboundIp takes the first usable answer and cancels the losers so they
-// stop occupying probe slots. Url is the source that was asked, not where it
-// redirected, and Body is raw: Dart owns the sources and their parsers.
+// stop occupying probe slots.
 func handleOutboundIp(params *OutboundIpParams) *OutboundIpResult {
 	epoch, picksVersion := routeStamp()
 	failure := func(kind string) *OutboundIpResult {
@@ -53,6 +51,30 @@ func handleOutboundIp(params *OutboundIpParams) *OutboundIpResult {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	defer claimOutboundIp(epoch, cancel)()
+
+	// Delegate named-proxy IP lookups directly to Concord when connected and no
+	// test proxy override is installed.
+	if engine.Connected() && params.ProxyName != "" && lookupTestProxy(params.ProxyName) == nil {
+		reply, err := engine.ProbeOutboundIP(ctx, params.ProxyName, params.Urls, uint64(timeout.Milliseconds()))
+		if err != nil {
+			return failure(probeErrorKind(err))
+		}
+		if reply != nil {
+			chains := reply.Chains
+			if chains == nil {
+				chains = []string{}
+			}
+			return &OutboundIpResult{
+				Url:          reply.URL,
+				Body:         reply.Body,
+				Delay:        reply.Delay,
+				Chains:       chains,
+				Error:        reply.Error,
+				CoreEpoch:    epoch,
+				PicksVersion: picksVersion,
+			}
+		}
+	}
 
 	answers := make(chan *OutboundIpResult, len(params.Urls))
 	next := 0

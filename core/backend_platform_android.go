@@ -1,17 +1,19 @@
-//go:build android && cmfa
+//go:build android
 
 package main
 
-import (
-	"context"
-	"github.com/metacubex/mihomo/dns"
-)
+import "context"
 
 func (backendEngine) SystemDNS(ctx context.Context, addresses []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dns.UpdateSystemDNS(normalizeSystemDNSServersPortable(addresses))
-	dns.FlushCacheWithDefaultResolver()
+	if engine.Connected() {
+		servers := normalizeSystemDNSServersPortable(addresses)
+		if err := engine.UpdateNetwork(ctx, servers, false); err != nil {
+			return err
+		}
+		_ = engine.ClearDNSCache(ctx)
+	}
 	return ctx.Err()
 }

@@ -3,11 +3,12 @@ package compile
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,10 +17,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/metacubex/mihomo/adapter/outbound"
-	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/transport/socks5"
 )
 
 func byeDPITestStrategies() []string {
@@ -296,10 +293,7 @@ func TestByeDPIPinnedRuntimeSOCKSAuthentication(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer client.Close()
-		packet, err := socks5.EncodeUDPPacket(socks5.ParseAddr(dest.String()), []byte("fixture"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		packet := encodeSOCKS5UDPv4(dest, []byte("fixture"))
 		if _, err := client.Write(append([]byte(strings.Repeat("b", len(token))), packet...)); err != nil {
 			t.Fatal(err)
 		}
@@ -327,27 +321,83 @@ func TestByeDPIPinnedRuntimeSOCKSAuthentication(t *testing.T) {
 		}
 		echoResult <- err
 	}()
-	proxy, err := outbound.NewSocks5(outbound.Socks5Option{Server: "127.0.0.1", Port: port,
-		UserName: username, Password: password, UDP: true, FlClashMUDPToken: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc, err := proxy.ListenPacketContext(ctx, &C.Metadata{DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: uint16(dest.Port)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-	_ = pc.SetDeadline(time.Now().Add(time.Second))
 	payload := bytes.Repeat([]byte("ab"), payloadSize/2)
-	if _, err := pc.WriteTo(payload, dest); err != nil {
-		t.Fatal(err)
-	}
-	var reply [payloadSize]byte
-	n, _, err := pc.ReadFrom(reply[:])
-	if err != nil || !bytes.Equal(reply[:n], payload) {
-		t.Fatalf("authenticated UDP round trip got %d of %d bytes: %v", n, len(payload), err)
+	got := roundTripAuthenticatedSOCKS5UDP(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), username, password, dest, payload)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("authenticated UDP round trip got %d of %d bytes", len(got), len(payload))
 	}
 	if err := <-echoResult; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func encodeSOCKS5UDPv4(dest *net.UDPAddr, payload []byte) []byte {
+	ip4 := dest.IP.To4()
+	packet := make([]byte, 10+len(payload))
+	packet[3] = 1 // IPv4
+	copy(packet[4:8], ip4)
+	binary.BigEndian.PutUint16(packet[8:10], uint16(dest.Port))
+	copy(packet[10:], payload)
+	return packet
+}
+
+func roundTripAuthenticatedSOCKS5UDP(t *testing.T, serverAddr, username, password string, dest *net.UDPAddr, payload []byte) []byte {
+	t.Helper()
+	ctrl, err := net.DialTimeout("tcp4", serverAddr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	_ = ctrl.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := ctrl.Write([]byte{5, 1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	var method [2]byte
+	if _, err := io.ReadFull(ctrl, method[:]); err != nil || method != [2]byte{5, 2} {
+		t.Fatalf("SOCKS5 method response %v: %v", method, err)
+	}
+	auth := append([]byte{1, byte(len(username))}, username...)
+	auth = append(auth, byte(len(password)))
+	auth = append(auth, password...)
+	if _, err := ctrl.Write(auth); err != nil {
+		t.Fatal(err)
+	}
+	var authResp [2]byte
+	if _, err := io.ReadFull(ctrl, authResp[:]); err != nil || authResp != [2]byte{1, 0} {
+		t.Fatalf("RFC 1929 auth response %v: %v", authResp, err)
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	token := hex.EncodeToString(nonce[:])
+	assoc := append([]byte{5, 3, 0, 3, byte(len(token))}, token...)
+	assoc = append(assoc, 0, 0)
+	if _, err := ctrl.Write(assoc); err != nil {
+		t.Fatal(err)
+	}
+	var assocResp [10]byte
+	if _, err := io.ReadFull(ctrl, assocResp[:]); err != nil || assocResp[0] != 5 || assocResp[1] != 0 {
+		t.Fatalf("UDP ASSOCIATE failed: %v %v", assocResp, err)
+	}
+	relay := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(binary.BigEndian.Uint16(assocResp[8:]))}
+	udpConn, err := net.DialUDP("udp4", nil, relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	_ = udpConn.SetDeadline(time.Now().Add(2 * time.Second))
+	framed := append([]byte(token), encodeSOCKS5UDPv4(dest, payload)...)
+	if _, err := udpConn.Write(framed); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(token)+10+len(payload)+64)
+	n, err := udpConn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < len(token)+10 || string(buf[:len(token)]) != token {
+		t.Fatalf("invalid token prefix in UDP reply: len=%d", n)
+	}
+	return append([]byte(nil), buf[len(token)+10:n]...)
 }

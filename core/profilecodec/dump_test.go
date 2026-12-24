@@ -8,8 +8,6 @@ import (
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
-	cp "github.com/metacubex/mihomo/constant/provider"
-	rp "github.com/metacubex/mihomo/rules/provider"
 )
 
 func compressTestMrs(t *testing.T, raw []byte) []byte {
@@ -47,17 +45,17 @@ func TestDumpRulesTextAndMrsRoundTrip(t *testing.T) {
 func TestDumpRulesRejectsInvalidAndMaliciousCompressedData(t *testing.T) {
 	// All hostile lengths are checked against the bounded decompressed buffer
 	// before the engine can allocate memory from them.
-	header := func(behavior cp.RuleBehavior) []byte {
-		raw := append([]byte(nil), rp.MrsMagicBytes[:]...)
+	header := func(behavior ruleBehavior) []byte {
+		raw := append([]byte(nil), mrsMagicBytes[:]...)
 		raw = append(raw, behavior.Byte())
 		raw = binary.BigEndian.AppendUint64(raw, 1)
 		return raw
 	}
-	hugeExtra := binary.BigEndian.AppendUint64(header(cp.Domain), ^uint64(0))
-	hugeLeaves := binary.BigEndian.AppendUint64(header(cp.Domain), 0)
+	hugeExtra := binary.BigEndian.AppendUint64(header(behaviorDomain), ^uint64(0))
+	hugeLeaves := binary.BigEndian.AppendUint64(header(behaviorDomain), 0)
 	hugeLeaves = append(hugeLeaves, 1)
 	hugeLeaves = binary.BigEndian.AppendUint64(hugeLeaves, 1<<60)
-	hugeRanges := binary.BigEndian.AppendUint64(header(cp.IPCIDR), 0)
+	hugeRanges := binary.BigEndian.AppendUint64(header(behaviorIPCIDR), 0)
 	hugeRanges = append(hugeRanges, 1)
 	hugeRanges = binary.BigEndian.AppendUint64(hugeRanges, 1<<60)
 	for _, data := range [][]byte{
@@ -102,8 +100,8 @@ func TestDumpRulesRejectsInvalidAndMaliciousCompressedData(t *testing.T) {
 func TestDumpRulesBoundsExpandedTextAndWriter(t *testing.T) {
 	// A compact range expands into many prefixes, exercising the writer limit
 	// independently of the 16 MiB compressed/decompressed input limits.
-	raw := append([]byte(nil), rp.MrsMagicBytes[:]...)
-	raw = append(raw, cp.IPCIDR.Byte())
+	raw := append([]byte(nil), mrsMagicBytes[:]...)
+	raw = append(raw, behaviorIPCIDR.Byte())
 	raw = binary.BigEndian.AppendUint64(raw, 4000)
 	raw = binary.BigEndian.AppendUint64(raw, 0)
 	raw = append(raw, 1)

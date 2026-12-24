@@ -3,19 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"time"
-
-	N "github.com/metacubex/mihomo/common/net"
-	"github.com/metacubex/mihomo/component/ca"
-	"github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/tunnel"
-	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 const (
@@ -24,17 +19,11 @@ const (
 	probeErrorTimeout   = "timeout"
 	probeErrorFailed    = "failed"
 
-	probeTunnelPoll = 50 * time.Millisecond
-
 	probeScanChunk   = 32 * 1024
 	probeScanOverlap = 256
 )
 
-var (
-	probeSlots = make(slots, probeConcurrency)
-
-	pendingProbeRoutes sync.Map
-)
+var probeSlots = make(slots, probeConcurrency)
 
 type probeRoute struct {
 	chains      []string
@@ -42,135 +31,58 @@ type probeRoute struct {
 	rulePayload string
 }
 
-// probeDialer opens one connection per dial, either pinned to a proxy or
-// routed through the tunnel like any inbound connection, and keeps the route
-// of the most recent one, which after redirects is the one that produced the
-// final response.
+// engineDialProxy may be implemented by test proxies in unit tests to control
+// dialing and reported chains without a live Concord instance.
+type engineDialProxy interface {
+	engineProxy
+	DialProbe(ctx context.Context, address string) (net.Conn, []string, error)
+}
+
 type probeDialer struct {
-	proxy constant.Proxy
-
-	mu   sync.Mutex
-	last *routedConn
-}
-
-func (d *probeDialer) dial(ctx context.Context, _ string, address string) (net.Conn, error) {
-	metadata := &constant.Metadata{
-		NetWork: constant.TCP,
-		Type:    constant.INNER,
-		DNSMode: constant.DNSNormal,
-		Process: constant.MihomoName,
-	}
-	if err := metadata.SetRemoteAddress(address); err != nil {
-		return nil, err
-	}
-	if d.proxy != nil {
-		conn, err := d.proxy.DialContext(ctx, metadata)
-		if err != nil {
-			return nil, err
-		}
-		d.remember(&routedConn{route: &probeRoute{chains: conn.Chains()}})
-		return conn, nil
-	}
-	if err := awaitTunnel(ctx); err != nil {
-		return nil, err
-	}
-	local, remote := N.Pipe()
-	routed := &routedConn{Conn: local, metadata: metadata}
-	pendingProbeRoutes.Store(metadata, routed)
-	go trafficTunnel.HandleTCPConn(remote, metadata)
-	d.remember(routed)
-	return routed, nil
-}
-
-// Applying a config suspends the tunnel before the route epoch moves, so a
-// connection refused in that window would come back as a failure the host
-// still takes for the current route.
-func awaitTunnel(ctx context.Context) error {
-	for tunnel.Status() == tunnel.Suspend {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(probeTunnelPoll):
-		}
-	}
-	return nil
-}
-
-func (d *probeDialer) remember(conn *routedConn) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.last = conn
-}
-
-func (d *probeDialer) route() *probeRoute {
-	d.mu.Lock()
-	last := d.last
-	d.mu.Unlock()
-	if last == nil {
-		return nil
-	}
-	return last.resolve(20)
-}
-
-// Traffic accounting can record the route as it observes the tracked connection.
-type routedConn struct {
-	net.Conn
-	metadata *constant.Metadata
+	proxyName string
+	testProxy engineDialProxy
 
 	mu    sync.Mutex
 	route *probeRoute
 }
 
-func (c *routedConn) Close() error {
-	c.resolve(1)
-	pendingProbeRoutes.CompareAndDelete(c.metadata, c)
-	return c.Conn.Close()
+func (d *probeDialer) dial(ctx context.Context, _ string, address string) (net.Conn, error) {
+	if d.testProxy != nil {
+		conn, chains, err := d.testProxy.DialProbe(ctx, address)
+		if err != nil {
+			return nil, err
+		}
+		d.setRoute(&probeRoute{chains: chains})
+		return conn, nil
+	}
+	if d.proxyName == "DIRECT" {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		d.setRoute(&probeRoute{chains: []string{"DIRECT"}})
+		return conn, nil
+	}
+	conn, err := engine.DialTunnelTCP(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	if d.proxyName != "" {
+		d.setRoute(&probeRoute{chains: []string{d.proxyName}})
+	}
+	return conn, nil
 }
 
-// A probe that got its answer before the accounting tunnel looked its
-// tracker up still finds it here, as long as the connection is open.
-func (c *routedConn) resolve(attempts int) *probeRoute {
-	for attempt := range attempts {
-		if attempt > 0 {
-			time.Sleep(time.Millisecond)
-		}
-		c.mu.Lock()
-		route := c.route
-		c.mu.Unlock()
-		if route != nil || c.metadata == nil {
-			return route
-		}
-		if tracker := findTracker(func(info *statistic.TrackerInfo) bool {
-			return info.Metadata == c.metadata
-		}); tracker != nil {
-			notifyProbeRoute(tracker)
-		}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.route
+func (d *probeDialer) setRoute(route *probeRoute) {
+	d.mu.Lock()
+	d.route = route
+	d.mu.Unlock()
 }
 
-func (c *routedConn) settle(route *probeRoute) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.route = route
-}
-
-func notifyProbeRoute(tracker statistic.Tracker) {
-	info := tracker.Info()
-	if len(info.Chain) == 0 {
-		return
-	}
-	pending, ok := pendingProbeRoutes.LoadAndDelete(info.Metadata)
-	if !ok {
-		return
-	}
-	pending.(*routedConn).settle(&probeRoute{
-		chains:      append([]string(nil), info.Chain...),
-		rule:        info.Rule,
-		rulePayload: info.RulePayload,
-	})
+func (d *probeDialer) lastRoute() *probeRoute {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.route
 }
 
 func probeErrorKind(err error) string {
@@ -222,18 +134,27 @@ func runProbe(parent context.Context, req probeRequest) *ProbeResult {
 		return result
 	}
 
-	dialer := &probeDialer{}
+	dialer := &probeDialer{proxyName: req.proxyName}
 	if req.proxyName != "" {
-		dialer.proxy = lookupProxy(req.proxyName)
-		if dialer.proxy == nil {
-			return fail(fmt.Errorf("proxy %q is not part of the applied config", req.proxyName))
+		if tp := lookupTestProxy(req.proxyName); tp != nil {
+			if dp, ok := tp.(engineDialProxy); ok {
+				dialer.testProxy = dp
+			}
+		} else if req.proxyName != "DIRECT" {
+			if !engine.Connected() {
+				return fail(fmt.Errorf("proxy %q is not part of the applied config", req.proxyName))
+			}
+			proxies := proxiesWithDescriptions()
+			if _, ok := proxies[req.proxyName]; !ok {
+				return fail(fmt.Errorf("proxy %q is not part of the applied config", req.proxyName))
+			}
 		}
 	}
-	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
-	if err != nil {
-		return fail(err)
+
+	tlsConfig := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: req.insecure,
 	}
-	tlsConfig.InsecureSkipVerify = req.insecure
 
 	timeout := req.timeout
 	if timeout <= 0 {
@@ -289,7 +210,7 @@ func runProbe(parent context.Context, req probeRequest) *ProbeResult {
 	result.StatusCode = response.StatusCode
 	result.header = response.Header
 	result.Url = response.Request.URL.String()
-	if route := dialer.route(); route != nil {
+	if route := dialer.lastRoute(); route != nil {
 		result.Chains = route.chains
 		result.Rule = route.rule
 		result.RulePayload = route.rulePayload

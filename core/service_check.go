@@ -2,22 +2,16 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/metacubex/http"
 )
 
 const (
-	// A sweep runs a few checks at a time so it cannot take every probe slot.
-	// It therefore runs in waves, and a rule like Disney+ spends several
-	// requests in sequence, so the run gets a multiple of the request budget.
 	serviceCheckConcurrency  = 4
 	serviceSweepBudgetFactor = 6
 
-	// Region markers sit deep inside these pages; endpoints that answer with a
-	// few lines get the small cap.
 	serviceHtmlMaxBody  = 512 * 1024
 	serviceSmallMaxBody = 16 * 1024
 
@@ -39,6 +33,22 @@ const (
 	serviceTimeout           = "timeout"
 	serviceFailed            = "failed"
 )
+
+// Services natively implemented inside Concord's probe.services RPC.
+var concordNativeServices = map[string]bool{
+	"google":      true,
+	"github":      true,
+	"youtube":     true,
+	"chatgpt":     true,
+	"claude":      true,
+	"gemini":      true,
+	"netflix":     true,
+	"disney-plus": true,
+	"prime-video": true,
+	"spotify":     true,
+	"tiktok":      true,
+	"discord":     true,
+}
 
 // An empty Names runs every check.
 type ServiceCheckParams struct {
@@ -127,12 +137,64 @@ func handleServiceCheck(params *ServiceCheckParams) []ServiceCheckItem {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout*serviceSweepBudgetFactor)
 	defer cancel()
 
-	// Claimed before queueing, so a check waiting for a slot is cancelled the
-	// moment its service is asked again.
 	contexts, release := claimServices(ctx, wanted)
 	defer release()
+
+	epoch, picksVersion := routeStamp()
+	useConcord := engine.Connected() && params.ProxyName != "" && lookupTestProxy(params.ProxyName) == nil
+
+	var concordIndices []int
+	var concordNames []string
+	var goIndices []int
+	for i, checker := range wanted {
+		if useConcord && concordNativeServices[checker.name] {
+			concordIndices = append(concordIndices, i)
+			concordNames = append(concordNames, checker.name)
+		} else {
+			goIndices = append(goIndices, i)
+		}
+	}
+
 	var running sync.WaitGroup
-	for index, checker := range wanted {
+	if len(concordNames) > 0 {
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			concordItems, err := engine.ProbeServices(ctx, params.ProxyName, concordNames, uint64(timeout.Milliseconds()))
+			byName := make(map[string]concordServiceItem, len(concordItems))
+			if err == nil {
+				for _, ci := range concordItems {
+					byName[ci.Name] = ci
+				}
+			}
+			for _, idx := range concordIndices {
+				name := wanted[idx].name
+				if ci, ok := byName[name]; ok {
+					items[idx] = ServiceCheckItem{
+						Name:         ci.Name,
+						Status:       ci.Status,
+						Region:       ci.Region,
+						Delay:        ci.Delay,
+						Chains:       ci.Chains,
+						CheckedAt:    ci.CheckedAt,
+						CoreEpoch:    epoch,
+						PicksVersion: picksVersion,
+					}
+				} else {
+					items[idx] = ServiceCheckItem{
+						Name:         name,
+						Status:       serviceFailed,
+						CheckedAt:    time.Now().UnixMilli(),
+						CoreEpoch:    epoch,
+						PicksVersion: picksVersion,
+					}
+				}
+			}
+		}()
+	}
+
+	for _, index := range goIndices {
+		checker := wanted[index]
 		granted := serviceCheckSlots.acquire(contexts[index])
 		running.Add(1)
 		go func(index int, checker serviceChecker) {
@@ -147,7 +209,6 @@ func handleServiceCheck(params *ServiceCheckParams) []ServiceCheckItem {
 	return items
 }
 
-// A misbehaving rule must not take the sweep down with it.
 func runServiceCheck(ctx context.Context, checker serviceChecker, proxyName string, timeout time.Duration) (item ServiceCheckItem) {
 	epoch, picksVersion := routeStamp()
 	item = ServiceCheckItem{Status: serviceFailed}
@@ -171,8 +232,6 @@ func runServiceCheck(ctx context.Context, checker serviceChecker, proxyName stri
 	return item
 }
 
-// The host asks for a service again only once the older answer can no longer
-// be used, so a newer check cancels the older one and frees its probe slots.
 func claimServices(parent context.Context, checkers []serviceChecker) ([]context.Context, func()) {
 	contexts := make([]context.Context, len(checkers))
 	claimed := make(map[string]context.Context, len(checkers))
@@ -234,14 +293,12 @@ func selectedCheckers(names []string) []serviceChecker {
 	return wanted
 }
 
-// checkReachable is the rule for a target with no unlock semantics of its own.
 func checkReachable(url string) func(serviceEnv) ServiceCheckItem {
 	return func(env serviceEnv) ServiceCheckItem {
 		return reachableItem(env.get(url, 0))
 	}
 }
 
-// checkReachableUntrusted is checkReachable for a site on Russia's own root.
 func checkReachableUntrusted(url string) func(serviceEnv) ServiceCheckItem {
 	return func(env serviceEnv) ServiceCheckItem {
 		return reachableItem(env.send(probeRequest{url: url, insecure: true}))

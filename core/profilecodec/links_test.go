@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/metacubex/mihomo/common/convert"
 )
 
 func lookupField(proxy map[string]any, path string) any {
@@ -231,7 +229,7 @@ func TestShareLinksReadBackThroughTheConverter(t *testing.T) {
 			if !strings.HasPrefix(links[0], tc.prefix) {
 				t.Errorf("link %q does not start with %q", links[0], tc.prefix)
 			}
-			proxies, err := convert.ConvertsV2Ray([]byte(links[0]))
+			proxies, err := decodeV2RaySubscription([]byte(links[0]))
 			if err != nil || len(proxies) != 1 {
 				t.Fatalf("link %q read back as %v, %v", links[0], proxies, err)
 			}

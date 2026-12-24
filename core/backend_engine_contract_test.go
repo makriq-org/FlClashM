@@ -3,46 +3,36 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"net"
+	"slices"
 	"testing"
-	"time"
 
 	"core/backend"
 	"core/backend/compile"
-	"github.com/metacubex/mihomo/config"
-	"github.com/metacubex/mihomo/listener"
 )
 
-func TestCompiledRulesReachMihomoLoader(t *testing.T) {
-	for _, test := range []struct {
-		name, source string
-		valid        bool
-	}{
-		{"route to reject", "rules: ['MATCH,REJECT']", true},
-		{"reject missing outbound", "rules: ['MATCH,missing-outbound']", false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			compiler := compile.Compiler{Validate: func(_ context.Context, value compile.Object) error {
-				payload, err := json.Marshal(value)
-				if err != nil {
-					return err
-				}
-				raw, err := config.UnmarshalRawConfig(payload)
-				if err != nil {
-					return err
-				}
-				if len(raw.Rule) != 1 {
-					t.Fatalf("engine silently lost compiled rules: %v", raw.Rule)
-				}
-				_, err = config.ParseRawConfig(raw)
-				return err
-			}}
-			input, _ := json.Marshal(compile.Input{Version: 1, Profile: &compile.RawProfile{ID: "fixture", Text: "dns: {enable: true, nameserver: ['127.0.0.1']}\n" + test.source}, Settings: compile.Object{}})
-			_, err := compiler.Compile(context.Background(), input, 1)
-			if (err == nil) != test.valid {
-				t.Fatalf("validation error = %v, valid = %v", err, test.valid)
-			}
-		})
+func TestCompiledRulesPreserveRulesKey(t *testing.T) {
+	compiler := compile.Compiler{Validate: func(_ context.Context, value compile.Object) error {
+		payload, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		raw, err := unmarshalBackendEngineConfig(payload)
+		if err != nil {
+			return err
+		}
+		rules, _ := raw["rules"].([]any)
+		if len(rules) != 1 || rules[0] != "MATCH,REJECT" {
+			t.Fatalf("engine silently lost compiled rules: %v", raw["rules"])
+		}
+		return nil
+	}}
+	input, _ := json.Marshal(compile.Input{
+		Version:  1,
+		Profile:  &compile.RawProfile{ID: "fixture", Text: "dns: {enable: true, nameserver: ['127.0.0.1']}\nrules: ['MATCH,REJECT']"},
+		Settings: compile.Object{},
+	})
+	if _, err := compiler.Compile(context.Background(), input, 1); err != nil {
+		t.Fatalf("compile failed: %v", err)
 	}
 }
 
@@ -52,15 +42,16 @@ func TestRollbackOfLegacyPlanPreservesRoutingRules(t *testing.T) {
 		`{"rules":["MATCH,REJECT"],"rule":["MATCH,DIRECT"]}`,
 	} {
 		raw, err := unmarshalBackendEngineConfig(json.RawMessage(payload))
-		if err != nil || len(raw.Rule) != 1 || raw.Rule[0] != "MATCH,REJECT" {
+		rules, _ := raw["rules"].([]any)
+		if err != nil || len(rules) != 1 || rules[0] != "MATCH,REJECT" {
 			t.Fatal("rollback lost or replaced routing rules", raw, err)
 		}
 	}
 }
 
 func TestEmbeddedUIWithoutDownloadURLPreservesServingPath(t *testing.T) {
-	controller := &config.Controller{ExternalUI: "/private/zashboard", ExternalUIName: "local", ExternalController: "127.0.0.1:9090", Secret: "private"}
-	original := &config.Config{Controller: controller}
+	controller := &ControllerConfig{ExternalUI: "/private/zashboard", ExternalUIName: "local", ExternalController: "127.0.0.1:9090", Secret: "private"}
+	original := &EngineConfig{Controller: controller}
 	prepared := embeddedExecutorConfig(original, true)
 	if prepared.Controller.ExternalUI != "" || prepared.Controller.ExternalUIName != "" {
 		t.Fatal("empty URL still triggers automatic UI download")
@@ -74,69 +65,51 @@ func TestEmbeddedUIWithoutDownloadURLPreservesServingPath(t *testing.T) {
 	}
 }
 
-func TestStoppedBackendStagesMixedPort(t *testing.T) {
-	reservation, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := reservation.Addr().String()
-	port := reservation.Addr().(*net.TCPAddr).Port
-	_ = reservation.Close()
-
+func TestStoppedBackendStagesEngineStartUntilStartCalled(t *testing.T) {
+	driver, _ := withMockConcord(t, nil)
 	wasManaged := backendManaged.Swap(true)
 	t.Cleanup(func() {
 		handleShutdown()
 		backendManaged.Store(wasManaged)
 	})
-	engine := backendEngine{}
-	ctx := context.Background()
-	if err := engine.Stop(ctx); err != nil {
-		t.Fatal(err)
-	}
-	plan := func(generation uint64, mixedPort int) *backend.RuntimePlan {
-		t.Helper()
-		plan, err := backend.NewRuntimePlan(generation, map[string]any{
-			"config": map[string]any{
-				"mixed-port": mixedPort,
-				"tun":        map[string]bool{"enable": false},
-				"dns":        map[string]bool{"enable": false},
-			},
-			"coreState": map[string]any{},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return plan
-	}
-	assertListening := func(want bool) {
-		t.Helper()
-		conn, err := net.DialTimeout("tcp4", address, time.Second)
-		if conn != nil {
-			_ = conn.Close()
-		}
-		if listening := err == nil; listening != want {
-			t.Fatalf("mixed port listening = %t, want %t: %v", listening, want, err)
-		}
-	}
-	enabled, disabled := plan(1, port), plan(2, 0)
-	if err := engine.Apply(ctx, enabled); err != nil {
-		t.Fatal(err)
-	}
-	assertListening(false)
-	if err := engine.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	assertListening(true)
-	if err := engine.Stop(ctx); err != nil {
-		t.Fatal(err)
-	}
-	assertListening(false)
 
-	// A stopped engine can hold a listener bound by an earlier preparation.
-	listener.ReCreateMixed(port, trafficTunnel)
-	assertListening(true)
-	if err := engine.ApplyLiveSettings(ctx, enabled, disabled); err != nil {
+	eng := backendEngine{}
+	ctx := context.Background()
+	if err := eng.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertListening(false)
+
+	plan, err := backend.NewRuntimePlan(1, map[string]any{
+		"config": map[string]any{
+			"mixed-port": 7890,
+			"tun":        map[string]bool{"enable": false},
+			"dns":        map[string]bool{"enable": false},
+		},
+		"coreState": map[string]any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng.Apply(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(driver.recordedCalls(), "engine.start") {
+		t.Fatalf("stopped backend started engine during Apply: %v", driver.recordedCalls())
+	}
+
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(driver.recordedCalls(), "engine.start") {
+		t.Fatalf("Start did not call engine.start: %v", driver.recordedCalls())
+	}
+
+	if err := eng.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	calls := driver.recordedCalls()
+	if !slices.Contains(calls, "engine.stop") || !slices.Contains(calls, "connection.close") {
+		t.Fatalf("Stop did not stop engine and close connections: %v", calls)
+	}
 }

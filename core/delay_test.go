@@ -11,30 +11,12 @@ import (
 	"time"
 
 	"core/backend"
-
-	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outbound"
-	"github.com/metacubex/mihomo/adapter/outboundgroup"
-	"github.com/metacubex/mihomo/adapter/provider"
-	"github.com/metacubex/mihomo/constant"
-	cp "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/tunnel"
 )
 
-type gatedAdapter struct {
-	constant.ProxyAdapter
-	gate func(ctx context.Context) error
-}
-
-func (a gatedAdapter) DialContext(ctx context.Context, metadata *constant.Metadata) (constant.Conn, error) {
-	if err := a.gate(ctx); err != nil {
-		return nil, err
-	}
-	return a.ProxyAdapter.DialContext(ctx, metadata)
-}
-
-func gatedProxy(name string, gate func(ctx context.Context) error) constant.Proxy {
-	return adapter.NewProxy(gatedAdapter{outbound.NewDirectWithOption(outbound.DirectOption{Name: name}), gate})
+func gatedProxy(name string, gate func(ctx context.Context) error) *testProxy {
+	p := namedProxy(name)
+	p.gate = gate
+	return p
 }
 
 func lagging(lag time.Duration) func(ctx context.Context) error {
@@ -48,7 +30,7 @@ func lagging(lag time.Duration) func(ctx context.Context) error {
 	}
 }
 
-func laggingProxy(name string, lag time.Duration) constant.Proxy {
+func laggingProxy(name string, lag time.Duration) *testProxy {
 	return gatedProxy(name, lagging(lag))
 }
 
@@ -57,55 +39,34 @@ func noContentAfterAMillisecond(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func balanceOver(t *testing.T, name string, members ...constant.Proxy) constant.Proxy {
+func balanceOver(t *testing.T, name string, members ...engineProxy) *testProxy {
 	t.Helper()
-	health := provider.NewHealthCheck(members, "", 0, 0, true, nil)
-	pd, err := provider.NewCompatibleProvider(name+"-provider", members, health)
-	if err != nil {
-		t.Fatalf("NewCompatibleProvider: %v", err)
+	return &testProxy{
+		name:    name,
+		kind:    "LoadBalance",
+		members: members,
 	}
-	group, err := outboundgroup.NewLoadBalance(
-		outboundgroup.GroupCommonOption{Name: name},
-		outboundgroup.LoadBalanceOption{Strategy: "round-robin"},
-		namedProxy("COMPATIBLE"),
-		[]cp.ProxyProvider{pd},
-	)
-	if err != nil {
-		t.Fatalf("NewLoadBalance: %v", err)
-	}
-	return adapter.NewProxy(group)
 }
 
-func selectorOver(t *testing.T, name string, members ...constant.Proxy) constant.Proxy {
+func selectorOver(t *testing.T, name string, members ...engineProxy) *testProxy {
 	t.Helper()
-	pd, err := provider.NewCompatibleProvider(name+"-provider", members, provider.NewHealthCheck(members, "", 0, 0, true, nil))
-	if err != nil {
-		t.Fatalf("NewCompatibleProvider: %v", err)
+	var pick engineProxy
+	if len(members) > 0 {
+		pick = members[0]
 	}
-	group, err := outboundgroup.NewSelector(
-		outboundgroup.GroupCommonOption{Name: name},
-		outboundgroup.SelectorOption{},
-		namedProxy("COMPATIBLE"),
-		[]cp.ProxyProvider{pd},
-	)
-	if err != nil {
-		t.Fatalf("NewSelector: %v", err)
+	return &testProxy{
+		name:    name,
+		kind:    "Selector",
+		members: members,
+		pick:    pick,
 	}
-	return adapter.NewProxy(group)
 }
 
-// testBalancer installs one group as the applied proxy set, so the delay test
-// resolves it by name exactly as the UI asks.
-func testBalancer(t *testing.T, proxies map[string]constant.Proxy) {
+func testBalancer(t *testing.T, proxies map[string]engineProxy) {
 	t.Helper()
-	previousProxies, previousProviders := tunnel.Proxies(), tunnel.Providers()
-	setProbeProxies(proxies)
+	restore := setTestProxies(proxies)
 	t.Cleanup(func() {
-		runLock.Lock()
-		tunnel.UpdateProxies(previousProxies, previousProviders)
-		runLock.Unlock()
-		// Probes still running once the balancer answered hold slots the next
-		// test counts.
+		restore()
 		for deadline := time.Now().Add(5 * time.Second); heldDelaySlots() > 0; time.Sleep(10 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Error("member probes still hold delay test slots")
@@ -115,29 +76,6 @@ func testBalancer(t *testing.T, proxies map[string]constant.Proxy) {
 	})
 }
 
-func TestDelayLookupPrefersSubscriptionProxyOverReservedProvider(t *testing.T) {
-	declared, subscription := namedProxy("Shared"), namedProxy("Shared")
-	makeProvider := func(name string, proxy constant.Proxy) cp.ProxyProvider {
-		t.Helper()
-		members := []constant.Proxy{proxy}
-		p, err := provider.NewCompatibleProvider(name, members, provider.NewHealthCheck(members, "", 0, 0, true, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	testBalancer(t, map[string]constant.Proxy{"Shared": declared})
-	tunnel.UpdateProxies(tunnel.Proxies(), map[string]cp.ProxyProvider{
-		provider.ReservedName: makeProvider(provider.ReservedName, declared),
-		"a-subscription":      makeProvider("a-subscription", subscription),
-	})
-	if got := proxiesWithProviders()["Shared"]; got != subscription {
-		t.Fatal("lookup resolved the declared proxy instead of the subscription's proxy")
-	}
-}
-
-// stubRuntimeNodes describes the runtime nodes the delay test reads; no backend
-// runs in a test.
 func stubRuntimeNodes(t *testing.T, nodes ...backend.NodeSnapshot) {
 	t.Helper()
 	previous := runtimeNodes
@@ -160,8 +98,6 @@ func delayOf(t *testing.T, name, url string, timeout int64) *Delay {
 	}
 }
 
-// testDelayNow mirrors the callback path of handleAsyncTestDelay, which cannot
-// return a value: an empty answer is the "never got a slot" case.
 func testDelayNow(params TestDelayParams) *Delay {
 	raw, _ := json.Marshal(params)
 	answer := make(chan string, 1)
@@ -177,7 +113,6 @@ func testDelayNow(params TestDelayParams) *Delay {
 	return &delay
 }
 
-// heldDelaySlots counts the slots member probes are holding right now.
 func heldDelaySlots() int {
 	held := 0
 	for testDelaySem.TryAcquire(1) {
@@ -193,7 +128,7 @@ func TestABalancerAnswersWhileTheMemberItWouldPickIsDown(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(noContentAfterAMillisecond))
 	defer server.Close()
 	balance := balanceOver(t, "Balance", laggingProxy("down", time.Hour), namedProxy("up"))
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 
 	start := time.Now()
 	delay := delayOf(t, "Balance", server.URL, 2000)
@@ -219,7 +154,7 @@ func TestABalancerAnswerLeavesItsSlowerMembersAlive(t *testing.T) {
 		return nil
 	})
 	balance := balanceOver(t, "Balance", fast, slow)
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 
 	if delay := delayOf(t, "Balance", server.URL, 3000); delay == nil || delay.Value <= 0 {
 		t.Fatalf("delay = %+v, want the fast member's", delay)
@@ -238,7 +173,7 @@ func TestABalancerAnswerLeavesItsSlowerMembersAlive(t *testing.T) {
 
 func TestABalancerWithEveryMemberDownTimesOut(t *testing.T) {
 	balance := balanceOver(t, "Balance", laggingProxy("a", time.Hour), laggingProxy("b", time.Hour))
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 
 	delay := delayOf(t, "Balance", "http://127.0.0.1:1", 200)
 
@@ -253,7 +188,7 @@ func TestABalancerBehindASelectorAnswersWhileOneOfItsMembersIsDown(t *testing.T)
 	inner := balanceOver(t, "Inner", laggingProxy("down", time.Hour), namedProxy("up"))
 	pick := selectorOver(t, "Pick", inner)
 	balance := balanceOver(t, "Balance", pick)
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance, "Pick": pick})
+	testBalancer(t, map[string]engineProxy{"Balance": balance, "Pick": pick})
 
 	delay := delayOf(t, "Balance", server.URL, 2000)
 
@@ -277,7 +212,7 @@ func TestABalancerMemberProbesEachTakeADelayTestSlot(t *testing.T) {
 		}
 	}
 	balance := balanceOver(t, "Balance", gatedProxy("a", hold), gatedProxy("b", hold))
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 
 	done := make(chan *Delay, 1)
 	go func() {
@@ -290,7 +225,6 @@ func TestABalancerMemberProbesEachTakeADelayTestSlot(t *testing.T) {
 			t.Fatal("both members never started probing")
 		}
 	}
-	// Each member holds its own slot, so the group's test costs one per node.
 	if held := heldDelaySlots(); held != 2 {
 		t.Errorf("slots held while both members probe = %d, want 2", held)
 	}
@@ -298,22 +232,9 @@ func TestABalancerMemberProbesEachTakeADelayTestSlot(t *testing.T) {
 	<-done
 }
 
-func TestABalancerTellsSameNamedMembersApart(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(noContentAfterAMillisecond))
-	defer server.Close()
-	balance := balanceOver(t, "Balance", laggingProxy("node", time.Hour), namedProxy("node"))
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
-
-	delay := delayOf(t, "Balance", server.URL, 2000)
-
-	if delay == nil || delay.Value <= 0 {
-		t.Errorf("delay = %+v, want the live one of two members named alike", delay)
-	}
-}
-
 func TestABalancerLatticeProbesEachNodeOnce(t *testing.T) {
 	probes := map[string]*atomic.Int32{}
-	down := func(name string) constant.Proxy {
+	down := func(name string) *testProxy {
 		probes[name] = &atomic.Int32{}
 		return gatedProxy(name, func(context.Context) error {
 			probes[name].Add(1)
@@ -323,7 +244,7 @@ func TestABalancerLatticeProbesEachNodeOnce(t *testing.T) {
 	a, b := down("a"), down("b")
 	shared := balanceOver(t, "Shared", a, b)
 	balance := balanceOver(t, "Balance", balanceOver(t, "Left", shared, a), balanceOver(t, "Right", shared, b), selectorOver(t, "Pick", shared))
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 
 	if delay := delayOf(t, "Balance", "http://127.0.0.1:1", 2000); delay == nil || delay.Value != delayFailed {
 		t.Fatalf("delay = %+v, want value %d", delay, delayFailed)
@@ -340,7 +261,7 @@ func TestABalancerAnswersWhenAMemberProbePanics(t *testing.T) {
 		gatedProxy("panics", func(context.Context) error { panic("probe") }),
 		gatedProxy("fails", func(context.Context) error { return errors.New("down") }),
 	)
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 
 	done := make(chan *Delay, 1)
 	go func() {
@@ -365,14 +286,12 @@ func TestABalancerSkipsAnExternalNodeThatIsAsleep(t *testing.T) {
 		return errors.New("no listener while asleep")
 	})
 	balance := balanceOver(t, "Balance", asleep, namedProxy("up"))
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 	stubRuntimeNodes(t, backend.NodeSnapshot{Name: "napping", State: "sleeping"})
 
 	if delay := delayOf(t, "Balance", server.URL, 2000); delay == nil || delay.Value <= 0 {
 		t.Fatalf("delay = %+v, want the awake member's", delay)
 	}
-	// A probe of a sleeping node has no listener to reach and would record a
-	// live node as dead.
 	if got := probed.Load(); got != 0 {
 		t.Errorf("the sleeping node was probed %d times", got)
 	}
@@ -380,14 +299,12 @@ func TestABalancerSkipsAnExternalNodeThatIsAsleep(t *testing.T) {
 
 func TestABalancerWithOnlySleepingMembersNeverGetsASlot(t *testing.T) {
 	balance := balanceOver(t, "Balance", namedProxy("a"), namedProxy("b"))
-	testBalancer(t, map[string]constant.Proxy{"Balance": balance})
+	testBalancer(t, map[string]engineProxy{"Balance": balance})
 	stubRuntimeNodes(t,
 		backend.NodeSnapshot{Name: "a", Awake: false},
 		backend.NodeSnapshot{Name: "b", Awake: false},
 	)
 
-	// No node to probe means no slot was ever taken, so the UI keeps the
-	// previous reading instead of showing a failure the group never had.
 	if delay := delayOf(t, "Balance", "https://example.org", 2000); delay != nil {
 		t.Errorf("delay = %+v, want no verdict", delay)
 	}

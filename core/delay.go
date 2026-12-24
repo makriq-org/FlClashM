@@ -3,12 +3,8 @@ package main
 import (
 	"context"
 	"core/backend"
+	"strings"
 	"time"
-
-	"github.com/metacubex/mihomo/adapter/outboundgroup"
-	"github.com/metacubex/mihomo/common/utils"
-	"github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/log"
 )
 
 // Values the UI understands: a positive number is a delay in milliseconds,
@@ -18,6 +14,16 @@ const (
 	delayTimedOut int32 = -1
 	delayFailed   int32 = -2
 )
+
+// engineProxy is a minimal abstraction over a named outbound or group used by
+// delay tests and unit tests without depending on mihomo.
+type engineProxy interface {
+	Name() string
+	Type() string
+	Members() []engineProxy
+	Pick() engineProxy
+	URLTest(ctx context.Context, url string, expected string) (uint16, error)
+}
 
 func delayValue(delay uint16, timedOut bool) int32 {
 	switch {
@@ -30,41 +36,125 @@ func delayValue(delay uint16, timedOut bool) int32 {
 	}
 }
 
-// waitForDelaySlot reserves one of the shared test slots within timeout. The
-// reservation is for queueing only, so the probe that follows keeps its whole
-// budget.
+// waitForDelaySlot reserves one of the shared test slots within timeout.
 func waitForDelaySlot(wait context.Context, timeout time.Duration) bool {
 	waiting, cancel := context.WithTimeout(wait, timeout)
 	defer cancel()
 	return testDelaySem.Acquire(waiting, 1) == nil
 }
 
+// measureProxyDelay tests a proxy by name via Concord (or injected test proxies).
+func measureProxyDelay(wait context.Context, proxyName, url string, timeout time.Duration) (int32, bool) {
+	if p := lookupTestProxy(proxyName); p != nil {
+		return testDelay(wait, p, url, timeout, "")
+	}
+	if !engine.Connected() {
+		return delayFailed, true
+	}
+
+	// Check if proxyName is a load-balance group so we probe its live members
+	// instead of letting a single dead member poison the whole group reading.
+	ctx, cancel := context.WithTimeout(wait, 5*time.Second)
+	groups, err := engine.ProxyGroups(ctx)
+	cancel()
+	if err == nil && groups != nil {
+		byName := make(map[string]concordGroupInfo, len(groups.Groups))
+		for _, g := range groups.Groups {
+			byName[g.Name] = g
+		}
+		if g, ok := byName[proxyName]; ok && strings.EqualFold(g.Type, "LoadBalance") {
+			members := collectConcordBalancedMembers(proxyName, byName)
+			proxies := make([]engineProxy, 0, len(members))
+			for _, name := range members {
+				proxies = append(proxies, concordNamedProxy{name: name})
+			}
+			return testBalancerDelay(wait, proxies, url, timeout, g.ExpectedStatus)
+		}
+	}
+
+	return testMemberDelay(wait, concordNamedProxy{name: proxyName}, url, timeout, "", false)
+}
+
+func collectConcordBalancedMembers(root string, groups map[string]concordGroupInfo) []string {
+	asleep := sleepingNodes()
+	var out []string
+	seen := map[string]bool{}
+	var walk func(name string)
+	walk = func(name string) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		if g, ok := groups[name]; ok {
+			if strings.EqualFold(g.Type, "LoadBalance") {
+				for _, m := range g.All {
+					walk(m)
+				}
+				return
+			}
+			if g.Now != "" {
+				walk(g.Now)
+				return
+			}
+		}
+		if asleep[name] {
+			return
+		}
+		out = append(out, name)
+	}
+	walk(root)
+	return out
+}
+
+type concordNamedProxy struct {
+	name string
+}
+
+func (p concordNamedProxy) Name() string           { return p.name }
+func (p concordNamedProxy) Type() string           { return "Proxy" }
+func (p concordNamedProxy) Members() []engineProxy { return nil }
+func (p concordNamedProxy) Pick() engineProxy      { return nil }
+func (p concordNamedProxy) URLTest(ctx context.Context, url, expected string) (uint16, error) {
+	var timeoutMs uint64 = 8000
+	if deadline, ok := ctx.Deadline(); ok {
+		if d := time.Until(deadline).Milliseconds(); d > 0 {
+			timeoutMs = uint64(d)
+		}
+	}
+	res, err := engine.DelayTest(ctx, p.name, url, timeoutMs, expected)
+	if err != nil {
+		return 0, err
+	}
+	if res == nil || res.Value <= 0 {
+		if res != nil && res.Value == delayTimedOut {
+			return 0, context.DeadlineExceeded
+		}
+		return 0, nil
+	}
+	return uint16(res.Value), nil
+}
+
 // testDelay measures one node. A false second value means the test never got a
-// slot or the node went to sleep first, which says nothing about the node
-// itself.
+// slot or the node went to sleep first, which says nothing about the node itself.
 func testDelay(
 	wait context.Context,
-	proxy constant.Proxy,
+	proxy engineProxy,
 	url string,
 	timeout time.Duration,
-	expected utils.IntRanges[uint16],
+	expected string,
 ) (int32, bool) {
-	if _, ok := adapterAs[*outboundgroup.LoadBalance](proxy); ok {
+	if strings.EqualFold(proxy.Type(), "LoadBalance") {
 		return testBalancerDelay(wait, balancedNodes(proxy), url, timeout, expected)
 	}
 	return testMemberDelay(wait, proxy, url, timeout, expected, false)
 }
 
-// testMemberDelay probes one node after queueing for a slot. A balancer member
-// may go to sleep while it queues, and probing it then reaches a stopped
-// listener and records a live node as dead, so the state is read again once the
-// slot is held.
 func testMemberDelay(
 	wait context.Context,
-	proxy constant.Proxy,
+	proxy engineProxy,
 	url string,
 	timeout time.Duration,
-	expected utils.IntRanges[uint16],
+	expected string,
 	member bool,
 ) (int32, bool) {
 	if !waitForDelaySlot(wait, timeout) {
@@ -80,7 +170,8 @@ func testMemberDelay(
 	if err != nil {
 		delay = 0
 	}
-	return delayValue(delay, ctx.Err() != nil), true
+	timedOut := ctx.Err() != nil || err == context.DeadlineExceeded
+	return delayValue(delay, timedOut), true
 }
 
 type nodeDelay struct {
@@ -88,23 +179,14 @@ type nodeDelay struct {
 	tested bool
 }
 
-// A balancer answers with the member its strategy would pick, so a single probe
-// through the group reports a dead member it has not ruled out yet as the whole
-// group's delay. Its members are probed instead, each in its own slot, and the
-// group answers with the first that succeeds.
-//
-// Probes still running when the group answers carry on: mihomo records a probe
-// cut short as a dead node, so only nodes still queueing for a slot give up.
 func testBalancerDelay(
 	wait context.Context,
-	nodes []constant.Proxy,
+	nodes []engineProxy,
 	url string,
 	timeout time.Duration,
-	expected utils.IntRanges[uint16],
+	expected string,
 ) (int32, bool) {
 	if len(nodes) == 0 {
-		// Every member is asleep or the group names none, so nothing was probed
-		// and the group has no reading to report either way.
 		return 0, false
 	}
 	wait, answered := context.WithCancel(wait)
@@ -131,27 +213,23 @@ func testBalancerDelay(
 	return value, complete
 }
 
-// balancedNodes lists the nodes a balancer reaches, following nested balancers
-// and the picks of other groups, each node once however many groups lead to it.
-// A sleeping external node has no listener to reach, and probing it would record
-// a live node as dead, so it is left out.
-func balancedNodes(balancer constant.Proxy) []constant.Proxy {
+func balancedNodes(balancer engineProxy) []engineProxy {
 	asleep := sleepingNodes()
-	var nodes []constant.Proxy
-	seen := map[constant.Proxy]bool{}
-	var walk func(proxy constant.Proxy)
-	walk = func(proxy constant.Proxy) {
-		if seen[proxy] {
+	var nodes []engineProxy
+	seen := map[string]bool{}
+	var walk func(proxy engineProxy)
+	walk = func(proxy engineProxy) {
+		if proxy == nil || seen[proxy.Name()] {
 			return
 		}
-		seen[proxy] = true
-		if inner, ok := adapterAs[*outboundgroup.LoadBalance](proxy); ok {
-			for _, member := range inner.Proxies() {
+		seen[proxy.Name()] = true
+		if strings.EqualFold(proxy.Type(), "LoadBalance") {
+			for _, member := range proxy.Members() {
 				walk(member)
 			}
 			return
 		}
-		if pick := proxy.Unwrap(nil, false); pick != nil {
+		if pick := proxy.Pick(); pick != nil {
 			walk(pick)
 			return
 		}
@@ -164,9 +242,6 @@ func balancedNodes(balancer constant.Proxy) []constant.Proxy {
 	return nodes
 }
 
-// sleepingNodes reports the external nodes the runtime keeps asleep. They are
-// selectable but have no listener until something wakes them, so a probe of one
-// would only record a live node as dead.
 func sleepingNodes() map[string]bool {
 	names := map[string]bool{}
 	for _, node := range runtimeNodes() {
@@ -177,8 +252,6 @@ func sleepingNodes() map[string]bool {
 	return names
 }
 
-// nodeAsleep reads one node's state now; a snapshot taken before queueing for a
-// slot may be out of date by the time the probe runs.
 func nodeAsleep(name string) bool {
 	for _, node := range runtimeNodes() {
 		if node.Name == name {
@@ -188,8 +261,6 @@ func nodeAsleep(name string) bool {
 	return false
 }
 
-// nodeNotReady reports whether an external node has not finished starting yet
-// (sleeping or starting) and therefore cannot pass a synchronous health check.
 func nodeNotReady(name string) bool {
 	for _, node := range runtimeNodes() {
 		if node.Name == name {
@@ -199,8 +270,6 @@ func nodeNotReady(name string) bool {
 	return false
 }
 
-// runtimeNodes reads the node snapshots of the running backend; tests replace
-// it to describe a runtime without one.
 var runtimeNodes = func() []backend.NodeSnapshot {
 	applicationMu.Lock()
 	app := applicationBackend
@@ -211,13 +280,11 @@ var runtimeNodes = func() []backend.NodeSnapshot {
 	return app.RuntimeSnapshot().Nodes
 }
 
-// A node whose adapter panics must not take the Core down or leave the group
-// waiting for an answer that never comes.
 func goDelayTest(name string, run func()) {
 	go func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				log.Errorln("panic in %s: %v", name, recovered)
+				coreLogErrorf("panic in %s: %v", name, recovered)
 			}
 		}()
 		run()

@@ -2,12 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/metacubex/http"
 )
 
 // disneyAuthHeader is the public browser client token Disney+ hands to any web

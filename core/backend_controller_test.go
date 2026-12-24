@@ -3,13 +3,11 @@ package main
 import (
 	"core/backend"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
-
-	controlhttp "github.com/metacubex/http"
-	"github.com/metacubex/http/httptest"
-	"github.com/metacubex/mihomo/hub/route"
 )
 
 func TestBackendActionPreservesJSONParams(t *testing.T) {
@@ -90,8 +88,8 @@ func TestAndroidInstallationsHaveDisjointTransportPorts(t *testing.T) {
 
 func TestControllerAuthenticatesBeforeCommandGate(t *testing.T) {
 	var mutations atomic.Int32
-	router := route.NewEmbeddedRouter(&route.Config{Secret: "private-token"}, func(next controlhttp.Handler) controlhttp.Handler {
-		return controlhttp.HandlerFunc(func(w controlhttp.ResponseWriter, request *controlhttp.Request) {
+	router := newEmbeddedControllerRouter(&ControllerConfig{Secret: "private-token"}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 			if request.Method == "DELETE" {
 				mutations.Add(1)
 				w.WriteHeader(204)
