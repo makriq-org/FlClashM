@@ -28,7 +28,7 @@ pub use http::{
     Clock, FixedClock, HttpClient, HttpError, HttpRequest, HttpResponse, RustlsHttpClient,
     SystemClock,
 };
-pub use inspect::ProfileInspection;
+pub use inspect::{InspectPackageDeps, ProfileInspection};
 pub use link_session::{DEFAULT_LINK_SESSION_TTL, LinkSessionConfig, LinkSessionManager};
 pub use notifications::{SubscriptionNotice, SubscriptionNotifier};
 pub use profiles::{ProfileRecord, ProfileRepository, SourceValidator};
@@ -2143,6 +2143,236 @@ mod tests {
         desktop_input.capabilities.platform = "linux".to_owned();
         let desktop = crate::inspect::inspect_profile_input(&desktop_input).unwrap();
         assert!(desktop.access_control.is_none());
+    }
+
+    #[test]
+    fn inspect_and_render_do_not_fail_without_package_deps_but_keep_conflict_fatal() {
+        let make_input = |yaml: &str| flclashm_compiler::CompileInput {
+            version: 1,
+            catalog_revision: 1,
+            profile: Some(flclashm_compiler::RawProfile {
+                id: "pkg-1".to_owned(),
+                revision: 1,
+                text: yaml.to_owned(),
+                metadata: serde_json::Map::from_iter([
+                    ("id".to_owned(), json!("pkg-1")),
+                    ("type".to_owned(), json!("file")),
+                ]),
+                source_missing: false,
+            }),
+            profiles: BTreeMap::new(),
+            settings: serde_json::Map::new(),
+            authoring: None,
+            capabilities: flclashm_compiler::CompileCapabilities {
+                platform: "android".to_owned(),
+                self_packages: vec!["com.makriq.flclash".to_owned()],
+            },
+        };
+
+        // Wildcard without installed_packages: succeeds with diagnostic and accessControl = None.
+        let wildcard_input = make_input(
+            "tun:\n  enable: true\n  include-package:\n    - com.example.*\nrules:\n  - MATCH,DIRECT\n",
+        );
+        let without_deps = crate::inspect::inspect_profile_input(&wildcard_input).unwrap();
+        assert!(without_deps.access_control.is_none());
+        assert!(
+            without_deps
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("inventory is unavailable")),
+            "expected diagnostic when installed package inventory is unavailable: {:?}",
+            without_deps.diagnostics
+        );
+        // `profile.render` config build must also succeed without package deps.
+        assert!(crate::inspect::build_profile_config(&wildcard_input).is_ok());
+
+        // With installed_packages provided: resolves wildcard accurately and applies self-bypass.
+        let installed = vec![
+            "com.example.one".to_owned(),
+            "com.example.two".to_owned(),
+            "org.other.app".to_owned(),
+        ];
+        let with_deps = crate::inspect::inspect_profile_input_with_options(
+            &wildcard_input,
+            "",
+            crate::inspect::InspectPackageDeps {
+                installed_packages: Some(&installed),
+                package_lists: None,
+            },
+        )
+        .unwrap();
+        let ac = with_deps
+            .access_control
+            .expect("wildcard should resolve when installed_packages is supplied");
+        assert_eq!(
+            ac.get("acceptList"),
+            Some(&json!(["com.example.one", "com.example.two"]))
+        );
+
+        // Remote URL package list without store: succeeds with diagnostic, resolves when supplied.
+        let url_input = make_input(
+            "tun:\n  enable: true\n  exclude-package-url:\n    - https://example.invalid/pkgs.txt\nrules:\n  - MATCH,DIRECT\n",
+        );
+        let url_no_store = crate::inspect::inspect_profile_input(&url_input).unwrap();
+        assert!(url_no_store.access_control.is_none());
+        assert!(
+            url_no_store
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("package list store is unavailable"))
+        );
+
+        let mut lists = BTreeMap::new();
+        lists.insert(
+            "https://example.invalid/pkgs.txt".to_owned(),
+            "com.example.one\n".to_owned(),
+        );
+        let url_with_deps = crate::inspect::inspect_profile_input_with_options(
+            &url_input,
+            "",
+            crate::inspect::InspectPackageDeps {
+                installed_packages: Some(&installed),
+                package_lists: Some(&lists),
+            },
+        )
+        .unwrap();
+        let url_ac = url_with_deps.access_control.expect(
+            "URL list should resolve when package_lists and installed_packages are supplied",
+        );
+        assert_eq!(url_ac.get("mode"), Some(&json!("rejectSelected")));
+        let reject_list = url_ac.get("rejectList").and_then(Value::as_array).unwrap();
+        assert!(reject_list.contains(&json!("com.example.one")));
+        assert!(reject_list.contains(&json!("com.makriq.flclash")));
+
+        // Include + exclude conflict MUST remain fatal even when deps are unavailable.
+        let conflict_input = make_input(
+            "tun:\n  enable: true\n  include-package-url:\n    - https://example.invalid/inc.txt\n  exclude-package:\n    - com.example.*\nrules:\n  - MATCH,DIRECT\n",
+        );
+        let conflict_err = crate::inspect::inspect_profile_input(&conflict_input)
+            .expect_err("include + exclude conflict must stay fatal");
+        assert!(conflict_err.contains("either include or exclude"));
+    }
+
+    #[test]
+    fn custom_import_renames_logical_rule_set_references_without_prefix_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "flclashm-logical-rule-set-rename-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = Arc::new(MockPlatformHost::new(&dir));
+        let store: Arc<dyn BackendStore> = Arc::new(InMemoryStore::new());
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let service = BackendService::open("inst-logical", host, compiler, store).unwrap();
+
+        // Pre-occupy rule-provider label `ads` so the imported provider is renamed to `ads(1)`.
+        let seed_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "op-seed-ads",
+            "method": "authoring.replace",
+            "params": {
+                "expectedRevision": 1,
+                "collections": {
+                    "clashProviders": [{
+                        "id": "rp-existing-ads",
+                        "label": "ads",
+                        "behavior": "domain",
+                        "format": "yaml",
+                        "contentBase64": "cGF5bG9hZDoKICAtIGV4YW1wbGUub3JnCg=="
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        let seed_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&seed_req)).unwrap();
+        let seed_receipt = seed_resp.result.unwrap();
+        assert_eq!(
+            seed_receipt.status,
+            ReceiptStatus::Succeeded,
+            "seed authoring.replace failed: {seed_receipt:?}"
+        );
+        let rev_after_seed = service.snapshot().unwrap().catalog.revision;
+
+        // Import a profile declaring both `ads` (colliding -> `ads(1)`) and `ads_extra`
+        // (non-colliding), with logical AND/NOT rules referencing both.
+        let import_yaml = r#"
+proxies:
+  - name: P1
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+rule-providers:
+  ads:
+    type: inline
+    behavior: domain
+    payload:
+      - example.com
+  ads_extra:
+    type: inline
+    behavior: domain
+    payload:
+      - example.net
+rules:
+  - AND,((RULE-SET,ads),(RULE-SET,ads_extra),(NETWORK,udp)),REJECT
+  - NOT,((RULE-SET,ads,no-resolve)),DIRECT
+  - MATCH,P1
+"#;
+        let import_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "op-import-logical",
+            "method": "authoring.import",
+            "params": {
+                "source": import_yaml,
+                "profileId": "cust-logical",
+                "expectedRevision": rev_after_seed,
+                "metadata": { "id": "cust-logical", "label": "LogicalImport" }
+            }
+        }))
+        .unwrap();
+        let import_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&import_req)).unwrap();
+        let import_receipt = import_resp.result.unwrap();
+        assert_eq!(
+            import_receipt.status,
+            ReceiptStatus::Succeeded,
+            "authoring.import failed: {import_receipt:?}"
+        );
+
+        let snap_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "op-snap-logical",
+            "method": "authoring.snapshot",
+            "params": {}
+        }))
+        .unwrap();
+        let snap_resp: ResponseEnvelope<Value> =
+            serde_json::from_slice(&service.handle_raw(&snap_req)).unwrap();
+        let rules = snap_resp
+            .result
+            .unwrap()
+            .get("collections")
+            .and_then(|c| c.get("rules"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let contents: Vec<&str> = rules
+            .iter()
+            .filter_map(|r| r.get("content").and_then(Value::as_str))
+            .collect();
+        assert!(
+            contents.contains(&"((RULE-SET,ads(1)),(RULE-SET,ads_extra),(NETWORK,udp))"),
+            "AND rule must rewrite exact `ads` to `ads(1)` without corrupting `ads_extra`: {contents:?}"
+        );
+        assert!(
+            contents.contains(&"((RULE-SET,ads(1),no-resolve))"),
+            "NOT rule must rewrite `ads` with trailing options intact: {contents:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

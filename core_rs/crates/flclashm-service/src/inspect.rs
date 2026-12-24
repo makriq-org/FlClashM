@@ -24,6 +24,13 @@ use crate::codec::compile_rules;
 use crate::codec::yaml::parse_profile_yaml;
 use crate::store::{MAX_PROFILE_BYTES, atomic_write_private, ensure_private_dir, sha256_hex};
 
+/// Optional Android package resolution dependencies for [`inspect_profile_input_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InspectPackageDeps<'a> {
+    pub installed_packages: Option<&'a [String]>,
+    pub package_lists: Option<&'a BTreeMap<String, String>>,
+}
+
 /// Inspection payload returned by `profile.inspect`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +151,15 @@ pub fn inspect_profile_input_with_dir(
     input: &CompileInput,
     profiles_dir: &str,
 ) -> Result<ProfileInspection, String> {
+    inspect_profile_input_with_options(input, profiles_dir, InspectPackageDeps::default())
+}
+
+/// Inspects a [`CompileInput`] with optional Android package resolution dependencies.
+pub fn inspect_profile_input_with_options(
+    input: &CompileInput,
+    profiles_dir: &str,
+    deps: InspectPackageDeps<'_>,
+) -> Result<ProfileInspection, String> {
     let Some(profile) = &input.profile else {
         return Err("profile not found".to_owned());
     };
@@ -168,7 +184,13 @@ pub fn inspect_profile_input_with_dir(
     };
 
     let mut diagnostics = Vec::new();
-    let access_control = inspect_access_control(&config, &input.capabilities, &mut diagnostics)?;
+    let access_control = inspect_access_control(
+        &config,
+        &profile.id,
+        &input.capabilities,
+        deps,
+        &mut diagnostics,
+    )?;
     Ok(fill_inspection(
         config,
         &source_for_digest,
@@ -187,7 +209,17 @@ pub fn build_profile_config_with_dir(
     input: &CompileInput,
     profiles_dir: &str,
 ) -> Result<Map<String, Value>, String> {
-    let inspection = inspect_profile_input_with_dir(input, profiles_dir)?;
+    build_profile_config_with_options(input, profiles_dir, InspectPackageDeps::default())
+}
+
+/// Builds the full Clash config map for a `CompileInput` with rule-provider materialization
+/// and optional Android package resolution dependencies.
+pub fn build_profile_config_with_options(
+    input: &CompileInput,
+    profiles_dir: &str,
+    deps: InspectPackageDeps<'_>,
+) -> Result<Map<String, Value>, String> {
+    let inspection = inspect_profile_input_with_options(input, profiles_dir, deps)?;
     Ok(inspection.config)
 }
 
@@ -295,6 +327,7 @@ struct InspectPackageSelector {
     include: bool,
     scan: bool,
     inline: bool,
+    regex: Option<Regex>,
 }
 
 fn parse_inspect_package_selector(
@@ -324,15 +357,40 @@ fn parse_inspect_package_selector(
         let escaped = regex::escape(pattern).replace(r"\*", ".*");
         expression = format!("^{escaped}$");
     }
-    if scan && Regex::new(&expression).is_err() {
-        return Err("invalid Android package regular expression".to_owned());
-    }
+    let regex = if scan {
+        let compiled = Regex::new(&expression)
+            .map_err(|_| "invalid Android package regular expression".to_owned())?;
+        Some(compiled)
+    } else {
+        None
+    };
     Ok(InspectPackageSelector {
         pattern: pattern.to_owned(),
         include,
         scan,
         inline,
+        regex,
     })
+}
+
+fn parse_inspect_package_body(body: &str) -> Result<Vec<InspectPackageSelector>, String> {
+    let mut values = Vec::new();
+    for raw_line in body.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            line = rest.trim();
+        }
+        if let Some((before, _)) = line.split_once(" #") {
+            line = before.trim();
+        }
+        if !line.is_empty() && !line.starts_with('#') {
+            values.push(Value::String(line.to_owned()));
+        }
+    }
+    parse_inspect_package_selectors(Some(&Value::Array(values)), false)
 }
 
 fn parse_inspect_package_selectors(
@@ -445,9 +503,16 @@ fn inspect_package_urls(
 
 /// Computes the profile-declared Android split-tunneling `accessControl` payload
 /// matching Go `Compiler.inspectAccessControl`.
+///
+/// Include/exclude conflicts remain fatal errors. When wildcard/URL resolution requires
+/// external dependencies (`installed_packages` or `package_lists`) that are unavailable,
+/// inspection records a diagnostic and returns `Ok(None)` instead of blocking editor
+/// inspection or `profile.render`.
 fn inspect_access_control(
     config: &Map<String, Value>,
+    profile_id: &str,
     capabilities: &CompileCapabilities,
+    deps: InspectPackageDeps<'_>,
     diagnostics: &mut Vec<String>,
 ) -> Result<Option<Map<String, Value>>, String> {
     if capabilities.platform != "android" {
@@ -457,8 +522,10 @@ fn inspect_access_control(
         return Ok(None);
     };
     let mut groups: [Vec<InspectPackageSelector>; 2] = [Vec::new(), Vec::new()];
+    let mut unresolved_urls: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     let mut has_source = false;
     let mut need_inventory = false;
+    let mut missing_store = false;
 
     for (index, mode) in ["include", "exclude"].into_iter().enumerate() {
         let field = format!("tun.{mode}-package");
@@ -478,18 +545,57 @@ fn inspect_access_control(
         }
         has_source |= !urls.is_empty();
         if !urls.is_empty() {
-            return Err("package list store is required".to_owned());
+            if let Some(store) = deps.package_lists {
+                for address in urls {
+                    let scoped_key = format!("{profile_id}:{address}");
+                    if let Some(body) = store.get(&scoped_key).or_else(|| store.get(&address)) {
+                        let parsed = parse_inspect_package_body(body)?;
+                        for s in &parsed {
+                            need_inventory |= s.scan;
+                        }
+                        groups[index].extend(parsed);
+                    } else {
+                        unresolved_urls[index].push(address);
+                    }
+                }
+            } else {
+                missing_store = true;
+                unresolved_urls[index].extend(urls);
+            }
         }
     }
 
-    if !groups[0].is_empty() && !groups[1].is_empty() {
+    let has_include = !groups[0].is_empty() || !unresolved_urls[0].is_empty();
+    let has_exclude = !groups[1].is_empty() || !unresolved_urls[1].is_empty();
+    if has_include && has_exclude {
         return Err(
             "Android profile split tunneling requires either include or exclude selectors"
                 .to_owned(),
         );
     }
+
+    if missing_store {
+        diagnostics.push("Android package list store is unavailable for inspection.".to_owned());
+        return Ok(None);
+    }
+    if !unresolved_urls[0].is_empty() || !unresolved_urls[1].is_empty() {
+        for address in unresolved_urls[0].iter().chain(unresolved_urls[1].iter()) {
+            diagnostics.push(format!(
+                "Android package list unavailable for inspection: {address}."
+            ));
+        }
+        return Ok(None);
+    }
+
+    let mut inventory: Vec<String> = Vec::new();
     if need_inventory && (has_source || !groups[0].is_empty() || !groups[1].is_empty()) {
-        return Err("installed package inventory is unavailable".to_owned());
+        let Some(installed) = deps.installed_packages.filter(|pkgs| !pkgs.is_empty()) else {
+            diagnostics.push(
+                "Android installed package inventory is unavailable for inspection.".to_owned(),
+            );
+            return Ok(None);
+        };
+        inventory = installed.iter().map(|p| p.trim().to_owned()).collect();
     }
 
     let mut access: Option<Map<String, Value>> = None;
@@ -499,16 +605,38 @@ fn inspect_access_control(
         }
         let mut resolved: Vec<String> = Vec::new();
         let mut exists: BTreeSet<String> = BTreeSet::new();
+        let apply = |name: &str,
+                     include: bool,
+                     resolved: &mut Vec<String>,
+                     exists: &mut BTreeSet<String>| {
+            if include {
+                if exists.insert(name.to_owned()) {
+                    resolved.push(name.to_owned());
+                }
+            } else if exists.remove(name)
+                && let Some(pos) = resolved.iter().position(|v| v == name)
+            {
+                resolved.remove(pos);
+            }
+        };
+
         for s in selectors {
-            if !s.scan && s.inline {
-                if s.include {
-                    if exists.insert(s.pattern.clone()) {
-                        resolved.push(s.pattern.clone());
-                    }
-                } else if exists.remove(&s.pattern)
-                    && let Some(pos) = resolved.iter().position(|v| v == &s.pattern)
-                {
-                    resolved.remove(pos);
+            if inventory.is_empty() {
+                if !s.scan && s.inline {
+                    apply(&s.pattern, s.include, &mut resolved, &mut exists);
+                }
+                continue;
+            }
+            for name in &inventory {
+                if name.is_empty() {
+                    continue;
+                }
+                let matched = match &s.regex {
+                    Some(re) => re.is_match(name),
+                    None => name == &s.pattern,
+                };
+                if matched {
+                    apply(name, s.include, &mut resolved, &mut exists);
                 }
             }
         }

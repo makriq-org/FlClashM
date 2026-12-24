@@ -41,8 +41,8 @@ use crate::codec::{
 use crate::customization::{customize_settings, decode_provider_header, retain_applied_settings};
 use crate::http::{Clock, HttpClient, HttpRequest, RustlsHttpClient, SystemClock};
 use crate::inspect::{
-    build_profile_config_with_dir, free_name, import_override_keys, inspect_profile_input_with_dir,
-    new_declaration_id, proxy_comparable,
+    InspectPackageDeps, build_profile_config_with_options, free_name, import_override_keys,
+    inspect_profile_input_with_options, new_declaration_id, proxy_comparable,
 };
 use crate::ip_quality::IpQualityCache;
 use crate::js_eval::{DEFAULT_JS_TIMEOUT, evaluate_js_script};
@@ -110,6 +110,8 @@ pub struct ServiceOptions {
     pub read_proxy_definition: Option<ProxyDefinitionReader>,
     pub inspect_proxy: Option<ProxyInspector>,
     pub refresh_network: Option<NetworkRefresher>,
+    pub installed_packages: Option<Vec<String>>,
+    pub package_lists: Option<BTreeMap<String, String>>,
     pub link_session_config: LinkSessionConfig,
 }
 
@@ -139,6 +141,8 @@ impl ServiceOptions {
             read_proxy_definition: None,
             inspect_proxy: None,
             refresh_network: None,
+            installed_packages: None,
+            package_lists: None,
             link_session_config: LinkSessionConfig::default(),
         }
     }
@@ -163,6 +167,8 @@ pub struct BackendService {
     read_proxy_definition: Option<ProxyDefinitionReader>,
     inspect_proxy: Option<ProxyInspector>,
     refresh_network: Option<NetworkRefresher>,
+    installed_packages: Option<Vec<String>>,
+    package_lists: Option<BTreeMap<String, String>>,
     resetting: AtomicBool,
     reset_generation: AtomicU64,
     reset_barrier: RwLock<()>,
@@ -390,6 +396,8 @@ impl BackendService {
             read_proxy_definition: options.read_proxy_definition,
             inspect_proxy: options.inspect_proxy,
             refresh_network: options.refresh_network,
+            installed_packages: options.installed_packages,
+            package_lists: options.package_lists,
             resetting: AtomicBool::new(false),
             reset_generation: AtomicU64::new(0),
             reset_barrier: RwLock::new(()),
@@ -955,7 +963,11 @@ impl BackendService {
                     Err(err) => return rejected(op_id, ErrorCode::Failed, err.to_string()),
                 };
                 let profiles_dir = self.host.paths().profiles_dir.to_string_lossy();
-                match inspect_profile_input_with_dir(&input, &profiles_dir) {
+                let deps = InspectPackageDeps {
+                    installed_packages: self.installed_packages.as_deref(),
+                    package_lists: self.package_lists.as_ref(),
+                };
+                match inspect_profile_input_with_options(&input, &profiles_dir, deps) {
                     Ok(inspection) => ok_serialized(op_id, &inspection),
                     Err(err) => rejected(op_id, ErrorCode::Failed, err),
                 }
@@ -2658,8 +2670,12 @@ impl BackendService {
         }
         let input = self.capture_profile_input(Some(id))?;
         let profiles_dir = self.host.paths().profiles_dir.to_string_lossy();
-        let config =
-            build_profile_config_with_dir(&input, &profiles_dir).map_err(CommandFailure::failed)?;
+        let deps = InspectPackageDeps {
+            installed_packages: self.installed_packages.as_deref(),
+            package_lists: self.package_lists.as_ref(),
+        };
+        let config = build_profile_config_with_options(&input, &profiles_dir, deps)
+            .map_err(CommandFailure::failed)?;
         let value = if counts_only {
             let count = |k: &str| config.get(k).and_then(Value::as_array).map_or(0, Vec::len);
             json!({
@@ -3544,6 +3560,18 @@ impl BackendService {
                 {
                     row.insert("ruleProvider".to_owned(), Value::String(mapped.clone()));
                 }
+                if !rule_names.is_empty()
+                    && matches!(
+                        rule_action(&row).as_str(),
+                        "AND" | "OR" | "NOT" | "SUB-RULE"
+                    )
+                {
+                    let content = field_str(&row, "content").to_owned();
+                    if !content.is_empty() {
+                        let rewritten = rename_logical_rule_set_refs(&content, &rule_names);
+                        row.insert("content".to_owned(), Value::String(rewritten));
+                    }
+                }
                 collections.entry("rules".to_owned()).or_default().push(row);
             }
         }
@@ -4095,6 +4123,61 @@ fn replace_rule_set_refs(s: &str, rule_names: &BTreeMap<String, String>) -> Stri
         })
         .collect();
     replaced.join(",")
+}
+
+/// Rewrites exact `RULE-SET,<name>` references inside logical rule expressions
+/// (`AND`, `OR`, `NOT`, `SUB-RULE`) in a single pass so prefix collisions (`ads` vs `ads_extra`)
+/// and chained renames cannot occur.
+fn rename_logical_rule_set_refs(content: &str, rule_names: &BTreeMap<String, String>) -> String {
+    if rule_names.is_empty() || !content.contains('(') {
+        return content.to_owned();
+    }
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'(' {
+            let ch = content[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        out.push('(');
+        i += 1;
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        out.push_str(&content[ws_start..i]);
+        let rest = &content[i..];
+        if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("RULE-SET") {
+            let after_kw = i + 8;
+            let mut comma_pos = after_kw;
+            while comma_pos < bytes.len() && bytes[comma_pos].is_ascii_whitespace() {
+                comma_pos += 1;
+            }
+            if comma_pos < bytes.len() && bytes[comma_pos] == b',' {
+                out.push_str(&content[i..=comma_pos]);
+                i = comma_pos + 1;
+                let name_start = i;
+                while i < bytes.len() && bytes[i] != b',' && bytes[i] != b')' {
+                    i += 1;
+                }
+                let raw_name = &content[name_start..i];
+                let trimmed = raw_name.trim();
+                let leading = raw_name.len() - raw_name.trim_start().len();
+                let trailing = raw_name.len() - raw_name.trim_end().len();
+                if let Some(mapped) = rule_names.get(trimmed) {
+                    out.push_str(&raw_name[..leading]);
+                    out.push_str(mapped);
+                    out.push_str(&raw_name[raw_name.len() - trailing..]);
+                } else {
+                    out.push_str(raw_name);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn runtime_ownership_differs(before: Option<&Value>, after: Option<&Value>) -> bool {
