@@ -313,6 +313,7 @@ struct SharedState {
     epoch: u64,
     event_seq: u64,
     document: CoordinatorDocument,
+    resident_digest: Option<String>,
     observed: RuntimeObservation,
     started_at: Option<i64>,
     suspended: bool,
@@ -715,6 +716,7 @@ impl RuntimeCoordinator {
                 epoch: doc.generation,
                 event_seq: doc.sequence,
                 document: doc,
+                resident_digest: None,
                 observed: RuntimeObservation {
                     state: initial_observed_state,
                     message: None,
@@ -1180,10 +1182,23 @@ fn check_current(
 async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) {
     let _cmd_guard = env.command_lock.lock().await;
 
+    let hold_acquired = match check_current(&env, &exec) {
+        Err(_) => false,
+        Ok(()) => env
+            .platform
+            .begin_operation(&exec.operation_id)
+            .await
+            .is_ok(),
+    };
+
     let result = match check_current(&env, &exec) {
         Err(err) => Err(err),
         Ok(()) => perform_runtime_operation(&env, &exec).await,
     };
+
+    if hold_acquired {
+        let _ = env.platform.end_operation(&exec.operation_id).await;
+    }
 
     let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
     let already_closed = st.closed;
@@ -1218,6 +1233,9 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
                 (status, code, msg)
             };
             final_receipt.status = status;
+            if msg == "VPN permission is required" {
+                final_receipt.permission_required = true;
+            }
             final_receipt.error_code = Some(code);
             final_receipt.error = Some(msg);
 
@@ -1429,11 +1447,11 @@ async fn perform_runtime_operation(
             st.policy.network.transport.clone(),
         )
     };
-    let suspended = next_doc.desired.running
+    let mut suspended = next_doc.desired.running
         && compiled_plan.as_ref().is_some_and(|plan| {
             plan_excluded_raw(plan.payload_json(), ssid.as_deref(), transport.as_deref())
         });
-    let effective_running = next_doc.desired.running && !suspended;
+    let mut effective_running = next_doc.desired.running && !suspended;
 
     // Pre-flight validation of the final persisted document size before mutating the live
     // engine/runtime, so oversized inputs cannot diverge live runtime from persisted state.
@@ -1468,8 +1486,112 @@ async fn perform_runtime_operation(
         }
     }
 
-    if let Err(err) = install_plan(env, exec, compiled_plan.as_deref(), effective_running).await {
-        return rollback_and_fail(env, exec, &previous_doc, err).await;
+    let mut apply_err: Option<(ReceiptStatus, ErrorCode, String)> = None;
+    let mut handled_in_place = false;
+    let mut touched = false;
+
+    if let Some(plan) = compiled_plan.as_deref()
+        && exec.method != "restart"
+        && let Some(prev_applied) = &previous_doc.applied
+        && prev_applied.running == effective_running
+    {
+        let is_resident = {
+            let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            let expected_state = if effective_running {
+                RuntimeState::Running
+            } else {
+                RuntimeState::Stopped
+            };
+            st.resident_digest.as_deref() == Some(prev_applied.plan.digest.as_str())
+                && st.observed.state == expected_state
+        };
+        if is_resident && observe_runtime(env, effective_running).await.is_ok() {
+            if prev_applied.plan.digest == plan.digest() {
+                handled_in_place = true;
+            } else if let Ok(old_plan) = RuntimePlan::restore(prev_applied.plan.clone()) {
+                let old_cfg = EngineConfig {
+                    generation: old_plan.generation(),
+                    digest: old_plan.digest().to_owned(),
+                    payload_json: old_plan.payload_json().to_owned(),
+                };
+                let next_cfg = EngineConfig {
+                    generation: plan.generation(),
+                    digest: plan.digest().to_owned(),
+                    payload_json: plan.payload_json().to_owned(),
+                };
+                if selection_only(&old_plan, plan) {
+                    touched = true;
+                    match env.engine.apply_selection(&old_cfg, &next_cfg).await {
+                        Ok(true) => {
+                            handled_in_place = true;
+                            {
+                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.resident_digest = Some(plan.digest().to_owned());
+                            }
+                            if let Err(obs_err) = observe_runtime(env, effective_running).await {
+                                apply_err = Some(obs_err);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            handled_in_place = true;
+                            apply_err = Some(map_engine_error(err));
+                        }
+                    }
+                } else if live_settings_only(&old_plan, plan) {
+                    touched = true;
+                    match env.engine.apply_live_settings(&old_cfg, &next_cfg).await {
+                        Ok(true) => {
+                            handled_in_place = true;
+                            {
+                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.resident_digest = Some(plan.digest().to_owned());
+                            }
+                            if let Err(obs_err) = observe_runtime(env, effective_running).await {
+                                apply_err = Some(obs_err);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            handled_in_place = true;
+                            apply_err = Some(map_engine_error(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !handled_in_place {
+        touched = true;
+        if let Err(err) = install_plan(env, exec, compiled_plan.as_deref(), effective_running).await
+        {
+            apply_err = Some(err);
+        }
+    }
+
+    // Mirror Go coordinator: removing the last proxy ingress during apply/recover/warm
+    // gracefully stops the runtime instead of failing with NoIngress.
+    if effective_running
+        && matches!(exec.method.as_str(), "apply" | "recover" | "warm")
+        && apply_err
+            .as_ref()
+            .is_some_and(|(_, _, msg)| msg.contains("enable a proxy port or turn on VPN"))
+    {
+        next_doc.desired.running = false;
+        suspended = false;
+        effective_running = false;
+        touched = true;
+        apply_err = install_plan(env, exec, compiled_plan.as_deref(), false)
+            .await
+            .err();
+    }
+
+    if let Some(err) = apply_err {
+        if touched {
+            return rollback_and_fail(env, exec, &previous_doc, err).await;
+        }
+        return Err(err);
     }
 
     check_current(env, exec)?;
@@ -1484,6 +1606,7 @@ async fn perform_runtime_operation(
             ));
         }
         let mut committed = st.document.clone();
+        committed.desired.running = next_doc.desired.running;
         if let Some(plan) = compiled_plan {
             let input_for_applied = next_doc
                 .desired
@@ -1576,12 +1699,34 @@ async fn install_plan(
             .apply_config(&engine_cfg)
             .await
             .map_err(map_engine_error)?;
+        {
+            let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.resident_digest = Some(plan.digest().to_owned());
+        }
         check_current(env, exec)?;
     }
 
     if running {
-        // 4. engine.start
+        if let Some(plan) = plan
+            && plan_requires_vpn(plan)
+        {
+            let granted = env
+                .platform
+                .vpn_permission()
+                .await
+                .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err))?;
+            if !granted {
+                return Err((
+                    ReceiptStatus::Failed,
+                    ErrorCode::Failed,
+                    "VPN permission is required".to_owned(),
+                ));
+            }
+        }
+
+        // 4. engine.start + ingress check
         env.engine.start().await.map_err(map_engine_error)?;
+        env.engine.check_ingress().await.map_err(map_engine_error)?;
         check_current(env, exec)?;
 
         // 5. platform.start
@@ -1646,6 +1791,7 @@ async fn cleanup_runtime_inner(
     }
 
     let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    st.resident_digest = None;
     st.nodes.mark_all_stopped();
     st.started_at = None;
     if errors.is_empty() {
@@ -1793,7 +1939,11 @@ async fn execute_engine_command(
                 .await
                 .map(|_| ())
                 .map_err(map_engine_error),
-            _ => Ok(()),
+            _ => env
+                .engine
+                .execute_command(&command)
+                .await
+                .map_err(map_engine_error),
         },
     };
 
@@ -2078,6 +2228,77 @@ async fn shutdown_coordinator(env: &Arc<RuntimeEnv>) {
         reason: None,
     };
     st.publish_snapshot();
+}
+
+fn plan_requires_vpn(plan: &RuntimePlan) -> bool {
+    serde_json::from_str::<Value>(plan.payload_json())
+        .ok()
+        .and_then(|v| {
+            v.get("coreState")?
+                .get("vpn-props")?
+                .get("enable")?
+                .as_bool()
+        })
+        .unwrap_or(false)
+}
+
+fn selection_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
+    fn strip(plan: &RuntimePlan) -> Option<String> {
+        let mut val: Value = serde_json::from_str(plan.payload_json()).ok()?;
+        let obj = val.as_object_mut()?;
+        obj.remove("selected-map");
+        obj.remove("closeConnectionsOnSelect");
+        obj.remove("excludeSSIDs");
+        obj.remove("suspendRules");
+        if let Some(state) = obj.get_mut("coreState").and_then(Value::as_object_mut) {
+            state.remove("current-profile-name");
+        }
+        Some(canonical_json_value(&val))
+    }
+    match (strip(previous), strip(next)) {
+        (Some(l), Some(r)) => l == r,
+        _ => false,
+    }
+}
+
+fn live_settings_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
+    const LIVE_KEYS: [&str; 8] = [
+        "mode",
+        "log-level",
+        "tcp-concurrent",
+        "unified-delay",
+        "find-process-mode",
+        "allow-lan",
+        "mixed-port",
+        "external-controller",
+    ];
+    fn strip(plan: &RuntimePlan) -> Option<String> {
+        let mut val: Value = serde_json::from_str(plan.payload_json()).ok()?;
+        let obj = val.as_object_mut()?;
+        obj.remove("excludeSSIDs");
+        obj.remove("suspendRules");
+        let system_proxy = obj
+            .get("coreState")
+            .and_then(|s| s.get("vpn-props"))
+            .and_then(|v| v.get("systemProxy"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for section in ["config", "patch"] {
+            let fields = obj.get_mut(section)?.as_object_mut()?;
+            for key in LIVE_KEYS {
+                // A system proxy endpoint is baked into VpnService.Builder.
+                if key == "mixed-port" && system_proxy {
+                    continue;
+                }
+                fields.remove(key);
+            }
+        }
+        Some(canonical_json_value(&val))
+    }
+    match (strip(previous), strip(next)) {
+        (Some(l), Some(r)) => l == r,
+        _ => false,
+    }
 }
 
 fn extract_selected_from_plan(plan: &RuntimePlan) -> BTreeMap<String, String> {

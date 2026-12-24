@@ -9,28 +9,32 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use concord_common::{
-    CoreEvent, CoreOptions, EventSink, FlowKey, LogLevel as ConcordLogLevel, Network,
-    ProcessInfo as ConcordProcessInfo, RawSocket, TestUrl,
+    CoreEvent, CoreOptions, EventSink, FindProcessMode, FlowKey, LogLevel as ConcordLogLevel,
+    Network, ProcessInfo as ConcordProcessInfo, RawSocket, TestUrl, TunnelMode,
 };
 #[cfg(unix)]
 use concord_engine::InheritedTun;
 use concord_engine::{
-    DelayTarget, Engine, EngineConfig as ConcordEngineConfig, HostProfile, ProfileSource,
-    ProxyView, SetupRequest, StatusRanges,
+    CallerScope, DelayTarget, Engine, EngineConfig as ConcordEngineConfig, GeneralPatch, HomeDir,
+    HostProfile, ProfileSource, ProxyView, Service as ConcordService, SetupRequest, StatusRanges,
+    UpdateRequest,
 };
 use concord_platform::{InterfaceInfo, NativePlatform, Platform, Protection};
-use flclashm_api::RuntimeState;
+use flclashm_api::{EngineCommand, RuntimeState};
 use flclashm_platform::{PlatformError, PlatformHost, ProcessProtocol, ProcessQuery, TunSource};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
-use crate::controller::{ControllerBackend, ControllerConfig, EmbeddedController};
+use crate::controller::{
+    ControllerBackend, ControllerConfig, ControllerCorsConfig, EmbeddedController,
+};
 use crate::diagnostics::{
     DelayResult, DnsQueryResult, OutboundIpResult, ProbeRequest, ProbeResult, ServiceCheckItem,
     run_http_probe,
@@ -42,6 +46,12 @@ use crate::{
 };
 
 const LOG_BROADCAST_CAPACITY: usize = 256;
+
+/// Returns the embedded Concord engine version string (`X.Y.Z`).
+#[must_use]
+pub fn concord_version() -> &'static str {
+    concord_engine::VERSION
+}
 
 /// Bridges [`flclashm_platform::PlatformHost`] to `concord_platform::Platform`.
 struct HostPlatformBridge {
@@ -264,7 +274,14 @@ pub struct ConcordEngineAdapter {
     state: AsyncMutex<AdapterState>,
     sdk_version: i32,
     running: AtomicBool,
+    tun_active: AtomicBool,
+    tun_started_at_ms: AtomicI64,
     last_dns: StdMutex<Vec<String>>,
+    self_weak: StdRwLock<Weak<Self>>,
+    current_raw_config: StdRwLock<Map<String, Value>>,
+    current_core_state: StdRwLock<Value>,
+    current_test_url: StdRwLock<String>,
+    proxy_descriptions: StdRwLock<HashMap<String, String>>,
 }
 
 impl ConcordEngineAdapter {
@@ -278,6 +295,23 @@ impl ConcordEngineAdapter {
             HostProfile::native()
         };
         Self::with_host_profile(host, profile, 0)
+    }
+
+    /// Creates an [`Arc<ConcordEngineAdapter>`] whose internal weak self-reference
+    /// enables automatic embedded HTTP/WebSocket controller lifecycle management
+    /// inside [`EngineAdapter::apply_config`] and [`EngineAdapter::apply_live_settings`].
+    pub fn new_arc(host: Arc<dyn PlatformHost>, sdk_version: i32) -> Arc<Self> {
+        let profile = if host.platform_name() == "android" {
+            HostProfile::android()
+        } else {
+            HostProfile::native()
+        };
+        let adapter = Arc::new(Self::with_host_profile(host, profile, sdk_version));
+        *adapter
+            .self_weak
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::downgrade(&adapter);
+        adapter
     }
 
     /// Creates a new [`ConcordEngineAdapter`] with an explicit Concord [`HostProfile`]
@@ -302,8 +336,274 @@ impl ConcordEngineAdapter {
             state: AsyncMutex::new(AdapterState::default()),
             sdk_version,
             running: AtomicBool::new(false),
+            tun_active: AtomicBool::new(false),
+            tun_started_at_ms: AtomicI64::new(0),
             last_dns: StdMutex::new(Vec::new()),
+            self_weak: StdRwLock::new(Weak::new()),
+            current_raw_config: StdRwLock::new(Map::new()),
+            current_core_state: StdRwLock::new(Value::Null),
+            current_test_url: StdRwLock::new("https://www.gstatic.com/generate_204".to_owned()),
+            proxy_descriptions: StdRwLock::new(HashMap::new()),
         }
+    }
+
+    /// Validates a compiled JSON/YAML configuration file in isolation using Concord's
+    /// standalone loader without mutating any running engine instance.
+    pub async fn validate_config_file(
+        home: Option<&Path>,
+        path: &Path,
+    ) -> Result<Option<String>, EngineError> {
+        let context = concord_engine::ops::LoadContext {
+            home: home.map(|dir| Arc::new(HomeDir::new(dir.to_path_buf()))),
+            platform: HostProfile::android().platform,
+        };
+        concord_engine::ops::validate_config(
+            CallerScope::Standalone,
+            path.to_string_lossy().into_owned(),
+            context,
+        )
+        .await
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))
+    }
+
+    /// Returns whether the underlying Concord engine has been initialized.
+    pub fn is_initialized(&self) -> bool {
+        self.engine.is_initialized()
+    }
+
+    /// Returns whether the data plane listeners are currently active.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst) || self.engine.is_running()
+    }
+
+    /// Returns whether the TUN interface is currently attached.
+    pub fn is_tun_active(&self) -> bool {
+        self.tun_active.load(Ordering::SeqCst)
+    }
+
+    /// Returns the unix millisecond timestamp when TUN was last started, if active.
+    pub fn tun_started_at_ms(&self) -> Option<i64> {
+        let ts = self.tun_started_at_ms.load(Ordering::SeqCst);
+        (ts > 0).then_some(ts)
+    }
+
+    /// Returns instantaneous `(up, down)` traffic bytes/sec.
+    pub fn traffic_now(&self, only_proxy: bool) -> (i64, i64) {
+        self.engine.traffic_now(only_proxy)
+    }
+
+    /// Returns cumulative `(up, down)` traffic bytes.
+    pub fn traffic_total(&self, only_proxy: bool) -> (i64, i64) {
+        self.engine.traffic_total(only_proxy)
+    }
+
+    /// Resets cumulative traffic counters.
+    pub fn reset_traffic(&self) {
+        self.engine.traffic_reset();
+    }
+
+    /// Returns the number of currently tracked active connections.
+    pub fn connection_count(&self) -> usize {
+        self.engine.connections().len()
+    }
+
+    /// Returns the number of active connections traversing `proxy_name`.
+    pub fn active_connections_for_proxy(&self, proxy_name: &str) -> u64 {
+        self.engine
+            .connections()
+            .into_iter()
+            .filter(|rec| rec.chains.iter().any(|hop| hop.as_ref() == proxy_name))
+            .count() as u64
+    }
+
+    /// Returns process RSS reported by Concord's memory tracker.
+    pub fn memory_rss(&self) -> u64 {
+        self.engine.memory_stats().rss
+    }
+
+    /// Returns a clone of the most recently applied raw Clash config object.
+    pub fn current_raw_config(&self) -> Map<String, Value> {
+        self.current_raw_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns a clone of the most recently applied `coreState` JSON object.
+    pub fn current_core_state(&self) -> Value {
+        self.current_core_state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the active default delay-test URL.
+    pub fn current_test_url(&self) -> String {
+        self.current_test_url
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns cached custom `serverDescription` metadata by proxy name.
+    pub fn proxy_descriptions(&self) -> HashMap<String, String> {
+        self.proxy_descriptions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns a Clash-compatible `/proxies` map enriched with `serverDescription`.
+    pub fn proxies_with_descriptions_json(&self) -> Value {
+        let mut value = self.proxies_snapshot_json();
+        let descs = self.proxy_descriptions();
+        if !descs.is_empty()
+            && let Some(map) = value.as_object_mut()
+        {
+            for (name, desc) in descs {
+                if let Some(entry) = map.get_mut(&name).and_then(Value::as_object_mut) {
+                    entry.insert("serverDescription".to_owned(), Value::String(desc));
+                }
+            }
+        }
+        value
+    }
+
+    /// Looks up a single proxy definition from Concord.
+    pub async fn proxy_definition(&self, name: &str) -> Option<Value> {
+        self.engine.proxy_definition(name.to_owned()).await.ok()?
+    }
+
+    /// Returns a single provider summary by name.
+    pub fn provider_by_name(&self, name: &str) -> Option<ProviderInfo> {
+        let p = self.engine.providers().get(name)?;
+        Some(ProviderInfo {
+            name: p.name,
+            kind: p.kind.to_owned(),
+            vehicle_type: p.vehicle_type.to_owned(),
+            count: p.count as u64,
+            path: p.path,
+            updated_at: p.update_at,
+            behavior: p.behavior.to_owned(),
+            format: p.format.to_owned(),
+        })
+    }
+
+    /// Updates a named external proxy or rule provider.
+    pub async fn update_provider(&self, name: &str) -> Result<(), EngineError> {
+        self.engine
+            .providers()
+            .update(name)
+            .await
+            .map_err(|err| EngineError::DiagnosticsUnavailable(err.to_string()))
+    }
+
+    /// Side-loads raw provider content into Concord's cache.
+    pub async fn side_load_provider(&self, name: &str, data: String) -> Result<(), EngineError> {
+        self.engine
+            .providers()
+            .side_load(name, data)
+            .await
+            .map_err(|err| EngineError::DiagnosticsUnavailable(err.to_string()))
+    }
+
+    /// Triggers a health check on a proxy provider.
+    pub async fn provider_health_check(&self, name: &str) -> Result<(), EngineError> {
+        self.engine
+            .providers()
+            .health_check(name)
+            .await
+            .map_err(|err| EngineError::DiagnosticsUnavailable(err.to_string()))
+    }
+
+    /// Updates a Geo database (`MMDB`, `ASN`, `GEOSITE`).
+    pub fn update_geo(&self, kind: &str) -> Result<(), EngineError> {
+        self.engine
+            .geo_update(kind)
+            .map_err(|err| EngineError::DiagnosticsUnavailable(err.to_string()))
+    }
+
+    /// Returns the current route stamp/picks snapshot formatted for the Flutter UI.
+    pub fn route_view_json(&self) -> Value {
+        let view = self.engine.route_view();
+        let picks = self.engine.selections();
+        json!({
+            "core-epoch": view.stamp.epoch,
+            "picks-version": view.stamp.version,
+            "picks": picks,
+        })
+    }
+
+    /// Toggles route watching and returns the latest route snapshot.
+    pub fn watch_route(&self, watched: bool) -> Value {
+        let view = self.engine.watch_route(watched);
+        let picks = self.engine.selections();
+        json!({
+            "core-epoch": view.stamp.epoch,
+            "picks-version": view.stamp.version,
+            "picks": picks,
+        })
+    }
+
+    /// Returns current active inbound ports (`port`, `socks-port`, `redir-port`, `tproxy-port`, `mixed-port`).
+    pub async fn active_listener_ports_json(&self) -> Value {
+        let raw = self.current_raw_config();
+        let ss_config = raw
+            .get("ss-config")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let vmess_config = raw
+            .get("vmess-config")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !self.is_running() {
+            return json!({
+                "port": 0,
+                "socks-port": 0,
+                "redir-port": 0,
+                "tproxy-port": 0,
+                "mixed-port": 0,
+                "ss-config": "",
+                "vmess-config": "",
+            });
+        }
+        if let Some(g) = self.engine.general().await {
+            return json!({
+                "port": g.port,
+                "socks-port": g.socks_port,
+                "redir-port": g.redir_port,
+                "tproxy-port": g.tproxy_port,
+                "mixed-port": g.mixed_port,
+                "ss-config": ss_config,
+                "vmess-config": vmess_config,
+            });
+        }
+        json!({
+            "port": parse_json_port(raw.get("port")),
+            "socks-port": parse_json_port(raw.get("socks-port")),
+            "redir-port": parse_json_port(raw.get("redir-port")),
+            "tproxy-port": parse_json_port(raw.get("tproxy-port")),
+            "mixed-port": parse_json_port(raw.get("mixed-port")),
+            "ss-config": ss_config,
+            "vmess-config": vmess_config,
+        })
+    }
+
+    async fn reconcile_embedded_controller(
+        &self,
+        cfg: Option<ControllerConfig>,
+    ) -> Result<(), EngineError> {
+        let maybe_self = self
+            .self_weak
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .upgrade();
+        if let Some(arc_self) = maybe_self {
+            let _ = arc_self.configure_controller(cfg).await?;
+        }
+        Ok(())
     }
 
     /// Returns a reference to the underlying `concord_engine::Engine`.
@@ -404,6 +704,9 @@ impl ConcordEngineAdapter {
             .map_err(|err| EngineError::TunFailed(err.to_string()))?;
         let mut state = self.state.lock().await;
         state.tun_active = true;
+        self.tun_active.store(true, Ordering::SeqCst);
+        self.tun_started_at_ms
+            .store(now_unix_millis().max(1), Ordering::SeqCst);
         self.running
             .store(self.engine.is_running(), Ordering::SeqCst);
         Ok(())
@@ -728,6 +1031,20 @@ impl ConcordEngineAdapter {
             bridge.stop().await;
         }
         self.running.store(false, Ordering::SeqCst);
+        self.tun_active.store(false, Ordering::SeqCst);
+        self.tun_started_at_ms.store(0, Ordering::SeqCst);
+        self.current_raw_config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *self
+            .current_core_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Value::Null;
+        self.proxy_descriptions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.engine.shutdown().await;
     }
 }
@@ -745,10 +1062,26 @@ impl EngineAdapter for ConcordEngineAdapter {
 
         // Support both sealed RuntimePlan payloads (`{"config": {...}, "selected-map": {...}}`)
         // and raw Clash/Concord JSON objects directly.
-        let mut staged = match root_obj.get("config").and_then(Value::as_object) {
+        let mut raw_config = match root_obj.get("config").and_then(Value::as_object) {
             Some(inner) => inner.clone(),
             None => root_obj.clone(),
         };
+        if !raw_config.contains_key("rules")
+            && let Some(legacy_rule) = raw_config.remove("rule")
+        {
+            raw_config.insert("rules".to_owned(), legacy_rule);
+        }
+
+        let extracted_controller = extract_controller_config(&raw_config);
+        let extracted_descriptions = extract_proxy_descriptions(&raw_config);
+        let core_state = root_obj.get("coreState").cloned().unwrap_or(Value::Null);
+        let raw_test_url = root_obj
+            .get("test-url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        let mut staged = raw_config.clone();
 
         // Strip controller keys (managed by EmbeddedController, not Concord's own controller).
         for key in [
@@ -862,7 +1195,314 @@ impl EngineAdapter for ConcordEngineAdapter {
         for old in old_bridges {
             old.stop().await;
         }
+        *self
+            .current_raw_config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = raw_config;
+        *self
+            .current_core_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = core_state;
+        *self
+            .current_test_url
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = raw_test_url;
+        *self
+            .proxy_descriptions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = extracted_descriptions;
+
+        self.reconcile_embedded_controller(extracted_controller)
+            .await?;
         Ok(())
+    }
+
+    async fn apply_live_settings(
+        &self,
+        _old: &EngineConfig,
+        next: &EngineConfig,
+    ) -> Result<bool, EngineError> {
+        let parsed: Value = serde_json::from_str(&next.payload_json)
+            .map_err(|err| EngineError::InvalidConfig(format!("invalid JSON payload: {err}")))?;
+        let Some(root_obj) = parsed.as_object() else {
+            return Ok(false);
+        };
+        let Some(cfg_obj) = root_obj.get("config").and_then(Value::as_object) else {
+            return Ok(false);
+        };
+        if !self.engine.is_initialized() {
+            return Ok(false);
+        }
+
+        let mut general = GeneralPatch::default();
+        if let Some(allow_lan) = cfg_obj.get("allow-lan").and_then(Value::as_bool) {
+            general.allow_lan = Some(allow_lan);
+        }
+        if let Some(mixed_port) = cfg_obj.get("mixed-port") {
+            general.mixed_port = Some(parse_json_port(Some(mixed_port)));
+        }
+        if let Some(mode_str) = cfg_obj.get("mode").and_then(Value::as_str)
+            && let Some(mode) = TunnelMode::parse(mode_str)
+        {
+            general.mode = Some(mode);
+        }
+        if let Some(level_str) = cfg_obj.get("log-level").and_then(Value::as_str) {
+            general.log_level = Some(match LogLevel::parse(level_str) {
+                LogLevel::Debug => ConcordLogLevel::Debug,
+                LogLevel::Info => ConcordLogLevel::Info,
+                LogLevel::Warning => ConcordLogLevel::Warning,
+                LogLevel::Error => ConcordLogLevel::Error,
+                LogLevel::Silent => ConcordLogLevel::Silent,
+            });
+        }
+        if let Some(fpm_str) = cfg_obj.get("find-process-mode").and_then(Value::as_str) {
+            general.find_process_mode = match fpm_str.trim().to_ascii_lowercase().as_str() {
+                "always" => Some(FindProcessMode::Always),
+                "strict" => Some(FindProcessMode::Strict),
+                "off" => Some(FindProcessMode::Off),
+                _ => None,
+            };
+        }
+        if let Some(tcp_concurrent) = cfg_obj.get("tcp-concurrent").and_then(Value::as_bool) {
+            general.tcp_concurrent = Some(tcp_concurrent);
+        }
+        if let Some(unified_delay) = cfg_obj.get("unified-delay").and_then(Value::as_bool) {
+            general.unified_delay = Some(unified_delay);
+        }
+        if let Some(ipv6) = cfg_obj.get("ipv6").and_then(Value::as_bool) {
+            general.ipv6 = Some(ipv6);
+        }
+
+        self.engine
+            .update(UpdateRequest::from(general))
+            .await
+            .map_err(|err| EngineError::InvalidConfig(format!("concord update: {err}")))?;
+
+        let extracted_controller = extract_controller_config(cfg_obj);
+        {
+            let mut state = self.state.lock().await;
+            state.applied_generation = Some(next.generation);
+            state.applied_digest = Some(next.digest.clone());
+        }
+        {
+            let mut current = self
+                .current_raw_config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for key in [
+                "mode",
+                "log-level",
+                "tcp-concurrent",
+                "unified-delay",
+                "find-process-mode",
+                "allow-lan",
+                "mixed-port",
+                "external-controller",
+                "secret",
+                "ipv6",
+            ] {
+                if let Some(val) = cfg_obj.get(key) {
+                    current.insert(key.to_owned(), val.clone());
+                } else {
+                    current.remove(key);
+                }
+            }
+        }
+        if let Some(core_state) = root_obj.get("coreState") {
+            *self
+                .current_core_state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = core_state.clone();
+        }
+        self.reconcile_embedded_controller(extracted_controller)
+            .await?;
+
+        if self.running.load(Ordering::SeqCst) {
+            self.check_ingress().await?;
+        }
+        Ok(true)
+    }
+
+    async fn apply_selection(
+        &self,
+        old: &EngineConfig,
+        next: &EngineConfig,
+    ) -> Result<bool, EngineError> {
+        if !self.engine.is_initialized() {
+            return Ok(false);
+        }
+        let old_val: Value = serde_json::from_str(&old.payload_json)
+            .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+        let next_val: Value = serde_json::from_str(&next.payload_json)
+            .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+        let old_selected = old_val
+            .as_object()
+            .map(extract_selected_map)
+            .unwrap_or_default();
+        let next_selected = next_val
+            .as_object()
+            .map(extract_selected_map)
+            .unwrap_or_default();
+
+        for (group, target) in &next_selected {
+            if old_selected.get(group) != Some(target) {
+                self.select_proxy(group, target).await?;
+            }
+        }
+        for group in old_selected.keys() {
+            if !next_selected.contains_key(group) {
+                self.select_proxy(group, "").await?;
+            }
+        }
+
+        if let Some(core_state) = next_val.get("coreState") {
+            *self
+                .current_core_state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = core_state.clone();
+        }
+        {
+            let mut state = self.state.lock().await;
+            state.applied_generation = Some(next.generation);
+            state.applied_digest = Some(next.digest.clone());
+        }
+        Ok(true)
+    }
+
+    async fn check_ingress(&self) -> Result<(), EngineError> {
+        let raw = self.current_raw_config();
+        let mixed_port = parse_json_port(raw.get("mixed-port"));
+        if mixed_port != 0 {
+            for fault in self.engine.faults() {
+                if matches!(fault.service, ConcordService::Mixed) {
+                    return Err(EngineError::StartFailed(
+                        "mixed listener did not bind".to_owned(),
+                    ));
+                }
+            }
+        }
+        let core_state = self.current_core_state();
+        let vpn_enabled = core_state
+            .get("vpn-props")
+            .and_then(|v| v.get("enable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if vpn_enabled {
+            return Ok(());
+        }
+        let has_port = parse_json_port(raw.get("port")) != 0
+            || mixed_port != 0
+            || parse_json_port(raw.get("socks-port")) != 0
+            || parse_json_port(raw.get("redir-port")) != 0
+            || parse_json_port(raw.get("tproxy-port")) != 0
+            || raw
+                .get("ss-config")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            || raw
+                .get("vmess-config")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            || raw
+                .get("tuic-server")
+                .and_then(|v| v.get("enable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || raw
+                .get("listeners")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || raw
+                .get("tunnels")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+        if has_port {
+            Ok(())
+        } else {
+            Err(EngineError::NoIngress)
+        }
+    }
+
+    async fn execute_command(&self, command: &EngineCommand) -> Result<(), EngineError> {
+        let params = command.params.as_ref();
+        match command.method.as_str() {
+            "connection.close" => {
+                let id = params
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let _ = self
+                    .close_connections(ConnectionCloseFilter {
+                        connection_id: id,
+                        proxy_group: None,
+                    })
+                    .await?;
+                Ok(())
+            }
+            "connections.close" => {
+                let _ = self
+                    .close_connections(ConnectionCloseFilter::default())
+                    .await?;
+                Ok(())
+            }
+            "connections.reset" => {
+                self.reset_network();
+                Ok(())
+            }
+            "traffic.reset" => {
+                self.reset_traffic();
+                Ok(())
+            }
+            "dns.clear" => {
+                self.clear_dns_cache();
+                self.flush_fake_ip();
+                Ok(())
+            }
+            "provider.refresh" => {
+                let name = params
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        EngineError::InvalidConfig("missing provider name".to_owned())
+                    })?;
+                self.update_provider(name).await
+            }
+            "provider.sideload" => {
+                let name = params
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        EngineError::InvalidConfig("missing provider name".to_owned())
+                    })?;
+                let data = params
+                    .and_then(|p| p.get("data"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.side_load_provider(name, data).await
+            }
+            "geo.update" => {
+                let raw_kind = params
+                    .and_then(|p| {
+                        p.get("geoType")
+                            .or_else(|| p.get("geo-type"))
+                            .or_else(|| p.get("kind"))
+                    })
+                    .and_then(Value::as_str)
+                    .unwrap_or("MMDB");
+                let kind = match raw_kind {
+                    "GeoIp" => "MMDB",
+                    "GeoSite" => "GEOSITE",
+                    other => other,
+                };
+                self.update_geo(kind)
+            }
+            "cache.clear" | "cache.collect" => {
+                self.clear_dns_cache();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn start(&self) -> Result<(), EngineError> {
@@ -891,6 +1531,8 @@ impl EngineAdapter for ConcordEngineAdapter {
         self.engine.close_all_connections();
         let mut state = self.state.lock().await;
         state.tun_active = false;
+        self.tun_active.store(false, Ordering::SeqCst);
+        self.tun_started_at_ms.store(0, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -939,6 +1581,8 @@ impl EngineAdapter for ConcordEngineAdapter {
             self.engine.stop_vpn_tun().await;
         }
         self.state.lock().await.tun_active = false;
+        self.tun_active.store(false, Ordering::SeqCst);
+        self.tun_started_at_ms.store(0, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1347,6 +1991,83 @@ async fn attach_udp_token_bridges(
         bridges.push(bridge);
     }
     Ok(())
+}
+
+fn extract_controller_config(raw: &Map<String, Value>) -> Option<ControllerConfig> {
+    let addr = raw
+        .get("external-controller")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if addr.is_empty() {
+        return None;
+    }
+    let secret = raw
+        .get("secret")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut cors = ControllerCorsConfig {
+        allow_origins: vec!["*".to_owned()],
+        allow_private_network: true,
+    };
+    if let Some(cors_obj) = raw
+        .get("external-controller-cors")
+        .and_then(Value::as_object)
+    {
+        if let Some(origins) = cors_obj.get("allow-origins").and_then(Value::as_array) {
+            cors.allow_origins = origins
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(allow_priv) = cors_obj
+            .get("allow-private-network")
+            .and_then(Value::as_bool)
+        {
+            cors.allow_private_network = allow_priv;
+        }
+    }
+    Some(ControllerConfig {
+        external_controller: addr,
+        secret,
+        cors,
+    })
+}
+
+fn extract_proxy_descriptions(raw: &Map<String, Value>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(proxies) = raw.get("proxies").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in proxies {
+        let Some(proxy) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = proxy
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let desc = proxy
+            .get("serverDescription")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                proxy
+                    .get("server-description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(desc) = desc {
+            out.insert(name.to_owned(), desc.to_owned());
+        }
+    }
+    out
 }
 
 fn extract_selected_map(root: &Map<String, Value>) -> BTreeMap<String, String> {

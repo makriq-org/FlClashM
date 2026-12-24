@@ -227,8 +227,7 @@ impl ProfileRepository {
         };
 
         if !unchanged {
-            (self.validator)(source)
-                .map_err(|msg| StorageError::InvalidDocument(format!("profile invalid: {msg}")))?;
+            (self.validator)(source).map_err(StorageError::InvalidDocument)?;
         }
 
         let mut guard = lock_unpoisoned(&self.state);

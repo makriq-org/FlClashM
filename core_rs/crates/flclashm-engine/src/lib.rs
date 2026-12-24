@@ -11,7 +11,7 @@ pub mod diagnostics;
 pub mod udp_token_bridge;
 
 use async_trait::async_trait;
-use flclashm_api::RuntimeState;
+use flclashm_api::{EngineCommand, RuntimeState};
 use flclashm_platform::TunSource;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -62,6 +62,9 @@ pub enum EngineError {
 
     #[error("engine operation cancelled")]
     Cancelled,
+
+    #[error("enable a proxy port or turn on VPN before starting")]
+    NoIngress,
 }
 
 /// Sealed configuration handoff passed to [`EngineAdapter::apply_config`].
@@ -209,6 +212,39 @@ pub struct LogRecord {
 pub trait EngineAdapter: Send + Sync {
     /// Installs a newly compiled configuration into the engine.
     async fn apply_config(&self, config: &EngineConfig) -> Result<(), EngineError>;
+
+    /// Applies live general/controller settings in-place without restarting the VPN or transports.
+    ///
+    /// Returns `Ok(true)` if applied in-place, `Ok(false)` to fall back to a full `apply_config`.
+    async fn apply_live_settings(
+        &self,
+        _old: &EngineConfig,
+        _next: &EngineConfig,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
+    /// Applies proxy group selections in-place without restarting the VPN or transports.
+    ///
+    /// Returns `Ok(true)` if applied in-place, `Ok(false)` to fall back to a full `apply_config`.
+    async fn apply_selection(
+        &self,
+        _old: &EngineConfig,
+        _next: &EngineConfig,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
+    /// Verifies that the applied configuration exposes at least one usable ingress
+    /// (VPN/TUN or proxy listener), returning [`EngineError::NoIngress`] if none is active.
+    async fn check_ingress(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Executes an arbitrary runtime engine command (`dns.clear`, `traffic.reset`, etc.).
+    async fn execute_command(&self, _command: &EngineCommand) -> Result<(), EngineError> {
+        Ok(())
+    }
 
     /// Starts the engine data plane.
     async fn start(&self) -> Result<(), EngineError>;

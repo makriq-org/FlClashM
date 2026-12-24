@@ -93,7 +93,7 @@ pub fn parse_yaml_value(text: &str) -> Result<Value, String> {
     };
 
     for item in &mut parser {
-        let (event, _span) = item.map_err(|err| format!("invalid YAML: {err}"))?;
+        let (event, _span) = item.map_err(|err| format!("yaml: {err}"))?;
         match event {
             Event::StreamStart | Event::StreamEnd | Event::Nothing => {}
             Event::DocumentStart(_) => {

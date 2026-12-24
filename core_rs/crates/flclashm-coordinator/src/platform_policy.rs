@@ -124,6 +124,21 @@ pub trait PlatformLifecycleAdapter: Send + Sync {
     async fn start(&self, plan: &RuntimePlan) -> Result<(), String>;
     async fn stop(&self) -> Result<(), String>;
     async fn observe(&self) -> Result<RuntimeObservation, String>;
+
+    /// Acquires a foreground-service hold for the duration of a runtime operation.
+    async fn begin_operation(&self, _operation_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Releases the foreground-service hold acquired by [`Self::begin_operation`].
+    async fn end_operation(&self, _operation_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Checks whether the platform has granted VPN permission (`VpnService.prepare == null`).
+    async fn vpn_permission(&self) -> Result<bool, String> {
+        Ok(true)
+    }
 }
 
 /// Default in-memory [`PlatformLifecycleAdapter`] that tracks a running flag cleanly.

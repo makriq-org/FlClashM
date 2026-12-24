@@ -68,7 +68,7 @@ pub enum StorageError {
     #[error("resource not found: {0}")]
     NotFound(String),
 
-    #[error("invalid storage document: {0}")]
+    #[error("{0}")]
     InvalidDocument(String),
 
     #[error("storage backend failure: {0}")]
