@@ -63,7 +63,7 @@ read_stormdns_sha256() {
   printf '%s\n' "$sha"
 }
 
-resolve_ndk_bin() {
+resolve_ndk_root() {
   local ndk_root="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
   if [[ -z "$ndk_root" ]]; then
     local sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
@@ -71,6 +71,12 @@ resolve_ndk_bin() {
     ndk_root="$(find "$sdk_root/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
   fi
   [[ -d "$ndk_root" ]] || die "Каталог NDK не найден: $ndk_root"
+  printf '%s\n' "$ndk_root"
+}
+
+resolve_ndk_bin() {
+  local ndk_root
+  ndk_root="$(resolve_ndk_root)"
   local bin_dir
   bin_dir="$(find "$ndk_root/toolchains/llvm/prebuilt" -maxdepth 2 -mindepth 2 -type d -name bin 2>/dev/null | head -n 1)"
   [[ -d "$bin_dir" ]] || die "Не найден LLVM prebuilt/bin внутри NDK: $ndk_root"
@@ -165,7 +171,8 @@ cmd_core() {
   ensure_runtime_assets_for_abi "$abi"
   ensure_vendor_ready "$force_vendor"
 
-  local ndk_bin core_version stormdns_sha goroot gomodcache pidfd_src overlay_dir
+  local ndk_root ndk_bin core_version stormdns_sha goroot gomodcache pidfd_src overlay_dir
+  ndk_root="$(resolve_ndk_root)"
   ndk_bin="$(resolve_ndk_bin)"
   core_version="$(read_core_version)"
   stormdns_sha="$(read_stormdns_sha256 "$abi")"
@@ -205,9 +212,16 @@ EOF
   local inc_dir="$PROJECT_ROOT/libclash/android/includes/$abi"
   mkdir -p "$out_dir" "$inc_dir"
 
+  echo "dev_emu: собираем libconcord.so для $abi..."
+  bash "$PROJECT_ROOT/tool/build_concord.sh" \
+    --arch "$abi" \
+    --ndk "$ndk_root" \
+    --release \
+    --out "$out_dir/libconcord.so"
+
   local tmp_so="$overlay_dir/libclash.so"
   local tmp_h="$overlay_dir/libclash.h"
-  local ldflags="-w -s -X github.com/metacubex/mihomo/constant.Version=$core_version -X core/backend/compile.stormDNSBinarySHA256=$stormdns_sha"
+  local ldflags="-w -s -X main.coreVersion=$core_version -X core/backend/compile.stormDNSBinarySHA256=$stormdns_sha"
 
   echo "dev_emu: собираем libclash.so для $abi..."
   (
@@ -229,7 +243,6 @@ EOF
       "-overlay=$overlay_dir/overlay.json" \
       -mod=vendor \
       "-ldflags=$ldflags" \
-      -tags=with_gvisor,cmfa \
       -buildmode=c-shared \
       -o "$tmp_so"
   )
@@ -242,7 +255,7 @@ EOF
       echo "dev_emu: обновлён заголовок $inc_dir/libclash.h"
     fi
   fi
-  echo "dev_emu: готово -> libclash/android/$abi/libclash.so"
+  echo "dev_emu: готово -> libclash/android/$abi/{libclash.so,libconcord.so}"
   rm -rf "$overlay_dir"
   trap - RETURN
 }
@@ -402,7 +415,7 @@ cmd_start() {
   [[ -n "$device_abi" ]] || die "Не удалось определить ABI устройства $device"
   read -r abi _goarch _goarm _toolchain _target_platform <<<"$(arch_to_meta "$device_abi")"
 
-  if [[ "$rebuild_core" == "1" || ! -f "$PROJECT_ROOT/libclash/android/$abi/libclash.so" ]]; then
+  if [[ "$rebuild_core" == "1" || ! -f "$PROJECT_ROOT/libclash/android/$abi/libclash.so" || ! -f "$PROJECT_ROOT/libclash/android/$abi/libconcord.so" ]]; then
     cmd_core --arch "$abi"
   else
     ensure_runtime_assets_for_abi "$abi"

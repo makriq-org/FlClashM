@@ -248,7 +248,8 @@ Future<void> _buildAndroidCore({
     workingDirectory: _projectRoot,
     name: 'prepare core Go vendor dependencies',
   );
-  final ndkBin = _resolveNdkBinDir();
+  final ndkRoot = _resolveNdkRoot();
+  final ndkBin = _findNdkBinDir(ndkRoot);
   final targetRoot = Directory(_projectPath(_libclashDir));
   if (!targetRoot.existsSync()) {
     targetRoot.createSync(recursive: true);
@@ -292,6 +293,8 @@ Future<void> _buildAndroidCore({
         _projectPath('tool', 'build_concord.sh'),
         '--arch',
         arch.cliName,
+        '--ndk',
+        ndkRoot,
         '--release',
         '--out',
         concordOutFile,
@@ -530,15 +533,15 @@ void _deleteBuildAppDir() {
   }
 }
 
-Directory _resolveNdkBinDir() {
+String _resolveNdkRoot() {
   final explicit = Platform.environment['ANDROID_NDK'];
   if (explicit != null && explicit.isNotEmpty) {
-    return _findNdkBinDir(explicit);
+    return explicit;
   }
 
   final ndkHome = Platform.environment['ANDROID_NDK_HOME'];
   if (ndkHome != null && ndkHome.isNotEmpty) {
-    return _findNdkBinDir(ndkHome);
+    return ndkHome;
   }
 
   final sdkRoot = Platform.environment['ANDROID_SDK_ROOT'] ??
@@ -554,8 +557,10 @@ Directory _resolveNdkBinDir() {
     throw StateError('Android NDK $_ndkVersion not found in ${ndkDir.path}.');
   }
 
-  return _findNdkBinDir(ndkDir.path);
+  return ndkDir.path;
 }
+
+Directory _resolveNdkBinDir() => _findNdkBinDir(_resolveNdkRoot());
 
 Directory _findNdkBinDir(String ndkRoot) {
   final properties = File(_join(ndkRoot, 'source.properties'));
@@ -612,6 +617,12 @@ void _collectHeaders({
 
 Future<String> _extractCoreVersion() async {
   final concordDir = _projectPath('third_party', 'concord');
+  final cargoToml = File(_join(concordDir, 'Cargo.toml'));
+  if (!cargoToml.existsSync()) {
+    throw StateError(
+      'third_party/concord/Cargo.toml not found (run git submodule update --init --recursive)',
+    );
+  }
   final gitResult = await Process.run(
     'git',
     ['-C', concordDir, 'describe', '--tags', '--exact-match'],
@@ -621,10 +632,6 @@ Future<String> _extractCoreVersion() async {
     if (tag.isNotEmpty) {
       return tag;
     }
-  }
-  final cargoToml = File(_join(concordDir, 'Cargo.toml'));
-  if (!cargoToml.existsSync()) {
-    throw StateError('third_party/concord/Cargo.toml not found');
   }
   final content = await cargoToml.readAsString();
   final match = RegExp(
