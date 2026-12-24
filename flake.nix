@@ -5,18 +5,36 @@
     "github:NixOS/nixpkgs/6510408d147d8c5e6d76043e899e9251756f6a75";
   inputs.nixpkgsGo.url =
     "github:NixOS/nixpkgs/6510408d147d8c5e6d76043e899e9251756f6a75";
+  inputs.rust-overlay = {
+    url = "github:oxalica/rust-overlay";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
-  outputs = { nixpkgs, nixpkgsGo, ... }:
+  outputs = { nixpkgs, nixpkgsGo, rust-overlay, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
+        overlays = [ rust-overlay.overlays.default ];
         config = {
           allowUnfree = true;
           android_sdk.accept_license = true;
         };
       };
       goPkgs = import nixpkgsGo { inherit system; };
+      rustToolchain = pkgs.rust-bin.stable."1.100.0".default.override {
+        extensions = [
+          "clippy"
+          "rustfmt"
+          "rust-src"
+        ];
+        targets = [
+          "x86_64-unknown-linux-gnu"
+          "aarch64-linux-android"
+          "armv7-linux-androideabi"
+          "x86_64-linux-android"
+        ];
+      };
       # Keep the release toolchain pristine: nixpkgs Go patches net/mime with
       # store paths, changing the Android binaries and their pinned digests.
       olcrtcGo = pkgs.stdenvNoCC.mkDerivation {
@@ -52,6 +70,7 @@
           flutter
           jdk17
           goPkgs.go_1_27
+          rustToolchain
           bash
           git
           patch
@@ -61,6 +80,9 @@
           ninja
           pkg-config
           clang
+          llvmPackages.libclang
+          perl
+          nasm
           curl
           cacert
           unzip
@@ -79,6 +101,8 @@
         ANDROID_NDK_HOME = "${sdkRoot}/ndk/28.0.13004108";
         FLCLASHM_OLCRTC_GO = "${olcrtcGo}/bin/go";
         JAVA_HOME = "${pkgs.jdk17.home}";
+        LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+        AWS_LC_SYS_NO_JITTER_ENTROPY = "1";
         SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         GRADLE_OPTS =
           "-Dorg.gradle.project.android.aapt2FromMavenOverride=${sdkRoot}/build-tools/37.0.0/aapt2";
