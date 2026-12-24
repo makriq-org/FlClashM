@@ -1,5 +1,5 @@
 {
-  "applicationId": "com.makriq.flclash",
+  "applicationId": "com.makriq.flclash.rust",
   "releaseRepository": "makriq-org/FlClashM",
   "appUpdate": {
     "sourceForgeProject": "flclashm",

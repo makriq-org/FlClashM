@@ -2,14 +2,14 @@
 <resources>
     <string name="self_update_confirmation_channel">Обновления приложения</string>
     <string name="self_update_confirmation_channel_description">Подтверждение завершения установки обновления</string>
-    <string name="self_update_confirmation_title">Завершите обновление FlClashM</string>
+    <string name="self_update_confirmation_title">Завершите обновление FlClashM Rust</string>
     <string name="self_update_confirmation_text">Нажмите, чтобы подтвердить установку</string>
-    <string name="widget_description">FlClashM режим и туннель</string>
+    <string name="widget_description">FlClashM Rust режим и туннель</string>
     <string name="widget_mode_rule">Правила</string>
     <string name="widget_mode_global">Глобал</string>
     <string name="widget_mode_direct">Прямой</string>
     <string name="widget_toggle_desc">Переключить туннель</string>
-    <string name="widget_on_off_description">FlClashM вкл/выкл туннель</string>
+    <string name="widget_on_off_description">FlClashM Rust вкл/выкл туннель</string>
     <string name="shortcut_start">Запустить</string>
     <string name="shortcut_stop">Остановить</string>
 </resources>
