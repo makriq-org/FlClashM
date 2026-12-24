@@ -55,7 +55,7 @@ func (e *ExternalCompiler) ValidateExternalProxy(ctx context.Context, mapping ma
 }
 
 func (e *ExternalCompiler) compile(ctx context.Context, config, patch Object, profileDoH []string) ([]Node, error) {
-	if e.PortOffset < 0 || e.PortOffset > 16384 {
+	if e.PortOffset < 0 || e.PortOffset > 28000 {
 		return nil, errors.New("invalid external listener namespace")
 	}
 	if strings.EqualFold(strings.TrimSpace(text(object(config["x-flclashm-runtime"])["engine"])), "naiveproxy") {

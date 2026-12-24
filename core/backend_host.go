@@ -172,8 +172,27 @@ func handleBackendAction(action *Action, result ActionResult) bool {
 	return false
 }
 
+var allowedBackendPackages = []string{
+	"com.makriq.flclash",
+	"com.makriq.flclash.dev",
+	"com.makriq.flclash.backendtest",
+	"com.makriq.flclash.backendcheck",
+	"com.makriq.flclash.rust",
+	"com.makriq.flclash.rust.dev",
+	"com.makriq.flclash.rust.backendtest",
+	"com.makriq.flclash.rust.backendcheck",
+}
+
 func validBackendHost(home, packageName string) bool {
-	return filepath.IsAbs(home) && (packageName == "com.makriq.flclash" || packageName == "com.makriq.flclash.dev" || packageName == "com.makriq.flclash.backendtest" || packageName == "com.makriq.flclash.backendcheck")
+	if !filepath.IsAbs(home) {
+		return false
+	}
+	for _, allowed := range allowedBackendPackages {
+		if packageName == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 func openApplicationBackend(options backendHostOptions) error {
@@ -985,7 +1004,9 @@ func (backendPlatform) NotifySubscription(ctx context.Context, notice applicatio
 }
 
 func backendSelfPackages(packageName string) []string {
-	return []string{"com.makriq.flclash", "com.makriq.flclash.dev", "com.makriq.flclash.backendtest", "com.makriq.flclash.backendcheck"}
+	packages := make([]string, len(allowedBackendPackages))
+	copy(packages, allowedBackendPackages)
+	return packages
 }
 
 func backendNodePortOffset(packageName string) int {
@@ -996,6 +1017,14 @@ func backendNodePortOffset(packageName string) int {
 		return 8192
 	case "com.makriq.flclash.backendcheck":
 		return 12288
+	case "com.makriq.flclash.rust":
+		return 16384
+	case "com.makriq.flclash.rust.dev":
+		return 19456
+	case "com.makriq.flclash.rust.backendtest":
+		return 22528
+	case "com.makriq.flclash.rust.backendcheck":
+		return 25600
 	default:
 		return 0
 	}
