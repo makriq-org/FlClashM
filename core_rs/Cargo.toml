@@ -44,6 +44,10 @@ all = { level = "warn", priority = -1 }
 allow_attributes_without_reason = "deny"
 undocumented_unsafe_blocks = "deny"
 
+[profile.release]
+strip = "symbols"
+panic = "unwind"
+
 [patch.crates-io]
 cpufeatures = { path = "../third_party/concord/vendor/cpufeatures" }
 gotatun = { path = "../third_party/concord/vendor/gotatun" }

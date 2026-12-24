@@ -1,0 +1,764 @@
+//! Host integration tests for `flclashm-android` (`AndroidBackendRuntime`) on Linux without JNI.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use flclashm::{
+    ALLOWED_BACKEND_PACKAGES, AndroidBackendRuntime, AndroidPlatformBroker, EventSinkHub,
+    backend_node_port_offset, valid_backend_host,
+};
+use flclashm_api::API_VERSION;
+use flclashm_compiler::RuntimePlan;
+use flclashm_service::{load_node_service_key, sha256_hex};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+struct MockKotlinHost {
+    vpn_running: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockKotlinHost {
+    fn attach(runtime: &Arc<AndroidBackendRuntime>, home: PathBuf) -> Self {
+        let vpn_running = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let rt_weak = Arc::downgrade(runtime);
+        let vpn_flag = Arc::clone(&vpn_running);
+        let calls_log = Arc::clone(&calls);
+
+        runtime.set_event_listener(Some(Arc::new(move |raw: &str| {
+            let Ok(envelope) = serde_json::from_str::<Value>(raw) else {
+                return;
+            };
+            let Some(msg) = envelope.get("data") else {
+                return;
+            };
+            if msg.get("type").and_then(Value::as_str) != Some("backendPlatform") {
+                return;
+            }
+            let Some(req) = msg.get("data") else {
+                return;
+            };
+            let id = req
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let input = req.get("input").cloned().unwrap_or(Value::Null);
+            calls_log.lock().unwrap().push(method.clone());
+
+            if method == "request.cancel" {
+                return;
+            }
+
+            let Some(rt) = rt_weak.upgrade() else {
+                return;
+            };
+            let home_dir = home.clone();
+            let vpn = Arc::clone(&vpn_flag);
+            let rt_handle = rt.tokio_handle();
+            rt_handle.spawn(async move {
+                let response = match method.as_str() {
+                    "permission.vpn"
+                    | "service.hold"
+                    | "service.release"
+                    | "vpn.awake"
+                    | "network.available"
+                    | "network.refresh"
+                    | "notification.subscription" => json!({ "id": id, "value": true }),
+                    "vpn.start" => {
+                        vpn.store(true, Ordering::SeqCst);
+                        json!({ "id": id, "value": true })
+                    }
+                    "vpn.stop" => {
+                        vpn.store(false, Ordering::SeqCst);
+                        json!({ "id": id, "value": true })
+                    }
+                    "vpn.observe" => {
+                        let st = if vpn.load(Ordering::SeqCst) {
+                            "running"
+                        } else {
+                            "stopped"
+                        };
+                        json!({ "id": id, "value": { "state": st } })
+                    }
+                    "network.dns" => json!({ "id": id, "value": ["8.8.8.8"] }),
+                    "network.scope" => json!({ "id": id, "value": "wifi:test" }),
+                    "packages.list" => json!({
+                        "id": id,
+                        "value": ["com.android.settings", "com.makriq.flclash"]
+                    }),
+                    "device.headers" => json!({
+                        "id": id,
+                        "value": { "x-hwid": "host-test-01", "x-device-os": "Android" }
+                    }),
+                    "engine.validate" => {
+                        let path = input.get("path").and_then(Value::as_str).unwrap_or("");
+                        let val_req = json!({
+                            "id": format!("val-{id}"),
+                            "method": "backend.validate",
+                            "data": {
+                                "home": home_dir.to_string_lossy(),
+                                "path": path,
+                            }
+                        });
+                        let reply_str = rt.dispatch_action(&val_req.to_string()).await;
+                        let reply: Value = serde_json::from_str(&reply_str).unwrap_or(Value::Null);
+                        let issue = reply
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or("validation bridge error");
+                        if issue.is_empty() {
+                            json!({ "id": id, "value": true })
+                        } else {
+                            json!({ "id": id, "error": issue })
+                        }
+                    }
+                    other => json!({ "id": id, "error": format!("unsupported: {other}") }),
+                };
+
+                let complete_action = json!({
+                    "id": format!("complete-{id}"),
+                    "method": "backend.platform.complete",
+                    "data": response,
+                });
+                let _ = rt.dispatch_action(&complete_action.to_string()).await;
+            });
+        })));
+
+        Self { vpn_running, calls }
+    }
+}
+
+fn invoke(rt: &AndroidBackendRuntime, method: &str, data: Value) -> Value {
+    let raw = json!({
+        "id": format!("act-{method}"),
+        "method": method,
+        "data": data,
+    })
+    .to_string();
+    let reply_raw = rt.dispatch_action_blocking(&raw);
+    let reply: Value = serde_json::from_str(&reply_raw).expect("valid action result json");
+    assert_eq!(reply["code"], 0, "action `{method}` failed: {reply}");
+    reply["data"].clone()
+}
+
+fn backend_query(rt: &AndroidBackendRuntime, op_id: &str, method: &str, params: Value) -> Value {
+    let env = invoke(
+        rt,
+        "backend",
+        json!({
+            "apiVersion": API_VERSION,
+            "operationId": op_id,
+            "method": method,
+            "params": params,
+        }),
+    );
+    assert!(
+        env.get("error").is_none() || env["error"].is_null(),
+        "backend `{method}` error: {env}"
+    );
+    env["result"].clone()
+}
+
+fn backend_command_settled(
+    rt: &AndroidBackendRuntime,
+    op_id: &str,
+    method: &str,
+    params: Value,
+) -> Value {
+    let initial = backend_query(rt, op_id, method, params);
+    let mut receipt = wait_receipt(rt, initial);
+    if let Some(rt_op_id) = receipt
+        .get("runtimeOperationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    {
+        let rt_initial = backend_query(
+            rt,
+            &format!("get-{rt_op_id}"),
+            "operation.get",
+            json!({ "operationId": rt_op_id }),
+        );
+        receipt = wait_receipt(rt, rt_initial);
+    }
+    receipt
+}
+
+fn wait_receipt(rt: &AndroidBackendRuntime, mut current: Value) -> Value {
+    let op_id = current["operationId"]
+        .as_str()
+        .expect("operationId")
+        .to_owned();
+    for step in 0..200 {
+        if current["status"].as_str() != Some("accepted") {
+            return current;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        current = backend_query(
+            rt,
+            &format!("poll-{op_id}-{step}"),
+            "operation.get",
+            json!({ "operationId": op_id }),
+        );
+    }
+    panic!("operation `{op_id}` did not settle: {current}");
+}
+
+#[test]
+fn host_validation_and_port_offsets_match_android_flavors() {
+    assert!(valid_backend_host(
+        "/data/user/0/com.makriq.flclash/files",
+        "com.makriq.flclash"
+    ));
+    assert!(valid_backend_host(
+        "/data/user/0/com.makriq.flclash.rust.dev/files",
+        "com.makriq.flclash.rust.dev"
+    ));
+    assert!(!valid_backend_host("relative/path", "com.makriq.flclash"));
+    assert!(!valid_backend_host("/tmp/home", "com.evil.spoof"));
+
+    assert_eq!(backend_node_port_offset("com.makriq.flclash"), 0);
+    assert_eq!(backend_node_port_offset("com.makriq.flclash.dev"), 4096);
+    assert_eq!(backend_node_port_offset("com.makriq.flclash.rust"), 16384);
+    assert_eq!(
+        backend_node_port_offset("com.makriq.flclash.rust.dev"),
+        19456
+    );
+    assert_eq!(ALLOWED_BACKEND_PACKAGES.len(), 8);
+}
+
+#[test]
+fn platform_broker_supports_completion_and_cancellation() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sent_clone = Arc::clone(&sent);
+
+    let events = Arc::new(EventSinkHub::new());
+    events.set_listener(Some(Arc::new(move |raw: &str| {
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            sent_clone.lock().unwrap().push(v);
+        }
+    })));
+    let broker = Arc::new(AndroidPlatformBroker::new(events));
+
+    rt.block_on(async {
+        // 1. Successful completion
+        let b1 = Arc::clone(&broker);
+        let s1 = Arc::clone(&sent);
+        let completer = tokio::spawn(async move {
+            loop {
+                let maybe_id = s1.lock().unwrap().iter().find_map(|v| {
+                    let req = v.get("data")?.get("data")?;
+                    (req.get("method")?.as_str() == Some("permission.vpn"))
+                        .then(|| req.get("id")?.as_str().map(str::to_owned))
+                        .flatten()
+                });
+                if let Some(id) = maybe_id {
+                    assert!(b1.complete(&json!({ "id": id, "value": true })));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let ans = broker
+            .call("permission.vpn", Value::Null, Duration::from_secs(2), None)
+            .await
+            .expect("permission.vpn reply");
+        assert_eq!(ans, Value::Bool(true));
+        completer.await.unwrap();
+
+        // 2. Cancellation emits `request.cancel`
+        let cancel = CancellationToken::new();
+        let c_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            c_trigger.cancel();
+        });
+        let err = broker
+            .call(
+                "vpn.start",
+                json!({ "generation": 1 }),
+                Duration::from_secs(5),
+                Some(cancel),
+            )
+            .await
+            .expect_err("cancelled call must fail");
+        assert!(err.contains("cancelled"));
+
+        let saw_cancel = sent.lock().unwrap().iter().any(|v| {
+            v.get("data")
+                .and_then(|d| d.get("data"))
+                .and_then(|d| d.get("method"))
+                .and_then(Value::as_str)
+                == Some("request.cancel")
+        });
+        assert!(
+            saw_cancel,
+            "broker must emit request.cancel on cancellation"
+        );
+    });
+}
+
+#[test]
+fn full_lifecycle_open_profile_runtime_validate_live_patch_and_reset() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let runtime = Arc::new(AndroidBackendRuntime::new());
+    let mock_host = MockKotlinHost::attach(&runtime, home.clone());
+
+    // Standalone `backend.validate` works before `backend.open` (simulating `:validator` process).
+    let val_dir = home.join("backend").join("validation");
+    fs::create_dir_all(&val_dir).unwrap();
+    let good_file = val_dir.join("config-good.json");
+    fs::write(
+        &good_file,
+        br#"{"dns":{"enable":false},"rules":["MATCH,DIRECT"]}"#,
+    )
+    .unwrap();
+    let good_issue = invoke(
+        &runtime,
+        "backend.validate",
+        json!({ "home": home.to_string_lossy(), "path": good_file.to_string_lossy() }),
+    );
+    assert_eq!(good_issue, Value::String(String::new()));
+
+    let bad_file = val_dir.join("config-bad.json");
+    fs::write(
+        &bad_file,
+        br#"{"dns":{"enable":false},"rules":["MATCH,missing-outbound"]}"#,
+    )
+    .unwrap();
+    let bad_issue = invoke(
+        &runtime,
+        "backend.validate",
+        json!({ "home": home.to_string_lossy(), "path": bad_file.to_string_lossy() }),
+    );
+    assert!(
+        bad_issue
+            .as_str()
+            .unwrap_or("")
+            .contains("missing-outbound"),
+        "expected missing-outbound error, got {bad_issue}"
+    );
+
+    // Path traversal outside `<home>/backend/validation/config-*` must be rejected.
+    let outside = home.join("other.json");
+    fs::write(&outside, b"{}").unwrap();
+    let traversal = invoke(
+        &runtime,
+        "backend.validate",
+        json!({ "home": home.to_string_lossy(), "path": outside.to_string_lossy() }),
+    );
+    assert_eq!(
+        traversal,
+        Value::String("invalid validation path".to_owned())
+    );
+
+    // Open full backend
+    let opened = invoke(
+        &runtime,
+        "backend.open",
+        json!({
+            "home": home.to_string_lossy(),
+            "sdk": 35,
+            "abi": "x86_64",
+            "package": "com.makriq.flclash.rust.dev",
+            "executables": {},
+            "legacy": {},
+            "legacyRunning": false,
+            "timeZone": "UTC",
+            "utcOffset": 0,
+            "userAgent": "FlClashM/test",
+            "certificates": [],
+        }),
+    );
+    assert_eq!(opened, Value::Bool(true));
+    assert_eq!(
+        invoke(&runtime, "getIsInit", Value::Null),
+        Value::Bool(true)
+    );
+
+    // Patch settings for VPN enabled (without mixed-port) and offline DNS disabled
+    let patch_receipt = backend_command_settled(
+        &runtime,
+        "op-settings-1",
+        "settings.patch",
+        json!({
+            "patch": {
+                "appSetting": { "testUrl": "" },
+                "vpnProps": { "enable": true, "ipv6": false },
+                "patchClashConfig": {
+                    "dns": {
+                        "enable": false,
+                        "nameserver-policy": {},
+                        "fallback-filter": { "geoip": false, "geosite": [] }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(patch_receipt["status"], "succeeded");
+
+    // Upload and import a profile with emoji in label (verifying UTF-8 preservation)
+    let yaml_source = "ipv6: false\ndns: {enable: false}\nrules: ['MATCH,DIRECT']\n";
+    let token = backend_query(&runtime, "blob-1", "blob.create", json!({}))["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = backend_query(
+        &runtime,
+        "blob-2",
+        "blob.append",
+        json!({
+            "token": token,
+            "offset": 0,
+            "data": BASE64_STANDARD.encode(yaml_source.as_bytes()),
+        }),
+    );
+    let import_receipt = backend_command_settled(
+        &runtime,
+        "op-import-1",
+        "profile.import.file",
+        json!({
+            "token": token,
+            "metadata": { "id": "p-emoji", "label": "Профиль 🚀" },
+            "select": true,
+        }),
+    );
+    assert_eq!(import_receipt["status"], "succeeded");
+    assert_eq!(runtime.get_current_profile_name(), "Профиль 🚀");
+
+    // Verify invalid YAML error starts with `yaml:` (E2E contract)
+    let bad_tok = backend_query(&runtime, "blob-bad-1", "blob.create", json!({}))["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = backend_query(
+        &runtime,
+        "blob-bad-2",
+        "blob.append",
+        json!({
+            "token": bad_tok,
+            "offset": 0,
+            "data": BASE64_STANDARD.encode(b"proxies: [unterminated"),
+        }),
+    );
+    let bad_import = backend_command_settled(
+        &runtime,
+        "op-import-bad",
+        "profile.import.file",
+        json!({
+            "token": bad_tok,
+            "metadata": { "id": "p-bad", "label": "Bad" },
+            "select": false,
+        }),
+    );
+    assert_eq!(bad_import["status"], "failed");
+    assert!(
+        bad_import["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("yaml:"),
+        "invalid YAML must start with `yaml:`, got: {bad_import}"
+    );
+
+    // Start runtime -> invokes service.hold, permission.vpn, engine.validate, vpn.start, vpn.observe, vpn.awake, service.release
+    let start_receipt = backend_command_settled(&runtime, "op-start-1", "runtime.start", json!({}));
+    assert_eq!(start_receipt["status"], "succeeded", "{start_receipt}");
+    assert!(mock_host.vpn_running.load(Ordering::SeqCst));
+
+    let snap_after_start = backend_query(&runtime, "snap-1", "snapshot", json!({}));
+    assert_eq!(snap_after_start["runtime"]["observed"]["state"], "running");
+    let started_at = snap_after_start["runtime"]["startedAt"].as_i64().unwrap();
+    let gen_before = snap_after_start["runtime"]["appliedGeneration"]
+        .as_u64()
+        .unwrap();
+
+    // Live mode patch must NOT restart the VPN (`startedAt` stays identical!)
+    let live_patch = backend_command_settled(
+        &runtime,
+        "op-mode-direct",
+        "settings.patch",
+        json!({ "patch": { "patchClashConfig": { "mode": "direct" } } }),
+    );
+    assert_eq!(live_patch["status"], "succeeded", "{live_patch}");
+    let snap_after_mode = backend_query(&runtime, "snap-2", "snapshot", json!({}));
+    assert!(
+        snap_after_mode["runtime"]["appliedGeneration"]
+            .as_u64()
+            .unwrap()
+            > gen_before
+    );
+    assert_eq!(
+        snap_after_mode["runtime"]["startedAt"].as_i64().unwrap(),
+        started_at,
+        "live mode change must not restart the VPN"
+    );
+    let view = backend_query(&runtime, "view-1", "runtime.view", json!({}));
+    assert_eq!(view["config"]["mode"], "direct");
+
+    // Getters & diagnostics
+    let vpn_opts: Value = serde_json::from_str(&runtime.get_android_vpn_options()).unwrap();
+    assert_eq!(vpn_opts["enable"], true);
+    assert_eq!(vpn_opts["dnsServerAddress"], "172.19.0.2");
+    assert_eq!(vpn_opts["ipv4Address"], "172.19.0.1/30");
+
+    let traffic: Value = serde_json::from_str(&runtime.get_traffic()).unwrap();
+    assert!(traffic.get("up").is_some() && traffic.get("down").is_some());
+    let total: Value = serde_json::from_str(&runtime.get_total_traffic()).unwrap();
+    assert!(total.get("up").is_some() && total.get("down").is_some());
+
+    let rt_snap = invoke(&runtime, "getRuntimeSnapshot", Value::Null);
+    assert_eq!(rt_snap["running"], true);
+    let rules = rt_snap["config"]["rule"].as_array().unwrap();
+    assert_eq!(rules.last().and_then(Value::as_str), Some("MATCH,DIRECT"));
+
+    let filters = invoke(&runtime, "validateFilters", json!(["^foo.*$", "[invalid"]));
+    assert_eq!(filters[0], "");
+    assert!(!filters[1].as_str().unwrap_or("").is_empty());
+
+    // Stop and data.reset
+    let stop_receipt = backend_command_settled(&runtime, "op-stop-1", "runtime.stop", json!({}));
+    assert_eq!(stop_receipt["status"], "succeeded");
+    assert!(!mock_host.vpn_running.load(Ordering::SeqCst));
+
+    let reset_receipt = backend_command_settled(&runtime, "op-reset-1", "data.reset", json!({}));
+    assert_eq!(reset_receipt["status"], "succeeded");
+
+    let called_methods = mock_host.calls.lock().unwrap().clone();
+    for expected in [
+        "service.hold",
+        "service.release",
+        "permission.vpn",
+        "engine.validate",
+        "vpn.start",
+        "vpn.stop",
+        "vpn.observe",
+    ] {
+        assert!(
+            called_methods.iter().any(|m| m == expected),
+            "missing expected platform call `{expected}` in {called_methods:?}"
+        );
+    }
+
+    let _ = invoke(&runtime, "shutdown", Value::Null);
+}
+
+#[test]
+fn migrates_existing_go_storage_v1_and_legacy_preferences_without_loss() {
+    // Part A: Existing Go StorageVersion=1 directory (profiles.json, backend-v1.json,
+    // application-v1.json, sources/<sha256>.yaml, node-service.key).
+    let dir_v1 = TempDir::new().unwrap();
+    let home_v1 = dir_v1.path().to_path_buf();
+    let backend_dir = home_v1.join("backend");
+    let sources_dir = backend_dir.join("sources");
+    fs::create_dir_all(&sources_dir).unwrap();
+
+    let fixed_key = [0x42u8; 32];
+    fs::write(backend_dir.join("node-service.key"), fixed_key).unwrap();
+
+    let profile_text = "proxies:\n  - {name: DirectNode, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [DirectNode, DIRECT]}\nrules:\n  - MATCH,Proxy\n";
+    let digest = sha256_hex(profile_text.as_bytes());
+    fs::write(sources_dir.join(format!("{digest}.yaml")), profile_text).unwrap();
+
+    let go_profiles_json = json!({
+        "version": 1,
+        "revision": 7,
+        "migrated": true,
+        "settings": {
+            "currentProfileId": "go-prof-1",
+            "patchClashConfig": { "mode": "rule", "mixed-port": 7890 },
+            "themeProps": { "themeMode": "dark", "pureBlack": true }
+        },
+        "profiles": [
+            {
+                "sourceMissing": false,
+                "revision": 7,
+                "digest": digest,
+                "metadata": {
+                    "id": "go-prof-1",
+                    "label": "Go Migrated 🌐",
+                    "type": "file",
+                    "selectedMap": { "Proxy": "DirectNode" }
+                }
+            }
+        ]
+    });
+    fs::write(
+        backend_dir.join("profiles.json"),
+        serde_json::to_vec_pretty(&go_profiles_json).unwrap(),
+    )
+    .unwrap();
+
+    let sealed = RuntimePlan::seal(
+        5,
+        &json!({
+            "config": { "mode": "rule", "rules": ["MATCH,DIRECT"] },
+            "selected-map": { "Proxy": "DirectNode" },
+            "coreState": { "current-profile-name": "Go Migrated 🌐", "vpn-props": { "enable": true } },
+            "nodes": []
+        }),
+        Vec::new(),
+    )
+    .unwrap();
+    let go_runtime_json = json!({
+        "version": 1,
+        "generation": 5,
+        "sequence": 12,
+        "desired": { "running": false, "input": { "version": 1, "settings": {} } },
+        "applied": {
+            "plan": sealed.to_plan_data(),
+            "input": { "version": 1, "settings": {} },
+            "running": false,
+            "nodes": {}
+        },
+        "receipts": []
+    });
+    fs::write(
+        backend_dir.join("backend-v1.json"),
+        serde_json::to_vec_pretty(&go_runtime_json).unwrap(),
+    )
+    .unwrap();
+
+    let go_app_json = json!({
+        "version": 1,
+        "noticesMigrated": true,
+        "subscriptionNotices": { "go-prof-1": 1900000000 },
+        "bootstrapComplete": true,
+        "legacyResume": false,
+        "legacyTimeZone": "Europe/Moscow",
+        "legacyUtcOffset": 10800,
+        "receipts": []
+    });
+    fs::write(
+        backend_dir.join("application-v1.json"),
+        serde_json::to_vec_pretty(&go_app_json).unwrap(),
+    )
+    .unwrap();
+
+    let rt_v1 = Arc::new(AndroidBackendRuntime::new());
+    let _host_v1 = MockKotlinHost::attach(&rt_v1, home_v1.clone());
+    let opened = invoke(
+        &rt_v1,
+        "backend.open",
+        json!({
+            "home": home_v1.to_string_lossy(),
+            "sdk": 35,
+            "abi": "arm64-v8a",
+            "package": "com.makriq.flclash",
+            "executables": {},
+            "legacy": {},
+            "legacyRunning": false,
+            "timeZone": "UTC",
+            "utcOffset": 0,
+            "userAgent": "FlClashM/migration-test",
+            "certificates": [],
+            "validateViaHost": false,
+        }),
+    );
+    assert_eq!(opened, Value::Bool(true));
+
+    // node-service.key must remain untouched
+    assert_eq!(load_node_service_key(&backend_dir).unwrap(), fixed_key);
+
+    let snap = backend_query(&rt_v1, "m-snap", "snapshot", json!({}));
+    assert_eq!(snap["catalog"]["revision"], 7);
+    assert_eq!(snap["catalog"]["settings"]["currentProfileId"], "go-prof-1");
+    assert_eq!(snap["catalog"]["settings"]["themeProps"]["pureBlack"], true);
+    assert_eq!(snap["runtime"]["generation"], 5);
+    assert_eq!(snap["runtime"]["appliedGeneration"], 5);
+
+    let prof = backend_query(
+        &rt_v1,
+        "m-prof",
+        "profile.get",
+        json!({ "profileId": "go-prof-1" }),
+    );
+    assert_eq!(prof["source"], profile_text);
+    assert_eq!(prof["metadata"]["label"], "Go Migrated 🌐");
+    assert_eq!(prof["metadata"]["selectedMap"]["Proxy"], "DirectNode");
+
+    let _ = invoke(&rt_v1, "shutdown", Value::Null);
+
+    // Part B: Fresh Rust backend migrating legacy FlutterSharedPreferences + profiles/<id>.yaml
+    let dir_legacy = TempDir::new().unwrap();
+    let home_legacy = dir_legacy.path().to_path_buf();
+    let legacy_profiles_dir = home_legacy.join("profiles");
+    fs::create_dir_all(&legacy_profiles_dir).unwrap();
+    let legacy_yaml = "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n";
+    fs::write(legacy_profiles_dir.join("legacy-1.yaml"), legacy_yaml).unwrap();
+
+    let legacy_prefs = json!({
+        "currentProfileId": "legacy-1",
+        "profiles": [
+            {
+                "id": "legacy-1",
+                "label": "Legacy SharedPrefs",
+                "selectedMap": { "Select": "DIRECT" }
+            }
+        ],
+        "patchClashConfig": { "mode": "direct" },
+        "themeProps": { "themeMode": "light", "pureBlack": false }
+    });
+
+    let rt_legacy = Arc::new(AndroidBackendRuntime::new());
+    let _host_legacy = MockKotlinHost::attach(&rt_legacy, home_legacy.clone());
+    let opened_legacy = invoke(
+        &rt_legacy,
+        "backend.open",
+        json!({
+            "home": home_legacy.to_string_lossy(),
+            "sdk": 29,
+            "abi": "x86_64",
+            "package": "com.makriq.flclash",
+            "executables": {},
+            "legacy": legacy_prefs,
+            "legacyRunning": false,
+            "timeZone": "UTC",
+            "utcOffset": 0,
+            "userAgent": "FlClashM/legacy-test",
+            "certificates": [],
+            "validateViaHost": false,
+        }),
+    );
+    assert_eq!(opened_legacy, Value::Bool(true));
+
+    let legacy_snap = backend_query(&rt_legacy, "l-snap", "snapshot", json!({}));
+    assert_eq!(legacy_snap["catalog"]["migrated"], true);
+    assert_eq!(
+        legacy_snap["catalog"]["settings"]["currentProfileId"],
+        "legacy-1"
+    );
+    assert_eq!(
+        legacy_snap["catalog"]["settings"]["patchClashConfig"]["mode"],
+        "direct"
+    );
+    let legacy_prof = backend_query(
+        &rt_legacy,
+        "l-prof",
+        "profile.get",
+        json!({ "profileId": "legacy-1" }),
+    );
+    assert_eq!(legacy_prof["source"], legacy_yaml);
+    assert_eq!(legacy_prof["metadata"]["label"], "Legacy SharedPrefs");
+    assert_eq!(legacy_prof["metadata"]["selectedMap"]["Select"], "DIRECT");
+
+    let _ = invoke(&rt_legacy, "shutdown", Value::Null);
+}

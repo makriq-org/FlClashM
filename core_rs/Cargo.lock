@@ -1921,12 +1921,26 @@ dependencies = [
 name = "flclashm-android"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "fancy-regex",
  "flclashm-api",
  "flclashm-compiler",
  "flclashm-coordinator",
  "flclashm-engine",
  "flclashm-platform",
  "flclashm-service",
+ "hex",
+ "jni",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]
