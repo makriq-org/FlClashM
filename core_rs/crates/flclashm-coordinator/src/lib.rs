@@ -197,7 +197,8 @@ impl AsyncPlanCompiler for SyncCompilerAdapter {
         let compile_input: CompileInput = if input.is_null() {
             CompileInput::default()
         } else {
-            serde_json::from_value(input.clone()).unwrap_or_default()
+            serde_json::from_value(input.clone())
+                .map_err(|err| CompilerError::InvalidJson(err.to_string()))?
         };
         tokio::task::spawn_blocking(move || compiler.compile(&compile_input, generation))
             .await
@@ -572,6 +573,22 @@ impl RuntimeCoordinatorHandle {
         self.snapshots.clone()
     }
 
+    /// Returns the last committed `(RuntimePlan, input JSON)` pair if any.
+    pub fn applied(&self) -> Option<(Arc<RuntimePlan>, Value)> {
+        let st = self.env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let applied = st.document.applied.as_ref()?;
+        let plan = RuntimePlan::restore(applied.plan.clone()).ok()?;
+        Some((plan, applied.input.clone()))
+    }
+
+    /// Returns `(applied_input, desired_input)` JSON values for settings ownership reconciliation.
+    pub fn runtime_inputs(&self) -> (Option<Value>, Option<Value>) {
+        let st = self.env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let applied = st.document.applied.as_ref().map(|a| a.input.clone());
+        let desired = st.document.desired.input.clone();
+        (applied, desired)
+    }
+
     /// Inspects read-only runtime diagnostics for a single built-in node by name.
     pub fn inspect_node(&self, name: &str) -> Option<NodeDetails> {
         self.env
@@ -811,9 +828,8 @@ fn generate_instance_id() -> String {
 fn normalize_runtime_method(raw: &str) -> Result<String, CoordinatorError> {
     let stripped = raw.strip_prefix("runtime.").unwrap_or(raw);
     match stripped {
-        "apply" | "connect" | "start" | "stop" | "restart" | "recover" | "toggle" => {
-            Ok(stripped.to_owned())
-        }
+        "apply" | "connect" | "start" | "stop" | "restart" | "recover" | "toggle" | "forget"
+        | "warm" => Ok(stripped.to_owned()),
         other => Err(CoordinatorError::InvalidRequest(format!(
             "unsupported backend method: {other}"
         ))),
@@ -910,13 +926,10 @@ fn accept_runtime_command(
         if st.closed {
             return Err(CoordinatorError::Closed);
         }
-        if let Some(expected) = cmd.expected_generation
-            && st.epoch != expected
-        {
-            return Err(CoordinatorError::Superseded);
-        }
 
-        // Idempotency & conflict check against in-memory and persisted receipts.
+        // Idempotency & conflict check against in-memory and persisted receipts
+        // MUST run before `expected_generation` so retrying an already-accepted
+        // operation after it bumped `epoch` returns its receipt instead of `Superseded`.
         if let Some(existing) = st.executions.get(&cmd.operation_id) {
             if existing.fingerprint != fp {
                 return Err(CoordinatorError::OperationIdConflict(cmd.operation_id));
@@ -933,6 +946,12 @@ fn accept_runtime_command(
                 return Err(CoordinatorError::OperationIdConflict(cmd.operation_id));
             }
             return Ok(existing.clone());
+        }
+
+        if let Some(expected) = cmd.expected_generation
+            && st.epoch != expected
+        {
+            return Err(CoordinatorError::Superseded);
         }
 
         let pending_count = st
@@ -967,7 +986,7 @@ fn accept_runtime_command(
         next_doc.generation = next_epoch;
 
         match effective_method.as_str() {
-            "apply" | "connect" | "restart" => {
+            "apply" | "connect" | "restart" | "warm" => {
                 if let Some(val) = &input_val {
                     next_doc.desired.input = Some(val.clone());
                 } else if next_doc.desired.input.is_none() {
@@ -975,7 +994,12 @@ fn accept_runtime_command(
                 }
                 if effective_method == "connect" {
                     next_doc.desired.running = true;
+                } else if effective_method == "warm" {
+                    next_doc.desired.running = false;
                 }
+            }
+            "forget" => {
+                next_doc.desired = DesiredDocument::default();
             }
             "start" => {
                 next_doc.desired.running = true;
@@ -1162,6 +1186,7 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
     };
 
     let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let already_closed = st.closed;
     let mut final_receipt = exec.receipt.clone();
     match result {
         Ok(()) => {
@@ -1171,7 +1196,7 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
         }
         Err((status, code, msg)) => {
             // Re-classify cancellation against latest epoch/closed state.
-            let (status, code, msg) = if st.closed {
+            let (status, code, msg) = if already_closed {
                 (
                     ReceiptStatus::Cancelled,
                     ErrorCode::Closed,
@@ -1196,22 +1221,24 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
             final_receipt.error_code = Some(code);
             final_receipt.error = Some(msg);
 
-            // Persist failure/cancellation receipt while retaining `pending` on failure
-            // (so reopen + recover knows an interrupted/failed switch occurred).
-            let mut next_doc = st.document.clone();
-            if exec.epoch > next_doc.generation {
-                next_doc.generation = exec.epoch;
-            }
-            if exec.cancel.is_cancelled()
-                && st.epoch == exec.epoch
-                && !st.closed
-                && exec.method != "stop"
-            {
-                next_doc.desired = exec.prior_desired.clone();
-            }
-            next_doc.upsert_receipt(final_receipt.clone());
-            if let Err(save_err) = st.save_document(next_doc) {
-                warn!(error = %save_err, "failed to persist failure receipt");
+            if !already_closed {
+                // Persist failure/cancellation receipt while retaining `pending` on failure
+                // (so reopen + recover knows an interrupted/failed switch occurred).
+                let mut next_doc = st.document.clone();
+                if exec.epoch > next_doc.generation {
+                    next_doc.generation = exec.epoch;
+                }
+                if exec.cancel.is_cancelled()
+                    && st.epoch == exec.epoch
+                    && exec.method != "stop"
+                    && exec.method != "forget"
+                {
+                    next_doc.desired = exec.prior_desired.clone();
+                }
+                next_doc.upsert_receipt(final_receipt.clone());
+                if let Err(save_err) = st.save_document(next_doc) {
+                    warn!(error = %save_err, "failed to persist failure receipt");
+                }
             }
         }
     }
@@ -1223,7 +1250,9 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
         st.active_op_id = None;
     }
     st.notify_waiters(&exec.operation_id, &final_receipt);
-    st.publish_snapshot();
+    if !already_closed {
+        st.publish_snapshot();
+    }
     st.retain_bounded_executions(&exec.operation_id);
 }
 
@@ -1260,7 +1289,7 @@ async fn perform_runtime_operation(
         next.generation = exec.epoch;
 
         match exec.method.as_str() {
-            "apply" | "connect" | "restart" => {
+            "apply" | "connect" | "restart" | "warm" => {
                 if let Some(val) = &exec.input_value {
                     next.desired.input = Some(val.clone());
                 } else if next.desired.input.is_none() {
@@ -1268,7 +1297,12 @@ async fn perform_runtime_operation(
                 }
                 if exec.method == "connect" {
                     next.desired.running = true;
+                } else if exec.method == "warm" {
+                    next.desired.running = false;
                 }
+            }
+            "forget" => {
+                next.desired = DesiredDocument::default();
             }
             "start" => {
                 next.desired.running = true;
@@ -1309,8 +1343,8 @@ async fn perform_runtime_operation(
         (previous, next)
     };
 
-    // STOP never compiles!
-    if exec.method == "stop" {
+    // STOP and FORGET never compile!
+    if exec.method == "stop" || exec.method == "forget" {
         cleanup_runtime(env).await?;
         check_current(env, exec)?;
         let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1322,7 +1356,10 @@ async fn perform_runtime_operation(
             ));
         }
         let mut committed = st.document.clone();
-        if let Some(applied) = committed.applied.as_mut() {
+        if exec.method == "forget" {
+            committed.desired = DesiredDocument::default();
+            committed.applied = None;
+        } else if let Some(applied) = committed.applied.as_mut() {
             applied.running = false;
             applied.nodes = st.nodes.persisted();
         }
@@ -1699,6 +1736,7 @@ async fn execute_engine_command(
     };
 
     let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let already_closed = st.closed;
     let mut final_receipt = exec.receipt.clone();
     match outcome {
         Ok(()) => {
@@ -1713,14 +1751,18 @@ async fn execute_engine_command(
         }
     }
 
-    let mut next_doc = st.document.clone();
-    next_doc.upsert_receipt(final_receipt.clone());
-    let _ = st.save_document(next_doc);
+    if !already_closed {
+        let mut next_doc = st.document.clone();
+        next_doc.upsert_receipt(final_receipt.clone());
+        let _ = st.save_document(next_doc);
+    }
     if let Some(stored) = st.executions.get_mut(&exec.operation_id) {
         stored.receipt = final_receipt.clone();
     }
     st.notify_waiters(&exec.operation_id, &final_receipt);
-    st.publish_snapshot();
+    if !already_closed {
+        st.publish_snapshot();
+    }
     st.retain_bounded_executions(&exec.operation_id);
 }
 
@@ -1940,13 +1982,25 @@ async fn shutdown_coordinator(env: &Arc<RuntimeEnv>) {
         .filter(|(_, e)| e.receipt.status == ReceiptStatus::Accepted)
         .map(|(id, _)| id.clone())
         .collect();
+    let mut next_doc = st.document.clone();
+    let mut cancelled_any = false;
     for id in pending_ids {
         if let Some(exec) = st.executions.get_mut(&id) {
             exec.receipt.status = ReceiptStatus::Cancelled;
             exec.receipt.error_code = Some(ErrorCode::Closed);
             exec.receipt.error = Some("backend closed".to_owned());
             let final_r = exec.receipt.clone();
+            next_doc.upsert_receipt(final_r.clone());
+            cancelled_any = true;
             st.notify_waiters(&id, &final_r);
+        }
+    }
+    if cancelled_any {
+        let _ = st.save_document(next_doc);
+    }
+    for (_, waiters) in std::mem::take(&mut st.waiters) {
+        for waiter in waiters {
+            let _ = waiter.send(Err(CoordinatorError::Closed));
         }
     }
     st.nodes.mark_all_stopped();
@@ -2203,5 +2257,109 @@ mod tests {
         let stop_rc = handle.await_operation("preempt-stop").await.unwrap();
         assert_eq!(stop_rc.status, ReceiptStatus::Succeeded);
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idempotent_expected_generation_warm_forget_and_invalid_input() {
+        let host = Arc::new(MockPlatformHost::new("/tmp/coord-wave2-review"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let engine = Arc::new(MockEngineAdapter::new());
+        let transports = Arc::new(NoopTransportSupervisor);
+
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "inst-review".to_owned(),
+            host,
+            compiler,
+            engine: engine.clone(),
+            transports,
+            channel_capacity: 16,
+        });
+
+        let warm_cmd = super::RawRuntimeCommand {
+            api_version: flclashm_api::API_VERSION,
+            operation_id: "op-warm".to_owned(),
+            method: "warm".to_owned(),
+            input_raw: Some(serde_json::to_string(&CompileInput::default()).unwrap()),
+            expected_generation: Some(0),
+        };
+        let first = handle.submit_raw(warm_cmd.clone()).await.unwrap();
+        assert_eq!(first.status, ReceiptStatus::Accepted);
+        let done = handle.await_operation("op-warm").await.unwrap();
+        assert_eq!(done.status, ReceiptStatus::Succeeded);
+        assert!(!engine.is_running());
+        assert!(handle.applied().is_some());
+        let (applied_in, desired_in) = handle.runtime_inputs();
+        assert!(applied_in.is_some());
+        assert!(desired_in.is_some());
+
+        // Retrying the same operationId with its original expected_generation must return
+        // the idempotent receipt rather than failing with Superseded.
+        let retry = handle.submit_raw(warm_cmd).await.unwrap();
+        assert_eq!(retry.status, ReceiptStatus::Succeeded);
+
+        // Invalid CompileInput must fail instead of silently compiling default empty input.
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: "op-bad-input".to_owned(),
+                method: "apply".to_owned(),
+                input_raw: Some(r#"{"version":"not-a-number"}"#.to_owned()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        let bad_rc = handle.await_operation("op-bad-input").await.unwrap();
+        assert_eq!(bad_rc.status, ReceiptStatus::Failed);
+        assert_eq!(bad_rc.error_code, Some(ErrorCode::ProfileInvalid));
+
+        // `forget` must clear applied plan and desired state without compiling.
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: "op-forget".to_owned(),
+                method: "forget".to_owned(),
+                input_raw: None,
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        let forgot = handle.await_operation("op-forget").await.unwrap();
+        assert_eq!(forgot.status, ReceiptStatus::Succeeded);
+        assert!(handle.applied().is_none());
+        assert_eq!(handle.runtime_inputs(), (None, None));
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn file_coordinator_store_accepts_go_null_collections_and_writes_0600() {
+        let dir =
+            std::env::temp_dir().join(format!("flclashm-coord-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = super::FileCoordinatorStore::new(&dir).unwrap();
+
+        let go_null_doc = r#"{
+            "version": 1,
+            "generation": 0,
+            "sequence": 1,
+            "desired": { "running": false },
+            "receipts": null
+        }"#;
+        std::fs::write(store.path(), go_null_doc).unwrap();
+        let loaded = super::CoordinatorStore::load(&store).unwrap();
+        assert!(loaded.receipts.is_empty());
+
+        super::CoordinatorStore::save(&store, &loaded).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
