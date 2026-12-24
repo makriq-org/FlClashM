@@ -16,8 +16,8 @@ use flclashm_compiler::{CompileInput, ProfileCompiler, RuntimePlan};
 use serde_json::{Map, Value};
 
 use crate::store::{
-    AppliedState, BackendStore, DesiredState, RuntimeDocument, StorageError, lock_unpoisoned,
-    sha256_hex,
+    AppliedState, BackendStore, DesiredState, RuntimeDocument, StorageError,
+    fingerprint_matches_go_or_raw, go_json_sha256_hex, lock_unpoisoned,
 };
 
 const MAX_RETAINED_RECEIPTS: usize = 128;
@@ -464,10 +464,10 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
         command: EngineCommand,
     ) -> Result<Receipt, RuntimeDelegateError> {
         let guard = lock_unpoisoned(&self.state);
-        let expected_fp = engine_command_fingerprint(&command);
+        let wire_bytes = engine_command_fingerprint_json(&command);
         if let Some(existing) = guard.receipts.get(operation_id) {
             if existing.method.as_deref() != Some("engine.command")
-                || existing.fingerprint.as_deref() != Some(expected_fp.as_str())
+                || !fingerprint_matches_go_or_raw(existing.fingerprint.as_deref(), &wire_bytes)
             {
                 return Err(RuntimeDelegateError::failed(
                     "operationId reused for a different command",
@@ -491,8 +491,14 @@ impl RuntimeDelegate for LocalRuntimeDelegate {
 }
 
 /// Computes the Go-compatible SHA-256 fingerprint for `engine.command`
-/// (`Request{apiVersion: 1, operationId: "", method: "engine.command", params: canonical(cmd)}`).
+/// (`Request{apiVersion: 1, operationId: "", method: "engine.command", params: canonical(cmd)}`),
+/// applying Go `encoding/json` HTML escaping (`<`, `>`, `&`).
 pub fn engine_command_fingerprint(command: &EngineCommand) -> String {
+    let raw = engine_command_fingerprint_json(command);
+    go_json_sha256_hex(&raw)
+}
+
+fn engine_command_fingerprint_json(command: &EngineCommand) -> Vec<u8> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct GoEngineFingerprintRequest<'a> {
@@ -518,8 +524,7 @@ pub fn engine_command_fingerprint(command: &EngineCommand) -> String {
         method: "engine.command",
         params: Value::Object(canonical_cmd),
     };
-    let raw = serde_json::to_vec(&wire).unwrap_or_default();
-    sha256_hex(&raw)
+    serde_json::to_vec(&wire).unwrap_or_default()
 }
 
 fn canonicalize_json(val: &Value) -> Value {

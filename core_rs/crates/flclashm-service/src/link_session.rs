@@ -319,6 +319,7 @@ fn read_bounded_line_with_deadline(
     deadline: Instant,
 ) -> std::io::Result<ReadLineOutcome> {
     out.clear();
+    let mut raw = Vec::new();
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Ok(ReadLineOutcome::TimedOut);
@@ -327,29 +328,45 @@ fn read_bounded_line_with_deadline(
             return Ok(ReadLineOutcome::TimedOut);
         }
         reader.get_ref().set_read_timeout(Some(remaining))?;
-        let budget = max_bytes.saturating_sub(out.len());
-        if budget == 0 {
-            return Ok(ReadLineOutcome::TooLarge);
-        }
-        let mut limited = reader.by_ref().take(budget as u64);
-        match limited.read_line(out) {
-            Ok(0) => return Ok(ReadLineOutcome::Line(out.len())),
-            Ok(_) => {
-                if out.ends_with('\n') {
-                    return Ok(ReadLineOutcome::Line(out.len()));
-                }
-                if out.len() >= max_bytes {
-                    return Ok(ReadLineOutcome::TooLarge);
-                }
-                // Short read without newline and not at EOF yet — continue until deadline.
-            }
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                 return Ok(ReadLineOutcome::TimedOut);
             }
             Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let budget = max_bytes.saturating_sub(raw.len());
+        if budget == 0 {
+            return Ok(ReadLineOutcome::TooLarge);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let line_chunk = pos + 1;
+            if line_chunk > budget {
+                reader.consume(budget);
+                return Ok(ReadLineOutcome::TooLarge);
+            }
+            raw.extend_from_slice(&available[..line_chunk]);
+            reader.consume(line_chunk);
+            break;
+        }
+        if available.len() > budget {
+            reader.consume(budget);
+            return Ok(ReadLineOutcome::TooLarge);
+        }
+        let take_len = available.len();
+        raw.extend_from_slice(&available[..take_len]);
+        reader.consume(take_len);
+        if raw.len() >= max_bytes {
+            return Ok(ReadLineOutcome::TooLarge);
         }
     }
+    *out = String::from_utf8(raw)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "non-UTF-8 HTTP header"))?;
+    Ok(ReadLineOutcome::Line(out.len()))
 }
 
 fn read_exact_with_deadline(

@@ -495,23 +495,73 @@ fn parse_update_timestamp(raw: &str, legacy_utc_offset_secs: i32) -> Option<Date
 fn parse_content_disposition_filename(header: &str) -> Option<String> {
     let mut filename_star = None;
     let mut filename = None;
-    for part in header.split(';').skip(1) {
+    for part in split_disposition_params(header).into_iter().skip(1) {
         let Some((raw_k, raw_v)) = part.trim().split_once('=') else {
             continue;
         };
         let key = raw_k.trim().to_ascii_lowercase();
-        let val = raw_v.trim().trim_matches('"');
+        let val = unquote_disposition_value(raw_v.trim());
         if key == "filename*" {
             let cleaned = val
                 .strip_prefix("UTF-8''")
                 .or_else(|| val.strip_prefix("utf-8''"))
-                .unwrap_or(val);
+                .unwrap_or(&val);
             filename_star = Some(percent_decode_simple(cleaned));
         } else if key == "filename" {
-            filename = Some(val.to_owned());
+            filename = Some(val);
         }
     }
     filename_star.or(filename)
+}
+
+fn split_disposition_params(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = header.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b';' {
+            parts.push(&header[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&header[start..]);
+    parts
+}
+
+fn unquote_disposition_value(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out
+    } else {
+        raw.to_owned()
+    }
 }
 
 fn percent_decode_simple(s: &str) -> String {

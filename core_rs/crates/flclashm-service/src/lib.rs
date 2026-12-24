@@ -2011,4 +2011,843 @@ mod tests {
         assert_eq!(store.read_source(&hash_a).unwrap(), src_a);
         assert_eq!(store.read_source(&hash_b).unwrap(), src_b);
     }
+
+    #[test]
+    fn yaml_nested_anchors_avoid_parse_amplification_and_quote_merge_key() {
+        // 60 nested anchored mappings wrapping a 64 KiB scalar must parse in O(N) memory.
+        let mut yaml = String::new();
+        for i in 0..60 {
+            for _ in 0..i {
+                yaml.push_str("  ");
+            }
+            yaml.push_str(&format!("k{i}: &a{i}\n"));
+        }
+        for _ in 0..60 {
+            yaml.push_str("  ");
+        }
+        yaml.push_str("leaf: \"");
+        yaml.push_str(&"x".repeat(65_536));
+        yaml.push_str("\"\n");
+
+        let parsed = crate::codec::parse_profile_yaml(&yaml).unwrap();
+        assert!(parsed.contains_key("k0"));
+
+        // Literal key `<<` must be quoted when rendered so it round-trips as a literal key,
+        // never as a YAML merge key.
+        let rendered = crate::codec::render_yaml_from_json(&json!({
+            "<<": { "a": 1 },
+            "normal": "ok"
+        }));
+        assert!(
+            rendered.contains("\"<<\":"),
+            "expected quoted `<<` key, got:\n{rendered}"
+        );
+        let round_trip = crate::codec::parse_profile_yaml(&rendered).unwrap();
+        assert_eq!(round_trip.get("<<"), Some(&json!({ "a": 1 })));
+        assert_eq!(round_trip.get("normal"), Some(&json!("ok")));
+    }
+
+    #[test]
+    fn decode_links_handles_multiline_base64() {
+        use base64::Engine as _;
+        let raw_links = concat!(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp#One\n",
+            "vless://22222222-2222-2222-2222-222222222222@example.org:443?type=tcp#Two\n"
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw_links.as_bytes());
+        let wrapped = encoded
+            .as_bytes()
+            .chunks(32)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let proxies = crate::codec::decode_links(&wrapped).unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_eq!(proxies[0].get("name"), Some(&json!("One")));
+        assert_eq!(proxies[1].get("name"), Some(&json!("Two")));
+    }
+
+    #[test]
+    fn inspect_computes_android_access_control_for_ordinary_and_custom_profiles() {
+        let ordinary_input = flclashm_compiler::CompileInput {
+            version: 1,
+            catalog_revision: 1,
+            profile: Some(flclashm_compiler::RawProfile {
+                id: "ord-1".to_owned(),
+                revision: 1,
+                text: "tun:\n  enable: true\n  include-package:\n    - com.example.app\n    - com.makriq.flclash\nrules:\n  - MATCH,DIRECT\n".to_owned(),
+                metadata: serde_json::Map::from_iter([
+                    ("id".to_owned(), json!("ord-1")),
+                    ("type".to_owned(), json!("file")),
+                ]),
+                source_missing: false,
+            }),
+            profiles: BTreeMap::new(),
+            settings: serde_json::Map::new(),
+            authoring: None,
+            capabilities: flclashm_compiler::CompileCapabilities {
+                platform: "android".to_owned(),
+                self_packages: vec!["com.makriq.flclash".to_owned()],
+            },
+        };
+        let ord = crate::inspect::inspect_profile_input(&ordinary_input).unwrap();
+        let ac = ord
+            .access_control
+            .expect("android ordinary profile must report accessControl");
+        assert_eq!(ac.get("enable"), Some(&json!(true)));
+        assert_eq!(ac.get("mode"), Some(&json!("acceptSelected")));
+        assert_eq!(ac.get("acceptList"), Some(&json!(["com.example.app"])));
+
+        // Custom profile with `tun.exclude-package` in customConfig.
+        let custom_input = flclashm_compiler::CompileInput {
+            version: 1,
+            catalog_revision: 1,
+            profile: Some(flclashm_compiler::RawProfile {
+                id: "cust-1".to_owned(),
+                revision: 1,
+                text: "{}".to_owned(),
+                metadata: serde_json::Map::from_iter([
+                    ("id".to_owned(), json!("cust-1")),
+                    ("type".to_owned(), json!("custom")),
+                    (
+                        "customConfig".to_owned(),
+                        json!({
+                            "tun": {
+                                "enable": true,
+                                "exclude-package": ["com.example.bypass"]
+                            }
+                        }),
+                    ),
+                ]),
+                source_missing: false,
+            }),
+            profiles: BTreeMap::new(),
+            settings: serde_json::Map::new(),
+            authoring: None,
+            capabilities: flclashm_compiler::CompileCapabilities {
+                platform: "android".to_owned(),
+                self_packages: vec!["com.makriq.flclash".to_owned()],
+            },
+        };
+        let cust = crate::inspect::inspect_profile_input(&custom_input).unwrap();
+        let cust_ac = cust
+            .access_control
+            .expect("android custom profile must report accessControl");
+        assert_eq!(cust_ac.get("mode"), Some(&json!("rejectSelected")));
+        let reject_list = cust_ac.get("rejectList").and_then(Value::as_array).unwrap();
+        assert!(reject_list.contains(&json!("com.example.bypass")));
+        assert!(reject_list.contains(&json!("com.makriq.flclash")));
+
+        // Non-Android platform reports no accessControl.
+        let mut desktop_input = ordinary_input;
+        desktop_input.capabilities.platform = "linux".to_owned();
+        let desktop = crate::inspect::inspect_profile_input(&desktop_input).unwrap();
+        assert!(desktop.access_control.is_none());
+    }
+
+    #[test]
+    fn link_session_slow_drip_header_respects_total_request_deadline() {
+        let mgr = LinkSessionManager::new(LinkSessionConfig {
+            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            ttl: Duration::from_secs(10),
+            request_timeout: Duration::from_millis(250),
+        });
+        let session = mgr.start().unwrap();
+        let parsed = url::Url::parse(&session.url).unwrap();
+        let host_port = format!("{}:{}", parsed.host_str().unwrap(), parsed.port().unwrap());
+
+        let mut client = TcpStream::connect(&host_port).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let started = std::time::Instant::now();
+        // Drip 1 byte every 50 ms — without per-chunk deadline recomputation this would
+        // keep resetting the socket timeout and stall past `request_timeout`.
+        let payload = b"GET /slow-drip-never-ends-before-deadline HTTP/1.1";
+        for &byte in payload {
+            if client.write_all(&[byte]).is_err() {
+                break;
+            }
+            if started.elapsed() > Duration::from_millis(450) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        assert!(
+            resp.contains("408"),
+            "slow-drip client must hit 408 Request Timeout, got: {resp}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "timeout enforcement took too long: {:?}",
+            started.elapsed()
+        );
+        mgr.close();
+    }
+
+    #[test]
+    fn profile_put_rejects_late_cancel_during_blocking_validator() {
+        let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered_v = Arc::clone(&entered);
+        let release_v = Arc::clone(&release);
+
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-put-commit-barrier"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let mut opts = ServiceOptions::new("inst-put-barrier", host, compiler, store);
+        opts.validate_source = Some(Arc::new(move |_src| {
+            {
+                let mut e = entered_v.0.lock().unwrap();
+                *e = true;
+                entered_v.1.notify_all();
+            }
+            {
+                let mut r = release_v.0.lock().unwrap();
+                while !*r {
+                    r = release_v.1.wait(r).unwrap();
+                }
+            }
+            Ok(())
+        }));
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+
+        let svc_put = Arc::clone(&service);
+        let put_thread = thread::spawn(move || {
+            let req = serde_json::to_vec(&json!({
+                "apiVersion": 1,
+                "operationId": "put-barrier-1",
+                "method": "profile.put",
+                "params": {
+                    "metadata": { "id": "p-put-barrier", "label": "Barrier" },
+                    "source": "rules: ['MATCH,DIRECT']\n"
+                }
+            }))
+            .unwrap();
+            svc_put.handle_raw(&req)
+        });
+
+        {
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+        }
+
+        // Once `profile.put` entered irreversible commit / validation, `operation.cancel`
+        // must return `false`.
+        let cancel_raw = service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"cancel-put","method":"operation.cancel","params":{"operationId":"put-barrier-1"}}"#,
+        );
+        let cancel_resp: ResponseEnvelope<bool> = serde_json::from_slice(&cancel_raw).unwrap();
+        assert_eq!(cancel_resp.result, Some(false));
+
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+        let put_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&put_thread.join().unwrap()).unwrap();
+        assert_eq!(put_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+        assert!(service.profile_source("p-put-barrier").is_ok());
+    }
+
+    #[test]
+    fn concurrent_same_operation_id_across_runtime_and_app_spaces_is_atomic() {
+        struct BlockingRuntimeDelegate {
+            inner: crate::runtime_delegate::LocalRuntimeDelegate,
+            entered: (Mutex<bool>, std::sync::Condvar),
+            release: (Mutex<bool>, std::sync::Condvar),
+        }
+
+        impl RuntimeDelegate for BlockingRuntimeDelegate {
+            fn snapshot(&self) -> flclashm_api::RuntimeSnapshot {
+                self.inner.snapshot()
+            }
+            fn applied(&self) -> Option<(Arc<flclashm_compiler::RuntimePlan>, Value)> {
+                self.inner.applied()
+            }
+            fn runtime_inputs(&self) -> (Option<Value>, Option<Value>) {
+                self.inner.runtime_inputs()
+            }
+            fn operation(&self, operation_id: &str) -> Option<Receipt> {
+                self.inner.operation(operation_id)
+            }
+            fn cancel(&self, operation_id: &str) -> bool {
+                self.inner.cancel(operation_id)
+            }
+            fn submit_runtime(
+                &self,
+                operation_id: &str,
+                method: &str,
+                input: Option<flclashm_compiler::CompileInput>,
+                expected_generation: Option<u64>,
+            ) -> Result<Receipt, crate::runtime_delegate::RuntimeDelegateError> {
+                {
+                    let mut e = self.entered.0.lock().unwrap();
+                    *e = true;
+                    self.entered.1.notify_all();
+                }
+                {
+                    let mut r = self.release.0.lock().unwrap();
+                    while !*r {
+                        r = self.release.1.wait(r).unwrap();
+                    }
+                }
+                self.inner
+                    .submit_runtime(operation_id, method, input, expected_generation)
+            }
+            fn submit_engine_command(
+                &self,
+                operation_id: &str,
+                command: flclashm_api::EngineCommand,
+            ) -> Result<Receipt, crate::runtime_delegate::RuntimeDelegateError> {
+                self.inner.submit_engine_command(operation_id, command)
+            }
+        }
+
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-atomic-opid"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let runtime = Arc::new(BlockingRuntimeDelegate {
+            inner: crate::runtime_delegate::LocalRuntimeDelegate::open(
+                "inst-atomic-opid",
+                Arc::clone(&compiler) as Arc<dyn flclashm_compiler::ProfileCompiler>,
+                Arc::clone(&store) as Arc<dyn BackendStore>,
+            )
+            .unwrap(),
+            entered: (Mutex::new(false), std::sync::Condvar::new()),
+            release: (Mutex::new(false), std::sync::Condvar::new()),
+        });
+        let mut opts = ServiceOptions::new("inst-atomic-opid", host, compiler, store);
+        opts.runtime = Some(Arc::clone(&runtime) as Arc<dyn RuntimeDelegate>);
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+
+        let svc_rt = Arc::clone(&service);
+        let rt_thread = thread::spawn(move || {
+            svc_rt.handle_raw(
+                br#"{"apiVersion":1,"operationId":"shared-op-1","method":"runtime.stop","params":{}}"#,
+            )
+        });
+
+        {
+            let mut e = runtime.entered.0.lock().unwrap();
+            while !*e {
+                e = runtime.entered.1.wait(e).unwrap();
+            }
+        }
+
+        // While `runtime.stop` holds the in-flight reservation (with `ServiceState` unlocked),
+        // an application command reusing `shared-op-1` must be rejected immediately.
+        let app_raw = service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"shared-op-1","method":"profile.put","params":{"metadata":{"id":"p-collide","label":"C"},"source":"rules: ['MATCH,DIRECT']\n"}}"#,
+        );
+        let app_resp: ResponseEnvelope<Value> = serde_json::from_slice(&app_raw).unwrap();
+        assert!(
+            app_resp
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("runtime command")),
+            "expected cross-namespace rejection, got: {app_resp:?}"
+        );
+
+        {
+            let mut r = runtime.release.0.lock().unwrap();
+            *r = true;
+            runtime.release.1.notify_all();
+        }
+        let rt_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&rt_thread.join().unwrap()).unwrap();
+        assert_eq!(rt_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+        assert!(service.profile_source("p-collide").is_err());
+    }
+
+    #[test]
+    fn authoring_import_renames_exact_proxy_and_ruleset_tokens_without_prefix_corruption() {
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-rename-exact"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let store = Arc::new(InMemoryStore::new());
+        let service = BackendService::open_with_options(ServiceOptions::new(
+            "inst-rename",
+            host,
+            compiler,
+            store,
+        ))
+        .unwrap();
+
+        // Pre-seed an existing custom proxy `A` (different server, forcing rename `A -> A (1)`)
+        // and rule provider `R` (forcing rename `R -> R (1)`) while leaving `AB` and `RS` untouched.
+        let seed = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "seed-auth",
+            "method": "authoring.replace",
+            "params": {
+                "expectedRevision": 1,
+                "collections": {
+                    "customProxies": [{
+                        "id": "cp-existing",
+                        "definition": {
+                            "name": "A",
+                            "type": "socks5",
+                            "server": "10.0.0.1",
+                            "port": 1080
+                        }
+                    }],
+                    "clashProviders": [{
+                        "id": "rp-existing",
+                        "label": "R",
+                        "behavior": "domain",
+                        "format": "yaml",
+                        "contentBase64": "cGF5bG9hZDoKICAtIGV4YW1wbGUub3JnCg=="
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        let seed_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&seed)).unwrap();
+        let seed_receipt = seed_resp.result.unwrap();
+        assert_eq!(
+            seed_receipt.status,
+            ReceiptStatus::Succeeded,
+            "seed authoring.replace failed: {seed_receipt:?}"
+        );
+        let rev_after_seed = service.snapshot().unwrap().catalog.revision;
+
+        let yaml_src = concat!(
+            "proxies:\n",
+            "  - { name: A, type: socks5, server: 127.0.0.1, port: 1080 }\n",
+            "  - { name: AB, type: socks5, server: 127.0.0.2, port: 1080 }\n",
+            "proxy-groups:\n",
+            "  - { name: Main, type: select, proxies: [A, AB] }\n",
+            "rule-providers:\n",
+            "  R: { type: inline, behavior: domain, payload: [example.com] }\n",
+            "  RS: { type: inline, behavior: domain, payload: [example.net] }\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  nameserver:\n",
+            "    - https://1.1.1.1/dns-query#A\n",
+            "    - https://1.1.1.1/dns-query#A&h3=true\n",
+            "    - https://1.1.1.1/dns-query#AB\n",
+            "  nameserver-policy:\n",
+            "    'rule-set:R,RS': https://8.8.8.8/dns-query#A\n",
+            "    'rule-set:RS': https://9.9.9.9/dns-query#AB\n",
+            "rules:\n",
+            "  - MATCH,Main\n",
+        );
+        let import_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "imp-exact",
+            "method": "authoring.import",
+            "params": {
+                "source": yaml_src,
+                "profileId": "cust-rename",
+                "expectedRevision": rev_after_seed,
+                "metadata": { "id": "cust-rename", "label": "CustomRename" }
+            }
+        }))
+        .unwrap();
+        let import_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&import_req)).unwrap();
+        assert_eq!(
+            import_resp.result.as_ref().unwrap().status,
+            ReceiptStatus::Succeeded,
+            "authoring.import failed: {:?}",
+            import_resp.result
+        );
+
+        let rec = service.profile_source("cust-rename").unwrap();
+        let dns = rec
+            .metadata
+            .get("overrides")
+            .and_then(|o| o.get("dns"))
+            .unwrap();
+        let nameservers = dns.get("nameserver").and_then(Value::as_array).unwrap();
+        assert_eq!(nameservers[0], json!("https://1.1.1.1/dns-query#A(1)"));
+        assert_eq!(
+            nameservers[1],
+            json!("https://1.1.1.1/dns-query#A(1)&h3=true")
+        );
+        assert_eq!(nameservers[2], json!("https://1.1.1.1/dns-query#AB"));
+
+        let policy = dns
+            .get("nameserver-policy")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert_eq!(
+            policy.get("rule-set:R(1),RS"),
+            Some(&json!("https://8.8.8.8/dns-query#A(1)"))
+        );
+        assert_eq!(
+            policy.get("rule-set:RS"),
+            Some(&json!("https://9.9.9.9/dns-query#AB"))
+        );
+    }
+
+    #[test]
+    fn content_disposition_parses_quoted_semicolons_and_escapes() {
+        struct HeaderHttp(BTreeMap<String, String>);
+        impl crate::http::HttpClient for HeaderHttp {
+            fn get(
+                &self,
+                _request: &crate::http::HttpRequest,
+            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+                Ok(crate::http::HttpResponse {
+                    status: 200,
+                    headers: self.0.clone(),
+                    body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
+                })
+            }
+        }
+
+        let store = Arc::new(InMemoryStore::new());
+        let repo = Arc::new(
+            crate::profiles::ProfileRepository::open(store, Arc::new(|_| Ok(()))).unwrap(),
+        );
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert(
+            "content-disposition".to_owned(),
+            r#"attachment; filename="plan; \"phone\".yaml"; size=123"#.to_owned(),
+        );
+        let subs = crate::subscriptions::Subscriptions::new(
+            Arc::clone(&repo),
+            Arc::new(HeaderHttp(hdrs)),
+            Arc::new(crate::http::SystemClock),
+            "FlClashM",
+            None,
+        );
+        let mut meta = serde_json::Map::new();
+        meta.insert("id".to_owned(), json!("cd-1"));
+        meta.insert("url".to_owned(), json!("https://example.invalid/sub"));
+        let rec = subs.import(meta, false).unwrap();
+        assert_eq!(
+            rec.metadata.get("label"),
+            Some(&json!("plan; \"phone\".yaml"))
+        );
+
+        // `filename*` still takes priority over `filename` even when `filename` has a quoted `;`.
+        let mut hdrs2 = BTreeMap::new();
+        hdrs2.insert(
+            "content-disposition".to_owned(),
+            r#"attachment; filename="fallback; one.yaml"; filename*=UTF-8''plan%3B%20star.yaml"#
+                .to_owned(),
+        );
+        let subs2 = crate::subscriptions::Subscriptions::new(
+            repo,
+            Arc::new(HeaderHttp(hdrs2)),
+            Arc::new(crate::http::SystemClock),
+            "FlClashM",
+            None,
+        );
+        let mut meta2 = serde_json::Map::new();
+        meta2.insert("id".to_owned(), json!("cd-2"));
+        meta2.insert("url".to_owned(), json!("https://example.invalid/sub2"));
+        let rec2 = subs2.import(meta2, false).unwrap();
+        assert_eq!(rec2.metadata.get("label"), Some(&json!("plan; star.yaml")));
+    }
+
+    #[test]
+    fn data_reset_prunes_orphan_sources_and_blocks_post_reset_backup_restore() {
+        let dir = std::env::temp_dir().join(format!(
+            "flclashm-reset-orphans-{}-{}",
+            std::process::id(),
+            crate::store::random_hex(6).unwrap()
+        ));
+        let host = Arc::new(MockPlatformHost::new(&dir));
+        let store = Arc::new(FileStore::open(&host.paths().data_dir).unwrap());
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let service = Arc::new(
+            BackendService::open_with_options(ServiceOptions::new(
+                "inst-reset-clean",
+                Arc::clone(&host) as Arc<dyn flclashm_platform::PlatformHost>,
+                compiler,
+                store,
+            ))
+            .unwrap(),
+        );
+
+        // Create an orphan source file inside `sources/` while catalog is already empty.
+        let orphan = host
+            .paths()
+            .data_dir
+            .join("sources")
+            .join(format!("{}.yaml", "a".repeat(64)));
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::write(&orphan, "rules: ['MATCH,DIRECT']\n").unwrap();
+        assert!(orphan.exists());
+
+        let reset_resp: ResponseEnvelope<Receipt> = serde_json::from_slice(&service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"rst-orphan","method":"data.reset","params":{}}"#,
+        ))
+        .unwrap();
+        assert_eq!(reset_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+        assert!(
+            !orphan.exists(),
+            "repeated data.reset on empty catalog must prune leftover orphan source files"
+        );
+
+        // Verify concurrent `backup.restore` + `data.reset` never leaves provider files
+        // on disk after `data.reset` completes.
+        struct GatedCommitStore {
+            inner: FileStore,
+            arm: std::sync::atomic::AtomicBool,
+            entered: (Mutex<bool>, std::sync::Condvar),
+            release: (Mutex<bool>, std::sync::Condvar),
+        }
+
+        impl BackendStore for GatedCommitStore {
+            fn load_catalog(&self) -> Result<CatalogDocument, StorageError> {
+                self.inner.load_catalog()
+            }
+            fn save_catalog(&self, doc: &CatalogDocument) -> Result<(), StorageError> {
+                self.inner.save_catalog(doc)
+            }
+            fn save_catalog_cas(
+                &self,
+                doc: &CatalogDocument,
+                expected_base_revision: u64,
+            ) -> Result<(), StorageError> {
+                self.inner.save_catalog_cas(doc, expected_base_revision)
+            }
+            fn commit_catalog(
+                &self,
+                doc: &CatalogDocument,
+                expected_base_revision: u64,
+                sources: &[(String, String)],
+                prune: bool,
+            ) -> Result<(), StorageError> {
+                if self.arm.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    {
+                        let mut e = self.entered.0.lock().unwrap();
+                        *e = true;
+                        self.entered.1.notify_all();
+                    }
+                    {
+                        let mut r = self.release.0.lock().unwrap();
+                        while !*r {
+                            r = self.release.1.wait(r).unwrap();
+                        }
+                    }
+                }
+                self.inner
+                    .commit_catalog(doc, expected_base_revision, sources, prune)
+            }
+            fn read_source(&self, hash: &str) -> Result<String, StorageError> {
+                self.inner.read_source(hash)
+            }
+            fn write_source(&self, hash: &str, source: &str) -> Result<(), StorageError> {
+                self.inner.write_source(hash, source)
+            }
+            fn prune_sources(
+                &self,
+                keep_hashes: &std::collections::BTreeSet<String>,
+            ) -> Result<(), StorageError> {
+                self.inner.prune_sources(keep_hashes)
+            }
+            fn load_journal(&self) -> Result<crate::store::ApplicationJournal, StorageError> {
+                self.inner.load_journal()
+            }
+            fn save_journal(
+                &self,
+                doc: &crate::store::ApplicationJournal,
+            ) -> Result<(), StorageError> {
+                self.inner.save_journal(doc)
+            }
+            fn load_runtime(&self) -> Result<crate::store::RuntimeDocument, StorageError> {
+                self.inner.load_runtime()
+            }
+            fn save_runtime(
+                &self,
+                doc: &crate::store::RuntimeDocument,
+            ) -> Result<(), StorageError> {
+                self.inner.save_runtime(doc)
+            }
+            fn storage_dir(&self) -> Option<&std::path::Path> {
+                self.inner.storage_dir()
+            }
+        }
+
+        let dir2 = std::env::temp_dir().join(format!(
+            "flclashm-reset-race-restore-{}-{}",
+            std::process::id(),
+            crate::store::random_hex(6).unwrap()
+        ));
+        let host2 = Arc::new(MockPlatformHost::new(&dir2));
+        let gated_store = Arc::new(GatedCommitStore {
+            inner: FileStore::open(&host2.paths().data_dir).unwrap(),
+            arm: std::sync::atomic::AtomicBool::new(false),
+            entered: (Mutex::new(false), std::sync::Condvar::new()),
+            release: (Mutex::new(false), std::sync::Condvar::new()),
+        });
+        let opts2 = ServiceOptions::new(
+            "inst-reset-race-restore",
+            Arc::clone(&host2) as Arc<dyn flclashm_platform::PlatformHost>,
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::clone(&gated_store) as Arc<dyn BackendStore>,
+        );
+        let svc2 = Arc::new(BackendService::open_with_options(opts2).unwrap());
+
+        // Create a profile + provider cache file, export backup, then remove the provider file.
+        let put_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "b-put",
+            "method": "profile.put",
+            "params": {
+                "metadata": { "id": "p-bkp", "label": "Bkp" },
+                "source": "rules: ['MATCH,DIRECT']\n"
+            }
+        }))
+        .unwrap();
+        let put_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&svc2.handle_raw(&put_req)).unwrap();
+        assert_eq!(put_resp.result.unwrap().status, ReceiptStatus::Succeeded);
+
+        let provider_file = host2
+            .paths()
+            .profiles_dir
+            .join("providers")
+            .join("rule")
+            .join("cached.yaml");
+        std::fs::create_dir_all(provider_file.parent().unwrap()).unwrap();
+        std::fs::write(&provider_file, "payload:\n  - example.com\n").unwrap();
+
+        let exp_resp: ResponseEnvelope<Receipt> = serde_json::from_slice(&svc2.handle_raw(
+            br#"{"apiVersion":1,"operationId":"b-exp","method":"backup.export","params":{}}"#,
+        ))
+        .unwrap();
+        let token = exp_resp.result.unwrap().blob.unwrap().token;
+        std::fs::remove_file(&provider_file).unwrap();
+
+        // Arm commit gate so `backup.restore` pauses right before writing `profiles/providers`
+        // while holding `reset_barrier.read()`.
+        gated_store
+            .arm
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let svc2_restore = Arc::clone(&svc2);
+        let token_c = token.clone();
+        let restore_thread = thread::spawn(move || {
+            let req = serde_json::to_vec(&json!({
+                "apiVersion": 1,
+                "operationId": "b-restore-race",
+                "method": "backup.restore",
+                "params": { "token": token_c, "replace": true }
+            }))
+            .unwrap();
+            svc2_restore.handle_raw(&req)
+        });
+
+        {
+            let mut e = gated_store.entered.0.lock().unwrap();
+            while !*e {
+                e = gated_store.entered.1.wait(e).unwrap();
+            }
+        }
+
+        // Start `data.reset` concurrently; it must wait for `backup.restore` to finish writing
+        // providers and then wipe `profiles/providers`.
+        let svc2_reset = Arc::clone(&svc2);
+        let reset_thread = thread::spawn(move || {
+            svc2_reset.handle_raw(
+                br#"{"apiVersion":1,"operationId":"b-reset-race","method":"data.reset","params":{}}"#,
+            )
+        });
+        thread::sleep(Duration::from_millis(40));
+
+        // Release `backup.restore` so it finishes writing providers and drops `reset_barrier.read()`.
+        {
+            let mut r = gated_store.release.0.lock().unwrap();
+            *r = true;
+            gated_store.release.1.notify_all();
+        }
+        let _ = restore_thread.join().unwrap();
+        let reset_race_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&reset_thread.join().unwrap()).unwrap();
+        assert_eq!(
+            reset_race_resp.result.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert!(
+            !provider_file.exists(),
+            "provider file written by racing backup.restore must be removed by data.reset"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn go_html_escaped_fingerprints_match_for_app_and_engine_commands() {
+        // 1. Application receipt pre-persisted by Go with HTML-escaped `<`, `>`, `&`.
+        let params = json!({
+            "metadata": {
+                "id": "p-go-fp",
+                "label": "GoUrl",
+                "url": "https://example.invalid/sub?a=1&b=2<x>"
+            }
+        });
+        let raw_pair = serde_json::to_vec(&json!(["profile.put", params])).unwrap();
+        let go_escaped_fp = crate::store::go_json_sha256_hex(&raw_pair);
+        let unescaped_fp = crate::store::sha256_hex(&raw_pair);
+        assert_ne!(
+            go_escaped_fp, unescaped_fp,
+            "URL with `&` and `<` must produce distinct Go-escaped vs raw hashes"
+        );
+
+        let store = Arc::new(InMemoryStore::new());
+        let mut journal = crate::store::ApplicationJournal::default();
+        let mut go_receipt = Receipt::accepted("go-app-1", "profile.put");
+        go_receipt.status = ReceiptStatus::Succeeded;
+        go_receipt.fingerprint = Some(go_escaped_fp);
+        go_receipt.profile_id = Some("p-go-fp".to_owned());
+        journal.receipts.push(go_receipt);
+        store.save_journal(&journal).unwrap();
+
+        let host = Arc::new(MockPlatformHost::new("/tmp/flclashm-go-fp"));
+        let compiler = Arc::new(DefaultProfileCompiler::default());
+        let service = BackendService::open_with_options(ServiceOptions::new(
+            "inst-go-fp",
+            host,
+            compiler,
+            Arc::clone(&store) as Arc<dyn BackendStore>,
+        ))
+        .unwrap();
+
+        let replay_req = serde_json::to_vec(&json!({
+            "apiVersion": 1,
+            "operationId": "go-app-1",
+            "method": "profile.put",
+            "params": params
+        }))
+        .unwrap();
+        let replay_resp: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&service.handle_raw(&replay_req)).unwrap();
+        let replayed = replay_resp.result.expect("Go-escaped receipt must replay");
+        assert_eq!(replayed.status, ReceiptStatus::Succeeded);
+        assert_eq!(replayed.profile_id.as_deref(), Some("p-go-fp"));
+
+        // 2. Engine command receipt pre-persisted by Go with HTML-escaped `&`, `<`, `>`.
+        let cmd = flclashm_api::EngineCommand {
+            method: "provider.update".to_owned(),
+            params: Some(json!({ "url": "https://example.invalid/p?a=1&b=2<x>" })),
+        };
+        let go_engine_fp = crate::runtime_delegate::engine_command_fingerprint(&cmd);
+        let mut rt_doc = crate::store::RuntimeDocument::default();
+        let mut eng_receipt = Receipt::accepted("go-eng-1", "engine.command");
+        eng_receipt.status = ReceiptStatus::Succeeded;
+        eng_receipt.fingerprint = Some(go_engine_fp);
+        rt_doc.receipts.push(eng_receipt);
+        store.save_runtime(&rt_doc).unwrap();
+
+        let delegate = crate::runtime_delegate::LocalRuntimeDelegate::open(
+            "inst-go-fp",
+            Arc::new(DefaultProfileCompiler::default()),
+            store,
+        )
+        .unwrap();
+        let eng_replayed = delegate.submit_engine_command("go-eng-1", cmd).unwrap();
+        assert_eq!(eng_replayed.status, ReceiptStatus::Succeeded);
+    }
 }

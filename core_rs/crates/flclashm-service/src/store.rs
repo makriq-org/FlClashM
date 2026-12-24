@@ -1075,3 +1075,53 @@ pub fn load_node_service_key(directory: &Path) -> Result<[u8; 32], StorageError>
     atomic_write_private(&path, ".node-key-", &key)?;
     Ok(key)
 }
+
+/// Applies Go `encoding/json.Marshal` HTML escaping (`<`, `>`, `&`, U+2028, U+2029)
+/// to compact serialized JSON bytes so fingerprints match Go-persisted receipts.
+pub(crate) fn go_escape_json_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'<' => {
+                out.extend_from_slice(br"\u003c");
+                i += 1;
+            }
+            b'>' => {
+                out.extend_from_slice(br"\u003e");
+                i += 1;
+            }
+            b'&' => {
+                out.extend_from_slice(br"\u0026");
+                i += 1;
+            }
+            0xE2 if i + 2 < raw.len() && raw[i + 1] == 0x80 && raw[i + 2] == 0xA8 => {
+                out.extend_from_slice(br"\u2028");
+                i += 3;
+            }
+            0xE2 if i + 2 < raw.len() && raw[i + 1] == 0x80 && raw[i + 2] == 0xA9 => {
+                out.extend_from_slice(br"\u2029");
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Computes the Go-compatible SHA-256 fingerprint of serialized JSON bytes.
+pub(crate) fn go_json_sha256_hex(raw: &[u8]) -> String {
+    sha256_hex(&go_escape_json_bytes(raw))
+}
+
+/// Checks whether a stored receipt fingerprint matches either the Go-escaped or
+/// raw-JSON SHA-256 digest of `raw`.
+pub(crate) fn fingerprint_matches_go_or_raw(existing: Option<&str>, raw: &[u8]) -> bool {
+    let Some(stored) = existing else {
+        return false;
+    };
+    stored == go_json_sha256_hex(raw) || stored == sha256_hex(raw)
+}

@@ -95,11 +95,24 @@ fn decode_base64_any(s: &str) -> Option<Vec<u8>> {
     if trimmed.is_empty() {
         return None;
     }
+    let cleaned: std::borrow::Cow<'_, str> = if trimmed.contains(['\r', '\n']) {
+        std::borrow::Cow::Owned(
+            trimmed
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    if cleaned.is_empty() {
+        return None;
+    }
     STANDARD_NO_PAD
-        .decode(trimmed)
-        .or_else(|_| STANDARD.decode(trimmed))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
-        .or_else(|_| URL_SAFE.decode(trimmed))
+        .decode(cleaned.as_ref())
+        .or_else(|_| STANDARD.decode(cleaned.as_ref()))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(cleaned.as_ref()))
+        .or_else(|_| URL_SAFE.decode(cleaned.as_ref()))
         .ok()
 }
 

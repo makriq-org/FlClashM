@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use flclashm_compiler::{CompileInput, RawProfile};
+use flclashm_compiler::{CompileCapabilities, CompileInput, RawProfile, SecurityPolicy};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use crate::authoring::{
     AuthoringObject, Collections, collections_from_value, field_str, id_string, ordered,
@@ -165,7 +167,14 @@ pub fn inspect_profile_input_with_dir(
         (cfg, profile.text.clone())
     };
 
-    Ok(fill_inspection(config, &source_for_digest))
+    let mut diagnostics = Vec::new();
+    let access_control = inspect_access_control(&config, &input.capabilities, &mut diagnostics)?;
+    Ok(fill_inspection(
+        config,
+        &source_for_digest,
+        access_control,
+        diagnostics,
+    ))
 }
 
 /// Builds the full Clash config map for a `CompileInput` (used by `profile.render`).
@@ -182,7 +191,12 @@ pub fn build_profile_config_with_dir(
     Ok(inspection.config)
 }
 
-fn fill_inspection(config: Map<String, Value>, source: &str) -> ProfileInspection {
+fn fill_inspection(
+    config: Map<String, Value>,
+    source: &str,
+    access_control: Option<Map<String, Value>>,
+    diagnostics: Vec<String>,
+) -> ProfileInspection {
     let mut authentication = Map::new();
     authentication.insert("enable".to_owned(), Value::Bool(false));
     authentication.insert("username".to_owned(), Value::String(String::new()));
@@ -271,9 +285,256 @@ fn fill_inspection(config: Map<String, Value>, source: &str) -> ProfileInspectio
         base,
         outbounds,
         config,
-        access_control: None,
-        diagnostics: Vec::new(),
+        access_control,
+        diagnostics,
     }
+}
+
+struct InspectPackageSelector {
+    pattern: String,
+    include: bool,
+    scan: bool,
+    inline: bool,
+}
+
+fn parse_inspect_package_selector(
+    raw_value: &str,
+    inline: bool,
+) -> Result<InspectPackageSelector, String> {
+    let raw = raw_value.trim();
+    let (include, pattern) = if let Some(rest) = raw.strip_prefix('!') {
+        (false, rest.trim())
+    } else {
+        (true, raw)
+    };
+    if pattern.is_empty() {
+        return Err("empty Android package selector".to_owned());
+    }
+    let mut scan = false;
+    let mut expression = String::new();
+    for prefix in ["re:", "regex:", "regexp:"] {
+        if let Some(rest) = pattern.strip_prefix(prefix) {
+            scan = true;
+            expression = rest.to_owned();
+            break;
+        }
+    }
+    if !scan && pattern.contains('*') {
+        scan = true;
+        let escaped = regex::escape(pattern).replace(r"\*", ".*");
+        expression = format!("^{escaped}$");
+    }
+    if scan && Regex::new(&expression).is_err() {
+        return Err("invalid Android package regular expression".to_owned());
+    }
+    Ok(InspectPackageSelector {
+        pattern: pattern.to_owned(),
+        include,
+        scan,
+        inline,
+    })
+}
+
+fn parse_inspect_package_selectors(
+    value: Option<&Value>,
+    inline: bool,
+) -> Result<Vec<InspectPackageSelector>, String> {
+    let Some(val) = value else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Value> = if let Some(s) = val.as_str() {
+        vec![Value::String(s.to_owned())]
+    } else if let Some(arr) = val.as_array() {
+        arr.clone()
+    } else {
+        return Err("package selectors must be a list or string".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let text = match &item {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        out.push(parse_inspect_package_selector(&text, inline)?);
+    }
+    Ok(out)
+}
+
+fn is_inspect_http_url(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|u| {
+        u.host_str().is_some_and(|h| !h.is_empty()) && matches!(u.scheme(), "http" | "https")
+    })
+}
+
+fn inspect_package_urls(
+    value: Option<&Value>,
+    prefer_url: bool,
+    field: &str,
+    diagnostics: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    let Some(val) = value else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Value> = match val.as_array() {
+        Some(arr) => arr.clone(),
+        None => vec![val.clone()],
+    };
+    let mut urls = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut ignored = false;
+    for item in items {
+        let mut address = String::new();
+        let mut local = String::new();
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if is_inspect_http_url(trimmed) {
+                address = trimmed.to_owned();
+            } else if prefer_url && !trimmed.is_empty() {
+                return Err("package source must be an HTTP(S) URL".to_owned());
+            } else {
+                local = trimmed.to_owned();
+            }
+        } else if let Some(descriptor) = item.as_object() {
+            if let Some(p) = descriptor.get("path")
+                && !p.is_null()
+            {
+                local = p.as_str().map(str::trim).unwrap_or("").to_owned();
+            }
+            if let Some(u) = descriptor.get("url")
+                && !u.is_null()
+            {
+                address = u.as_str().map(str::trim).unwrap_or("").to_owned();
+            }
+            if prefer_url && address.is_empty() {
+                if is_inspect_http_url(&local) {
+                    address = std::mem::take(&mut local);
+                } else if !local.is_empty() {
+                    return Err("package source must be an HTTP(S) URL".to_owned());
+                }
+            }
+            if !address.is_empty() && !is_inspect_http_url(&address) {
+                return Err("invalid package source URL".to_owned());
+            }
+        } else {
+            return Err("package source must be a string or map".to_owned());
+        }
+        ignored |= !local.is_empty();
+        if !address.is_empty() && seen.insert(address.clone()) {
+            urls.push(address);
+        }
+    }
+    if ignored {
+        diagnostics.push(format!(
+            "Android ignored unsupported local profile path `{field}`."
+        ));
+    }
+    Ok(urls)
+}
+
+/// Computes the profile-declared Android split-tunneling `accessControl` payload
+/// matching Go `Compiler.inspectAccessControl`.
+fn inspect_access_control(
+    config: &Map<String, Value>,
+    capabilities: &CompileCapabilities,
+    diagnostics: &mut Vec<String>,
+) -> Result<Option<Map<String, Value>>, String> {
+    if capabilities.platform != "android" {
+        return Ok(None);
+    }
+    let Some(tun) = config.get("tun").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let mut groups: [Vec<InspectPackageSelector>; 2] = [Vec::new(), Vec::new()];
+    let mut has_source = false;
+    let mut need_inventory = false;
+
+    for (index, mode) in ["include", "exclude"].into_iter().enumerate() {
+        let field = format!("tun.{mode}-package");
+        let inline = parse_inspect_package_selectors(tun.get(&format!("{mode}-package")), true)?;
+        for s in &inline {
+            need_inventory |= s.scan;
+        }
+        groups[index] = inline;
+
+        let mut urls = Vec::new();
+        for kind in ["file", "url"] {
+            let raw = tun.get(&format!("{mode}-package-{kind}"));
+            need_inventory |= raw.is_some_and(|v| !v.is_null());
+            let sources =
+                inspect_package_urls(raw, kind == "url", &format!("{field}-{kind}"), diagnostics)?;
+            urls.extend(sources);
+        }
+        has_source |= !urls.is_empty();
+        if !urls.is_empty() {
+            return Err("package list store is required".to_owned());
+        }
+    }
+
+    if !groups[0].is_empty() && !groups[1].is_empty() {
+        return Err(
+            "Android profile split tunneling requires either include or exclude selectors"
+                .to_owned(),
+        );
+    }
+    if need_inventory && (has_source || !groups[0].is_empty() || !groups[1].is_empty()) {
+        return Err("installed package inventory is unavailable".to_owned());
+    }
+
+    let mut access: Option<Map<String, Value>> = None;
+    for (index, selectors) in groups.iter().enumerate() {
+        if selectors.is_empty() {
+            continue;
+        }
+        let mut resolved: Vec<String> = Vec::new();
+        let mut exists: BTreeSet<String> = BTreeSet::new();
+        for s in selectors {
+            if !s.scan && s.inline {
+                if s.include {
+                    if exists.insert(s.pattern.clone()) {
+                        resolved.push(s.pattern.clone());
+                    }
+                } else if exists.remove(&s.pattern)
+                    && let Some(pos) = resolved.iter().position(|v| v == &s.pattern)
+                {
+                    resolved.remove(pos);
+                }
+            }
+        }
+        let resolved_vals: Vec<Value> = resolved.into_iter().map(Value::String).collect();
+        let mut acc = Map::new();
+        acc.insert("enable".to_owned(), Value::Bool(true));
+        if index == 0 {
+            acc.insert(
+                "mode".to_owned(),
+                Value::String("acceptSelected".to_owned()),
+            );
+            acc.insert("acceptList".to_owned(), Value::Array(resolved_vals));
+            acc.insert("rejectList".to_owned(), Value::Array(Vec::new()));
+        } else {
+            acc.insert(
+                "mode".to_owned(),
+                Value::String("rejectSelected".to_owned()),
+            );
+            acc.insert("acceptList".to_owned(), Value::Array(Vec::new()));
+            acc.insert("rejectList".to_owned(), Value::Array(resolved_vals));
+        }
+        SecurityPolicy.enforce_self_bypass(&mut acc, capabilities);
+        access = Some(acc);
+    }
+
+    Ok(access)
 }
 
 /// Composes a custom profile from authoring declarations and referenced provider profiles.

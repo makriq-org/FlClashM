@@ -2,6 +2,7 @@
 //! string preservation) and ordered block-style YAML renderer.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 use serde_json::{Map, Number, Value};
@@ -12,15 +13,15 @@ const MAX_ALIAS_EXPANSION: usize = 2_000_000;
 const MAX_ALIAS_BYTES: usize = MAX_PROFILE_BYTES * 2;
 const MAX_YAML_DEPTH: usize = 128;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum YamlNode {
     Scalar {
         value: String,
         style: ScalarStyle,
         tag: Option<String>,
     },
-    Seq(Vec<YamlNode>),
-    Map(Vec<(YamlNode, YamlNode)>),
+    Seq(Vec<Rc<YamlNode>>),
+    Map(Vec<(Rc<YamlNode>, Rc<YamlNode>)>),
     Alias(usize),
 }
 
@@ -44,28 +45,28 @@ pub fn parse_yaml_value(text: &str) -> Result<Value, String> {
     }
 
     let mut parser = Parser::new_from_str(text);
-    let mut anchors: BTreeMap<usize, YamlNode> = BTreeMap::new();
-    let mut docs: Vec<YamlNode> = Vec::new();
+    let mut anchors: BTreeMap<usize, Rc<YamlNode>> = BTreeMap::new();
+    let mut docs: Vec<Rc<YamlNode>> = Vec::new();
 
     #[derive(Debug)]
     enum Frame {
         Doc {
-            root: Option<YamlNode>,
+            root: Option<Rc<YamlNode>>,
         },
         Seq {
-            items: Vec<YamlNode>,
+            items: Vec<Rc<YamlNode>>,
             anchor: usize,
         },
         Map {
-            entries: Vec<(YamlNode, YamlNode)>,
-            pending_key: Option<YamlNode>,
+            entries: Vec<(Rc<YamlNode>, Rc<YamlNode>)>,
+            pending_key: Option<Rc<YamlNode>>,
             anchor: usize,
         },
     }
 
     let mut stack: Vec<Frame> = Vec::new();
 
-    let push_node = |stack: &mut Vec<Frame>, node: YamlNode| -> Result<(), String> {
+    let push_node = |stack: &mut Vec<Frame>, node: Rc<YamlNode>| -> Result<(), String> {
         match stack.last_mut() {
             Some(Frame::Doc { root }) => {
                 *root = Some(node);
@@ -122,9 +123,9 @@ pub fn parse_yaml_value(text: &str) -> Result<Value, String> {
                 let Some(Frame::Seq { items, anchor }) = stack.pop() else {
                     return Err("malformed YAML sequence".to_owned());
                 };
-                let node = YamlNode::Seq(items);
+                let node = Rc::new(YamlNode::Seq(items));
                 if anchor != 0 {
-                    anchors.insert(anchor, node.clone());
+                    anchors.insert(anchor, Rc::clone(&node));
                 }
                 push_node(&mut stack, node)?;
             }
@@ -151,26 +152,26 @@ pub fn parse_yaml_value(text: &str) -> Result<Value, String> {
                 if pending_key.is_some() {
                     return Err("malformed YAML mapping".to_owned());
                 }
-                let node = YamlNode::Map(entries);
+                let node = Rc::new(YamlNode::Map(entries));
                 if anchor != 0 {
-                    anchors.insert(anchor, node.clone());
+                    anchors.insert(anchor, Rc::clone(&node));
                 }
                 push_node(&mut stack, node)?;
             }
             Event::Scalar(value, style, anchor, tag) => {
                 let tag_str = tag.map(|t| format_tag(&t));
-                let node = YamlNode::Scalar {
+                let node = Rc::new(YamlNode::Scalar {
                     value: value.into_owned(),
                     style,
                     tag: tag_str,
-                };
+                });
                 if anchor != 0 {
-                    anchors.insert(anchor, node.clone());
+                    anchors.insert(anchor, Rc::clone(&node));
                 }
                 push_node(&mut stack, node)?;
             }
             Event::Alias(anchor) => {
-                push_node(&mut stack, YamlNode::Alias(anchor))?;
+                push_node(&mut stack, Rc::new(YamlNode::Alias(anchor)))?;
             }
         }
     }
@@ -208,7 +209,7 @@ fn check_tag(tag: Option<&Tag>, expected: &str) -> Result<(), String> {
 }
 
 struct Materializer<'a> {
-    anchors: &'a BTreeMap<usize, YamlNode>,
+    anchors: &'a BTreeMap<usize, Rc<YamlNode>>,
     active_aliases: BTreeSet<usize>,
     expanded: usize,
     expanded_bytes: usize,
@@ -502,7 +503,7 @@ fn write_yaml_key(key: &str, out: &mut String) {
     if is_safe_plain_key(key) {
         out.push_str(key);
     } else {
-        write_yaml_string(key, out);
+        write_yaml_quoted_string(key, out);
     }
 }
 
@@ -525,6 +526,10 @@ fn write_yaml_string(s: &str, out: &mut String) {
         out.push_str(s);
         return;
     }
+    write_yaml_quoted_string(s, out);
+}
+
+fn write_yaml_quoted_string(s: &str, out: &mut String) {
     if let Ok(encoded) = serde_json::to_string(s) {
         out.push_str(&encoded);
     } else {

@@ -58,7 +58,7 @@ use crate::profiles::{
 use crate::runtime_delegate::{LocalRuntimeDelegate, RuntimeDelegate, record_receipt};
 use crate::store::{
     ApplicationJournal, BackendStore, MAX_CATALOG_BYTES, MAX_PROFILE_BYTES, StorageError,
-    lock_unpoisoned, random_hex, sha256_hex,
+    fingerprint_matches_go_or_raw, go_json_sha256_hex, lock_unpoisoned, random_hex, sha256_hex,
 };
 use crate::subscriptions::{
     DeviceHeadersProvider, Subscriptions, extract_string_map, provider_header, provider_special,
@@ -185,6 +185,38 @@ struct ServiceState {
     app_receipts: BTreeMap<String, Receipt>,
     app_receipt_order: VecDeque<String>,
     active_ops: BTreeMap<String, ActiveOpControl>,
+    inflight_runtime_ops: BTreeSet<String>,
+    known_runtime_ops: BTreeSet<String>,
+    known_runtime_op_order: VecDeque<String>,
+}
+
+const MAX_KNOWN_RUNTIME_OPS: usize = 256;
+
+struct RuntimeOpReservation<'a> {
+    state: &'a Mutex<ServiceState>,
+    op_id: String,
+    committed: bool,
+}
+
+impl<'a> RuntimeOpReservation<'a> {
+    fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RuntimeOpReservation<'_> {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(self.state);
+        guard.inflight_runtime_ops.remove(&self.op_id);
+        if self.committed && guard.known_runtime_ops.insert(self.op_id.clone()) {
+            guard.known_runtime_op_order.push_back(self.op_id.clone());
+            while guard.known_runtime_op_order.len() > MAX_KNOWN_RUNTIME_OPS {
+                if let Some(oldest) = guard.known_runtime_op_order.pop_front() {
+                    guard.known_runtime_ops.remove(&oldest);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -372,6 +404,9 @@ impl BackendService {
                 app_receipts,
                 app_receipt_order,
                 active_ops: BTreeMap::new(),
+                inflight_runtime_ops: BTreeSet::new(),
+                known_runtime_ops: BTreeSet::new(),
+                known_runtime_op_order: VecDeque::new(),
             }),
         })
     }
@@ -1247,25 +1282,40 @@ impl BackendService {
         }
     }
 
+    fn reserve_runtime_op(
+        &self,
+        op_id: &str,
+    ) -> Result<RuntimeOpReservation<'_>, (ErrorCode, &'static str)> {
+        let mut guard = lock_unpoisoned(&self.state);
+        if self.resetting.load(Ordering::SeqCst) {
+            return Err((ErrorCode::Failed, "data reset in progress"));
+        }
+        if guard.app_receipts.contains_key(op_id) {
+            return Err((
+                ErrorCode::Failed,
+                "operationId belongs to an application command",
+            ));
+        }
+        if !guard.inflight_runtime_ops.insert(op_id.to_owned()) {
+            return Err((ErrorCode::Failed, "operationId is already in progress"));
+        }
+        Ok(RuntimeOpReservation {
+            state: &self.state,
+            op_id: op_id.to_owned(),
+            committed: false,
+        })
+    }
+
     fn dispatch_runtime_command(
         &self,
         op_id: String,
         command: RuntimeCommandMethod,
         params: Option<Value>,
     ) -> ResponseEnvelope<Value> {
-        if self.resetting.load(Ordering::SeqCst) {
-            return rejected(op_id, ErrorCode::Failed, "data reset in progress");
-        }
-        if lock_unpoisoned(&self.state)
-            .app_receipts
-            .contains_key(&op_id)
-        {
-            return rejected(
-                op_id,
-                ErrorCode::Failed,
-                "operationId belongs to an application command",
-            );
-        }
+        let mut reservation = match self.reserve_runtime_op(&op_id) {
+            Ok(r) => r,
+            Err((code, msg)) => return rejected(op_id, code, msg),
+        };
         if let Err(err) = decode_empty_params(params) {
             return rejected(op_id, ErrorCode::Failed, err);
         }
@@ -1287,6 +1337,7 @@ impl BackendService {
         };
 
         if let Some(existing) = self.runtime.operation(&op_id) {
+            reservation.mark_committed();
             if command != RuntimeCommandMethod::Toggle
                 && existing
                     .method
@@ -1337,6 +1388,8 @@ impl BackendService {
             .submit_runtime(&op_id, command.as_str(), input, expected_gen)
         {
             Ok(receipt) => {
+                reservation.mark_committed();
+                drop(reservation);
                 self.retain_applied_settings();
                 self.publish_event();
                 ok_serialized(op_id, &receipt)
@@ -1398,22 +1451,19 @@ impl BackendService {
 
         // `engine.command` routes directly through RuntimeDelegate (matching Go `api.go`).
         if command == ApplicationCommandMethod::EngineCommand {
-            if lock_unpoisoned(&self.state)
-                .app_receipts
-                .contains_key(&op_id)
-            {
-                return rejected(
-                    op_id,
-                    ErrorCode::Failed,
-                    "operationId belongs to an application command",
-                );
-            }
+            let mut reservation = match self.reserve_runtime_op(&op_id) {
+                Ok(r) => r,
+                Err((code, msg)) => return rejected(op_id, code, msg),
+            };
             let cmd: EngineCommand = match decode_params(params) {
                 Ok(c) => c,
                 Err(err) => return rejected(op_id, ErrorCode::Failed, err),
             };
             return match self.runtime.submit_engine_command(&op_id, cmd) {
-                Ok(receipt) => ok_serialized(op_id, &receipt),
+                Ok(receipt) => {
+                    reservation.mark_committed();
+                    ok_serialized(op_id, &receipt)
+                }
                 Err(err) => rejected(op_id, err.error_code, err.message),
             };
         }
@@ -1438,10 +1488,11 @@ impl BackendService {
             }
         };
 
-        let fingerprint = match request_fingerprint(command.as_str(), &params_obj) {
-            Ok(fp) => fp,
+        let fingerprint_json = match request_fingerprint_json(command.as_str(), &params_obj) {
+            Ok(bytes) => bytes,
             Err(err) => return rejected(op_id, ErrorCode::Failed, err),
         };
+        let fingerprint = go_json_sha256_hex(&fingerprint_json);
 
         // Check idempotency / conflict under lock and persist initial `accepted` receipt
         // before publishing it in memory so a journal persistence error never strands `op_id`.
@@ -1453,9 +1504,21 @@ impl BackendService {
             {
                 return rejected(op_id, ErrorCode::Failed, "data reset in progress");
             }
+            if guard.inflight_runtime_ops.contains(&op_id)
+                || guard.known_runtime_ops.contains(&op_id)
+            {
+                return rejected(
+                    op_id,
+                    ErrorCode::Failed,
+                    "operationId belongs to a runtime command",
+                );
+            }
             if let Some(existing) = guard.app_receipts.get(&op_id) {
                 if existing.method.as_deref() != Some(command.as_str())
-                    || existing.fingerprint.as_deref() != Some(fingerprint.as_str())
+                    || !fingerprint_matches_go_or_raw(
+                        existing.fingerprint.as_deref(),
+                        &fingerprint_json,
+                    )
                 {
                     return rejected(
                         op_id,
@@ -1660,6 +1723,8 @@ impl BackendService {
                     }
                 };
                 let metadata_keys: Vec<String> = metadata.keys().cloned().collect();
+                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
+                self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
                 let record = if let Some(source) = &p.source {
                     metadata.insert(
                         "lastUpdateDate".to_owned(),
@@ -2191,6 +2256,8 @@ impl BackendService {
                     .store
                     .storage_dir()
                     .map(|_| self.host.paths().profiles_dir.as_path());
+                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
+                self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
                 restore_backup(
                     &self.profiles,
                     &self.blobs,
@@ -2353,8 +2420,11 @@ impl BackendService {
                     {
                         let mut guard = lock_unpoisoned(&self.state);
                         guard.journal.subscription_notices.clear();
+                        guard.known_runtime_ops.clear();
+                        guard.known_runtime_op_order.clear();
                         self.persist_journal_locked(&mut guard)?;
                     }
+                    self.profiles.collect_sources()?;
                     let mut r = Receipt::accepted(op_id, "data.reset");
                     r.runtime_operation_id = Some(rt_receipt.operation_id);
                     r.revision = Some(self.profiles.revision());
@@ -3934,16 +4004,12 @@ fn rename_references(
     rule_names: &BTreeMap<String, String>,
 ) -> Value {
     match value {
-        Value::String(mut s) => {
+        Value::String(s) => {
             if let Some(mapped) = mapping.get(&s) {
                 return Value::String(mapped.clone());
             }
-            for (old, new_name) in mapping {
-                s = s.replace(&format!("#{old}"), &format!("#{new_name}"));
-            }
-            for (old, new_name) in rule_names {
-                s = s.replace(&format!("rule-set:{old}"), &format!("rule-set:{new_name}"));
-            }
+            let s = replace_hash_proxy_ref(&s, mapping);
+            let s = replace_rule_set_refs(&s, rule_names);
             Value::String(s)
         }
         Value::Object(map) => {
@@ -3964,6 +4030,71 @@ fn rename_references(
         ),
         other => other,
     }
+}
+
+/// Replaces the exact proxy/group name in a DNS server fragment (`...#Name` or `...#Name&...`)
+/// in a single lookup so prefix collisions (`A` vs `AB`) and chained renames cannot occur.
+fn replace_hash_proxy_ref(s: &str, mapping: &BTreeMap<String, String>) -> String {
+    if mapping.is_empty() {
+        return s.to_owned();
+    }
+    let Some((prefix, fragment)) = s.split_once('#') else {
+        return s.to_owned();
+    };
+    if let Some(mapped) = mapping.get(fragment) {
+        return format!("{prefix}#{mapped}");
+    }
+    if let Some((name, query)) = fragment.split_once('&')
+        && let Some(mapped) = mapping.get(name)
+    {
+        return format!("{prefix}#{mapped}&{query}");
+    }
+    s.to_owned()
+}
+
+/// Replaces exact rule-set names in `rule-set:<name>` / `rule-set:<n1>,<n2>` expressions
+/// in a single pass so prefix collisions (`A` vs `AB`) and chained renames cannot occur.
+fn replace_rule_set_refs(s: &str, rule_names: &BTreeMap<String, String>) -> String {
+    if rule_names.is_empty() || !s.contains("rule-set:") {
+        return s.to_owned();
+    }
+    let map_token = |token: &str| -> String {
+        let trimmed = token.trim();
+        let leading = token.len() - token.trim_start().len();
+        let trailing = token.len() - token.trim_end().len();
+        let mapped = if let Some(inner) = trimmed.strip_prefix("rule-set:") {
+            rule_names
+                .get(inner)
+                .map(|new_name| format!("rule-set:{new_name}"))
+        } else {
+            rule_names.get(trimmed).cloned()
+        };
+        match mapped {
+            Some(new_val) => format!(
+                "{}{}{}",
+                &token[..leading],
+                new_val,
+                &token[token.len() - trailing..]
+            ),
+            None => token.to_owned(),
+        }
+    };
+    if let Some(rest) = s.strip_prefix("rule-set:") {
+        let replaced: Vec<String> = rest.split(',').map(map_token).collect();
+        return format!("rule-set:{}", replaced.join(","));
+    }
+    let replaced: Vec<String> = s
+        .split(',')
+        .map(|part| {
+            let trimmed = part.trim();
+            if trimmed.starts_with("rule-set:") {
+                map_token(part)
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect();
+    replaced.join(",")
 }
 
 fn runtime_ownership_differs(before: Option<&Value>, after: Option<&Value>) -> bool {
@@ -4022,7 +4153,7 @@ fn app_close_connections(raw: Option<&Value>) -> bool {
         .unwrap_or(false)
 }
 
-fn request_fingerprint(method: &str, params: &Value) -> Result<String, String> {
+fn request_fingerprint_json(method: &str, params: &Value) -> Result<Vec<u8>, String> {
     let Some(obj) = params.as_object() else {
         return Err("command parameters must be an object".to_owned());
     };
@@ -4030,8 +4161,7 @@ fn request_fingerprint(method: &str, params: &Value) -> Result<String, String> {
     cleaned.remove("password");
     let canonical = canonicalize_value(&Value::Object(cleaned));
     let pair = Value::Array(vec![Value::String(method.to_owned()), canonical]);
-    let encoded = serde_json::to_vec(&pair).map_err(|err| err.to_string())?;
-    Ok(sha256_hex(&encoded))
+    serde_json::to_vec(&pair).map_err(|err| err.to_string())
 }
 
 fn canonicalize_value(val: &Value) -> Value {
