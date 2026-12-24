@@ -1,14 +1,37 @@
-//! Asynchronous engine adapter boundary for FlClashM.
+//! Asynchronous engine adapter boundary and direct `concord` embedding for FlClashM.
 //!
 //! Decouples the backend coordinator from the underlying proxy engine so
 //! `concord-engine` (and test doubles) can be plugged in without any Android
 //! dependency.
+
+#[cfg(any(not(target_os = "android"), feature = "concord-native"))]
+pub mod concord;
+pub mod controller;
+pub mod diagnostics;
+pub mod udp_token_bridge;
 
 use async_trait::async_trait;
 use flclashm_api::RuntimeState;
 use flclashm_platform::TunSource;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[cfg(any(not(target_os = "android"), feature = "concord-native"))]
+pub use concord::ConcordEngineAdapter;
+pub use controller::{
+    ControllerBackend, ControllerConfig, ControllerCorsConfig, EmbeddedController,
+};
+pub use diagnostics::{
+    CONCORD_NATIVE_SERVICES, DEFAULT_PROBE_TIMEOUT, DELAY_FAILED, DELAY_TIMED_OUT, DelayResult,
+    DnsQueryResult, OUTBOUND_IP_MAX_BODY, OutboundIpResult, ProbeRequest, ProbeResult,
+    SERVICE_AVAILABLE, SERVICE_BLOCKED, SERVICE_COMING_SOON, SERVICE_DISALLOWED_ISP,
+    SERVICE_FAILED, SERVICE_ORIGINALS_ONLY, SERVICE_RESTRICTED, SERVICE_TIMEOUT,
+    SERVICE_UNAVAILABLE, SERVICE_UNSUPPORTED_REGION, ServiceCheckItem, mentions_public_ip,
+    run_http_probe,
+};
+pub use udp_token_bridge::{
+    BridgeError, DEFAULT_UDP_BRIDGE_IDLE_TIMEOUT, UdpTokenBridge, is_valid_socks5_udp_packet,
+};
 
 /// Errors returned by an [`EngineAdapter`] implementation.
 #[derive(Debug, Error)]
@@ -112,7 +135,76 @@ pub struct EngineDiagnostics {
     pub notes: Vec<String>,
 }
 
-/// Engine mechanism contract implemented by `concord-engine` in Wave 2.
+/// Rule entry returned by engine inspection and `/rules`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleInfo {
+    #[serde(rename = "type")]
+    pub rule_type: String,
+    pub payload: String,
+    pub proxy: String,
+}
+
+/// Proxy or rule provider summary returned by engine inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInfo {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub vehicle_type: String,
+    pub count: u64,
+    pub path: String,
+    pub updated_at: String,
+    pub behavior: String,
+    pub format: String,
+}
+
+/// Log severity level matching Clash/Concord log streaming semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Debug,
+    #[default]
+    Info,
+    Warning,
+    Error,
+    Silent,
+}
+
+impl LogLevel {
+    /// Parses a Clash log level string (`debug`, `info`, `warning`, `error`, `silent`).
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "debug" => Self::Debug,
+            "info" => Self::Info,
+            "warning" | "warn" => Self::Warning,
+            "error" => Self::Error,
+            "silent" => Self::Silent,
+            _ => Self::Info,
+        }
+    }
+
+    /// Returns the Clash wire representation of this log level.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Silent => "silent",
+        }
+    }
+}
+
+/// Single engine log line published over `/logs` WebSocket streams.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRecord {
+    pub level: LogLevel,
+    pub payload: String,
+}
+
+/// Engine mechanism contract implemented by [`ConcordEngineAdapter`] and test doubles.
 #[async_trait]
 pub trait EngineAdapter: Send + Sync {
     /// Installs a newly compiled configuration into the engine.

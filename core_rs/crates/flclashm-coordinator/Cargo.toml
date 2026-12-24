@@ -15,11 +15,16 @@ flclashm-api = { workspace = true }
 flclashm-compiler = { workspace = true }
 flclashm-engine = { workspace = true }
 flclashm-platform = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
+tokio-util = "0.7.20"
 tracing = { workspace = true }
 
 [dev-dependencies]
 flclashm-engine = { workspace = true, features = ["test-support"] }
 flclashm-platform = { workspace = true, features = ["test-support"] }
+tempfile = "3"

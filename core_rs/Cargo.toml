@@ -43,3 +43,16 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 allow_attributes_without_reason = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[patch.crates-io]
+cpufeatures = { path = "../third_party/concord/vendor/cpufeatures" }
+gotatun = { path = "../third_party/concord/vendor/gotatun" }
+h3 = { path = "../third_party/concord/vendor/h3" }
+h3-quinn = { path = "../third_party/concord/vendor/h3-quinn" }
+boring = { path = "../third_party/concord/vendor/boring" }
+h2 = { path = "../third_party/concord/vendor/h2" }
+tun-rs = { path = "../third_party/concord/vendor/tun-rs" }
+quinn = { path = "../third_party/concord/vendor/quinn" }
+quinn-proto = { path = "../third_party/concord/vendor/quinn-proto" }
+shadowsocks = { path = "../third_party/concord/vendor/shadowsocks" }
+rustls = { path = "../third_party/concord/vendor/rustls" }
