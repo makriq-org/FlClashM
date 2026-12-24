@@ -1,5 +1,5 @@
 .PHONY: deps generate dev install-dev dev-core dev-emu dev-emu-bg dev-reload dev-restart dev-stop \
-	test analyze analyze-app boundaries actions-pinning release-contract check go-check \
+	test analyze analyze-app boundaries actions-pinning release-contract check go-check rust-check \
 	release clean cleanLocal android_arm64 android_app \
 	android_stable android_arm64_core
 .NOTPARALLEL: check
@@ -78,6 +78,12 @@ go-check:
 	cd tool/soar_client && test -z "$$(gofmt -l .)"
 	cd tool/soar_client && go vet ./...
 	cd tool/soar_client && go test -race ./...
+
+rust-check:
+	cd core_rs && cargo-fmt --all -- --check
+	cd core_rs && cargo-clippy --locked --workspace --all-targets -- -D warnings
+	cd core_rs && cargo test --locked --workspace
+	cd core_rs && cargo check --locked --target aarch64-linux-android -p flclashm-android
 
 release: deps
 	@test -f android/app/keystore.jks || { \

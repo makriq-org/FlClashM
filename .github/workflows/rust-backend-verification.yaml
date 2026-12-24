@@ -1,0 +1,65 @@
+name: rust-backend-verification
+
+on:
+  pull_request:
+    paths:
+      - 'core_rs/**'
+      - 'third_party/concord'
+      - 'tool/build_concord.sh'
+      - 'core/backend/service/api_v1_contract.json'
+      - 'Makefile'
+      - '.github/workflows/rust-backend-verification.yaml'
+  push:
+    branches:
+      - rust
+    paths:
+      - 'core_rs/**'
+      - 'third_party/concord'
+      - 'tool/build_concord.sh'
+      - 'core/backend/service/api_v1_contract.json'
+      - 'Makefile'
+      - '.github/workflows/rust-backend-verification.yaml'
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RUST_VERSION: '1.100.0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" \
+            --profile minimal \
+            --component rustfmt,clippy \
+            --target aarch64-linux-android
+          rustup default "${RUST_VERSION}"
+          rustc --version
+          cargo --version
+          cargo-clippy --version
+          cargo-fmt --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "core_rs -> target"
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Run Rust verification suite
+        run: make rust-check

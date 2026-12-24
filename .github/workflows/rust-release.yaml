@@ -1,0 +1,167 @@
+name: rust-release
+
+on:
+  push:
+    tags:
+      - 'rust-v*'
+  workflow_dispatch:
+    inputs:
+      tag_preview:
+        description: 'Тег для пробной валидации экспериментального канала (формат rust-vMAJOR.MINOR.PATCH-preN)'
+        type: string
+        required: false
+        default: ''
+
+concurrency:
+  group: rust-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RUST_VERSION: '1.100.0'
+  RELEASE_CHANNEL: 'rust-experimental'
+
+jobs:
+  rust-release-guards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate experimental tag and branch
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG_PREVIEW: ${{ inputs.tag_preview }}
+        run: |
+          tag_to_check=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag_to_check="$REF_NAME"
+          elif [ -n "$TAG_PREVIEW" ]; then
+            tag_to_check="$TAG_PREVIEW"
+          fi
+
+          if [ -n "$tag_to_check" ]; then
+            if [[ ! "$tag_to_check" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+-pre[0-9]+$ ]]; then
+              echo "Invalid experimental Rust release tag: $tag_to_check (expected rust-vMAJOR.MINOR.PATCH-preN)." >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            git fetch --no-tags origin refs/heads/rust:refs/remotes/origin/rust
+            if ! git merge-base --is-ancestor HEAD origin/rust; then
+              echo "Experimental tag $REF_NAME must point to a commit on the rust branch." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" \
+            --profile minimal \
+            --component rustfmt,clippy \
+            --target aarch64-linux-android
+          rustup default "${RUST_VERSION}"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "core_rs -> target"
+
+      - name: Run Rust verification suite
+        run: make rust-check
+
+  prepare-experimental-channel:
+    needs: [rust-release-guards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" \
+            --profile minimal \
+            --component rustfmt,clippy \
+            --target aarch64-linux-android
+          rustup default "${RUST_VERSION}"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "core_rs -> target"
+
+      - name: Check Android release profile and prepare experimental bundle
+        id: bundle
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG_PREVIEW: ${{ inputs.tag_preview }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          cd core_rs
+          cargo check --locked --release --target aarch64-linux-android -p flclashm-android
+          cd ..
+
+          mkdir -p dist-rust
+          release_label="${REF_NAME}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$TAG_PREVIEW" ]; then
+            release_label="$TAG_PREVIEW"
+          fi
+          artifact_suffix="$(printf '%s' "$release_label" | tr '/:' '--')"
+          echo "artifact_suffix=${artifact_suffix}" >> "$GITHUB_OUTPUT"
+
+          (cd core_rs && cargo metadata --locked --format-version 1 --no-deps) > dist-rust/workspace-metadata.json
+
+          cat > dist-rust/EXPERIMENTAL_CHANNEL.md <<EOF
+          # FlClashM Experimental Rust Channel (${release_label})
+
+          > **Внимание:** это экспериментальная сборка ветки \`rust\` (канал \`${RELEASE_CHANNEL}\`).
+          > Она **не публикуется** в основной канал обновлений SourceForge и предназначена
+          > исключительно для раннего тестирования миграции бекенда на Rust/Concord.
+
+          - Канал: \`${RELEASE_CHANNEL}\`
+          - Реф / тег: \`${release_label}\`
+          - Коммит: \`${GITHUB_SHA}\`
+          - Rust toolchain: \`${RUST_VERSION}\`
+          - Публикация в SourceForge: отключена
+          EOF
+
+          cat > dist-rust/rust-channel-metadata.json <<EOF
+          {
+            "channel": "${RELEASE_CHANNEL}",
+            "experimental": true,
+            "publishToSourceForge": false,
+            "ref": "${release_label}",
+            "commit": "${GITHUB_SHA}",
+            "rustVersion": "${RUST_VERSION}"
+          }
+          EOF
+
+          cp core_rs/Cargo.lock dist-rust/Cargo.lock
+          (
+            cd dist-rust
+            sha256sum EXPERIMENTAL_CHANNEL.md rust-channel-metadata.json workspace-metadata.json Cargo.lock > SHA256SUMS.txt
+          )
+
+      - name: Upload experimental Rust channel artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flclashm-rust-experimental-${{ steps.bundle.outputs.artifact_suffix }}
+          path: dist-rust/
+          if-no-files-found: error
+          retention-days: 14
