@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -286,5 +287,69 @@ func TestRealConcordLibraryOverCgo(t *testing.T) {
 	}
 	if err := engine.StopEngine(ctx); err != nil {
 		t.Fatalf("engine.StopEngine against real libconcord.so failed: %v", err)
+	}
+}
+
+func TestCgoDriverOptionalSymbolsDoNotLeakHandlesOrFDs(t *testing.T) {
+	cc := os.Getenv("CC")
+	if cc == "" {
+		cc = "cc"
+	}
+	if _, err := exec.LookPath(cc); err != nil {
+		t.Skipf("C compiler %q not available: %v", cc, err)
+	}
+	const minimalShim = `
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+int32_t concord_start(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; return 0; }
+uint64_t concord_open_callback(bool (*d)(void *, const uint8_t *, size_t), void *c, void (*r)(void *)) {
+    (void)d; if (r) r(c); return 0;
+}
+int32_t concord_send(uint64_t s, const uint8_t *d, size_t l) { (void)s; (void)d; (void)l; return 0; }
+void concord_close(uint64_t s) { (void)s; }
+`
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "minimal.c")
+	soPath := filepath.Join(dir, "libconcord_minimal.so")
+	if err := os.WriteFile(srcPath, []byte(minimalShim), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(cc, "-shared", "-fPIC", "-O2", "-o", soPath, srcPath).CombinedOutput(); err != nil {
+		t.Fatalf("compile minimal shim: %v\n%s", err, string(out))
+	}
+
+	t.Setenv("CONCORD_LIB_PATH", soPath)
+	sharedCgoConcordDriver.unloadForTest()
+	t.Cleanup(func() { sharedCgoConcordDriver.unloadForTest() })
+
+	concordHostsMu.RLock()
+	beforeHosts := len(concordHosts)
+	concordHostsMu.RUnlock()
+
+	if err := sharedCgoConcordDriver.SetPlatformHost(&concordPlatformCallbacks{
+		Protect: func(int) bool { return true },
+	}); err != nil {
+		t.Fatalf("SetPlatformHost with optional symbol absent failed: %v", err)
+	}
+	concordHostsMu.RLock()
+	afterHosts := len(concordHosts)
+	concordHostsMu.RUnlock()
+	if afterHosts != beforeHosts {
+		t.Fatalf("concordHosts leaked entry when concord_set_platform_host is absent: before=%d after=%d", beforeHosts, afterHosts)
+	}
+
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fds[0])
+	if _, err := sharedCgoConcordDriver.AdoptFD(fds[1]); err == nil {
+		t.Fatal("expected AdoptFD to fail when concord_adopt_fd symbol is absent")
+	}
+	// fds[1] must have been closed by AdoptFD on early failure, so reading fds[0] sees EOF.
+	var buf [1]byte
+	if n, err := syscall.Read(fds[0], buf[:]); n != 0 || err != nil {
+		t.Fatalf("expected pipe write end to be closed by AdoptFD, got n=%d err=%v", n, err)
 	}
 }

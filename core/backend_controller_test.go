@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"core/backend"
 	"encoding/base64"
 	"encoding/binary"
@@ -233,4 +234,77 @@ func TestControllerWebSocketStreamsEndpoints(t *testing.T) {
 	if _, err := reader.Read(tail[:]); err == nil {
 		t.Fatal("expected hijacked WebSocket connection to close after closeBackendController")
 	}
+}
+
+func TestControllerWSRejectsUnmaskedAndOversizedControlFrames(t *testing.T) {
+	router := newEmbeddedControllerRouter(&ControllerConfig{Secret: "tok"}, nil)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	// Unmasked client ping must close the connection per RFC 6455 section 5.1.
+	conn, reader := dialTestControllerWS(t, server.URL, "/logs?token=tok")
+	_, _ = conn.Write([]byte{0x89, 0x02, 'h', 'i'})
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var closeHead [2]byte
+	if _, err := io.ReadFull(reader, closeHead[:]); err == nil && (closeHead[0]&0x0f) != 0x8 {
+		t.Fatalf("expected close frame for unmasked client frame, got opcode 0x%x", closeHead[0]&0x0f)
+	}
+	_ = conn.Close()
+
+	// Oversized masked ping (>125 bytes) must close the connection per RFC 6455 section 5.5.
+	conn2, reader2 := dialTestControllerWS(t, server.URL, "/logs?token=tok")
+	oversized := make([]byte, 2+2+4+126)
+	oversized[0] = 0x89
+	oversized[1] = 0x80 | 126
+	binary.BigEndian.PutUint16(oversized[2:4], 126)
+	_, _ = conn2.Write(oversized)
+	_ = conn2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(reader2, closeHead[:]); err == nil && (closeHead[0]&0x0f) != 0x8 {
+		t.Fatalf("expected close frame for oversized control frame, got opcode 0x%x", closeHead[0]&0x0f)
+	}
+	_ = conn2.Close()
+
+	// Concurrent closeControllerWebSockets epoch change rejects stale registration.
+	epoch := controllerWSEpoch()
+	closeControllerWebSockets()
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if registerControllerWS(&controllerWSConn{}, epoch, context.Background()) {
+		t.Fatal("expected stale epoch registration to be rejected")
+	}
+	if registerControllerWS(&controllerWSConn{}, controllerWSEpoch(), cancelledCtx) {
+		t.Fatal("expected cancelled context registration to be rejected")
+	}
+}
+
+func TestControllerProxyPathsHandleTrailingSlash(t *testing.T) {
+	restore := setTestProxies(map[string]engineProxy{
+		"Node A": &fakeEngineProxy{name: "Node A", kind: "Direct", delay: 42},
+	})
+	defer restore()
+
+	router := newEmbeddedControllerRouter(&ControllerConfig{Secret: "tok"}, nil)
+	for _, path := range []string{"/proxies/Node%20A/", "/proxies/Node%20A/delay/"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+type fakeEngineProxy struct {
+	name  string
+	kind  string
+	delay uint16
+}
+
+func (f *fakeEngineProxy) Name() string           { return f.name }
+func (f *fakeEngineProxy) Type() string           { return f.kind }
+func (f *fakeEngineProxy) Members() []engineProxy { return nil }
+func (f *fakeEngineProxy) Pick() engineProxy      { return nil }
+func (f *fakeEngineProxy) URLTest(context.Context, string, string) (uint16, error) {
+	return f.delay, nil
 }

@@ -523,6 +523,7 @@ func (e *concordEngine) Init(ctx context.Context, homeDir string, sdkInt int) er
 	}
 
 	e.mu.Lock()
+	e.closeLocked()
 	e.rpc = rpc
 	e.driver = driver
 	e.serverVersion = hello.Server.Version
@@ -902,13 +903,22 @@ func (e *concordEngine) ApplyConfig(
 			switch v := m["port"].(type) {
 			case int:
 				port = v
+			case int32:
+				port = int(v)
 			case int64:
+				port = int(v)
+			case uint16:
+				port = int(v)
+			case uint64:
 				port = int(v)
 			case float64:
 				port = int(v)
 			case json.Number:
 				n, _ := v.Int64()
 				port = int(n)
+			case string:
+				n, _ := strconv.Atoi(strings.TrimSpace(v))
+				port = n
 			}
 			bridge, bridgeErr := startUDPTokenBridge(host, port, user, pass)
 			if bridgeErr != nil {
@@ -999,13 +1009,18 @@ func (e *concordEngine) ApplyConfig(
 		return err
 	}
 	e.mu.Lock()
+	if e.rpc != rpc {
+		e.mu.Unlock()
+		closeNewBridges()
+		return errors.New("concord session changed during config.apply")
+	}
 	oldBridges := e.udpBridges
 	e.udpBridges = newBridges
+	e.internalSocksPort.Store(int32(internalPort))
 	e.mu.Unlock()
 	for _, b := range oldBridges {
 		b.Close()
 	}
-	e.internalSocksPort.Store(int32(internalPort))
 	return nil
 }
 

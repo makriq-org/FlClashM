@@ -691,7 +691,20 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 	}
 	runLock.RLock()
 	cfg := currentConfig
-	rawCfg := currentRuntimeRawConfig
+	dialerProxies := map[string]string{}
+	if proxies, ok := currentRuntimeRawConfig["proxies"].([]any); ok {
+		for _, item := range proxies {
+			p, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := p["name"].(string)
+			dialer, _ := p["dialer-proxy"].(string)
+			if name != "" && dialer != "" {
+				dialerProxies[name] = dialer
+			}
+		}
+	}
 	runLock.RUnlock()
 
 	mode := "rule"
@@ -707,7 +720,7 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 	graph := backend.RoutingGraph{
 		Mode:          mode,
 		Groups:        map[string]backend.RoutingGroup{},
-		DialerProxies: map[string]string{},
+		DialerProxies: dialerProxies,
 	}
 
 	switch mode {
@@ -725,21 +738,6 @@ func (backendInspection) RoutingGraph(ctx context.Context) (backend.RoutingGraph
 						graph.Roots = append(graph.Roots, rule.Target)
 					}
 				}
-			}
-		}
-	}
-
-	// Extract dialer-proxy links from the compiled config's proxies.
-	if proxies, ok := rawCfg["proxies"].([]any); ok {
-		for _, item := range proxies {
-			p, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			name, _ := p["name"].(string)
-			dialer, _ := p["dialer-proxy"].(string)
-			if name != "" && dialer != "" {
-				graph.DialerProxies[name] = dialer
 			}
 		}
 	}

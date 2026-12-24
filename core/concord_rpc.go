@@ -126,6 +126,12 @@ func (c *concordRPC) markClosed(cause error) {
 		entry.ch <- concordRawReply{err: cause}
 	}
 	c.pendingMu.Unlock()
+	c.subsMu.Lock()
+	c.subs = make(map[uint64]concordStreamHandler)
+	c.subsMu.Unlock()
+	c.inMu.Lock()
+	c.inQueue = nil
+	c.inMu.Unlock()
 }
 
 func (c *concordRPC) Close() {
@@ -325,8 +331,24 @@ func (c *concordRPC) callRaw(
 		return reply.result, id, reply.err
 	case <-ctx.Done():
 		c.pendingMu.Lock()
+		_, wasPending := c.pending[id]
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
+		if !wasPending {
+			// dispatchFrame or markClosed already removed id from pending and
+			// will always deliver one reply to replyCh; drain it so any
+			// subscription registered concurrently is cleanly unsubscribed.
+			reply := <-replyCh
+			if reply.err == nil && onSub != nil && len(reply.result) > 0 {
+				var subEnv struct {
+					Sub uint64 `json:"sub"`
+				}
+				if json.Unmarshal(reply.result, &subEnv) == nil && subEnv.Sub != 0 {
+					c.unsubscribe(id, subEnv.Sub)
+					return nil, 0, ctx.Err()
+				}
+			}
+		}
 		c.sendCancel(id)
 		return nil, 0, ctx.Err()
 	case <-c.done:

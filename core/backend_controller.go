@@ -24,6 +24,7 @@ import (
 var backendController struct {
 	mu            sync.Mutex
 	server        *http.Server
+	baseCancel    context.CancelFunc
 	configuration string
 }
 
@@ -57,15 +58,23 @@ func (r *controllerResponse) Write(data []byte) (int, error) {
 	return r.body.Write(data)
 }
 
-func closeBackendController() {
-	backendController.mu.Lock()
-	defer backendController.mu.Unlock()
-	closeControllerWebSockets()
+func closeBackendControllerLocked() {
 	if backendController.server != nil {
 		_ = backendController.server.Close()
 		backendController.server = nil
 		backendController.configuration = ""
 	}
+	if backendController.baseCancel != nil {
+		backendController.baseCancel()
+		backendController.baseCancel = nil
+	}
+	closeControllerWebSockets()
+}
+
+func closeBackendController() {
+	backendController.mu.Lock()
+	defer backendController.mu.Unlock()
+	closeBackendControllerLocked()
 }
 
 // Called under the engine adapter's serialized application.
@@ -80,12 +89,7 @@ func applyBackendController(ctx context.Context, controller *ControllerConfig) e
 	if backendController.configuration == key {
 		return nil
 	}
-	closeControllerWebSockets()
-	if backendController.server != nil {
-		_ = backendController.server.Close()
-		backendController.server = nil
-		backendController.configuration = ""
-	}
+	closeBackendControllerLocked()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -97,12 +101,17 @@ func applyBackendController(ctx context.Context, controller *ControllerConfig) e
 	if err != nil {
 		return err
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	router := newEmbeddedControllerRouter(controller, backendControllerGate)
 	server := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return baseCtx
+		},
 	}
 	backendController.server = server
+	backendController.baseCancel = baseCancel
 	backendController.configuration = key
 	go func() { _ = server.Serve(ln) }()
 	return nil
@@ -271,7 +280,8 @@ func serveControllerEndpoint(w http.ResponseWriter, r *http.Request, cfg *Contro
 		return
 
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/proxies/") && strings.HasSuffix(path, "/delay"):
-		encoded := strings.TrimSuffix(strings.TrimPrefix(r.URL.EscapedPath(), "/proxies/"), "/delay")
+		escaped := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+		encoded := strings.TrimSuffix(strings.TrimPrefix(escaped, "/proxies/"), "/delay")
 		name, err := url.PathUnescape(encoded)
 		if err != nil || name == "" {
 			writeControllerJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid proxy name"})
@@ -294,7 +304,8 @@ func serveControllerEndpoint(w http.ResponseWriter, r *http.Request, cfg *Contro
 		return
 
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/proxies/"):
-		name, err := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/proxies/"))
+		escaped := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+		name, err := url.PathUnescape(strings.TrimPrefix(escaped, "/proxies/"))
 		if err != nil {
 			writeControllerJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid proxy name"})
 			return
@@ -527,7 +538,8 @@ func backendControllerGate(next http.Handler) http.Handler {
 			return
 		}
 		if strings.HasPrefix(path, "/proxies/") && (r.Method == "PUT" || r.Method == "DELETE") {
-			group, decodeErr := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/proxies/"))
+			escaped := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+			group, decodeErr := url.PathUnescape(strings.TrimPrefix(escaped, "/proxies/"))
 			if decodeErr != nil {
 				http.Error(w, "invalid group", 400)
 				return

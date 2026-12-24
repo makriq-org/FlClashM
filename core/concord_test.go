@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -371,4 +372,80 @@ func TestConcordConnectionWatchResyncStaysSubscribed(t *testing.T) {
 	if got := engine.ConnectionCount(); got != 1 {
 		t.Fatalf("ConnectionCount() after resync delta = %d, want 1", got)
 	}
+}
+
+func TestConcordRPCSubscribeCancelDoesNotLeakSubscription(t *testing.T) {
+	driver := newMockConcordDriver(func(method string, _ json.RawMessage, _ *mockConcordSession) (any, error) {
+		if method == "log.watch" {
+			// Delay reply slightly so caller's context cancels right around delivery.
+			time.Sleep(25 * time.Millisecond)
+			return map[string]any{"sub": 77}, nil
+		}
+		return nil, nil
+	})
+	rpc, err := openConcordRPC(driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	_, _, err = rpc.Subscribe(ctx, "log.watch", map[string]any{}, func([]json.RawMessage, uint64, bool) {})
+	if err == nil {
+		t.Fatal("expected context deadline error")
+	}
+	time.Sleep(50 * time.Millisecond)
+	rpc.subsMu.RLock()
+	leaked := len(rpc.subs)
+	rpc.subsMu.RUnlock()
+	if leaked != 0 {
+		t.Fatalf("concordRPC leaked %d subscription(s) after cancelled Subscribe", leaked)
+	}
+}
+
+func TestRoutingGraphConcurrentWithLiveUpdateHasNoDataRace(t *testing.T) {
+	_, _ = withMockConcord(t, nil)
+	t.Cleanup(func() { handleShutdown() })
+
+	runLock.Lock()
+	previousRaw := currentRuntimeRawConfig
+	currentRuntimeRawConfig = map[string]any{
+		"mode": "rule",
+		"proxies": []any{
+			map[string]any{"name": "Exit", "dialer-proxy": "Entry"},
+		},
+	}
+	runLock.Unlock()
+	t.Cleanup(func() {
+		runLock.Lock()
+		currentRuntimeRawConfig = previousRaw
+		runLock.Unlock()
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		mode := "rule"
+		for range 50 {
+			runLock.Lock()
+			applyRuntimeUpdateToSnapshot(&UpdateParams{Mode: &mode})
+			runLock.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			graph, err := (backendInspection{}).RoutingGraph(context.Background())
+			if err != nil {
+				return
+			}
+			if graph.DialerProxies["Exit"] != "Entry" {
+				t.Errorf("unexpected dialer proxy map: %+v", graph.DialerProxies)
+				return
+			}
+		}
+	}()
+	wg.Wait()
 }

@@ -10,6 +10,7 @@ package main
 import "C"
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -70,6 +71,9 @@ func goConcordDeliver(ctx C.uintptr_t, data *C.uint8_t, length C.size_t) C.bool 
 	}
 	var payload []byte
 	if length > 0 && data != nil {
+		if uint64(length) > math.MaxInt32 {
+			return C.bool(false)
+		}
 		payload = C.GoBytes(unsafe.Pointer(data), C.int(length))
 	}
 	return C.bool(cb.deliver(payload))
@@ -125,8 +129,8 @@ func goConcordResolvePackage(ctx C.uintptr_t, uid C.int32_t, buffer *C.uint8_t, 
 	if len(pkg) == 0 {
 		return 0
 	}
-	if len(pkg) <= int(capacity) && buffer != nil {
-		dst := unsafe.Slice((*byte)(unsafe.Pointer(buffer)), int(capacity))
+	if uint64(len(pkg)) <= uint64(capacity) && buffer != nil {
+		dst := unsafe.Slice((*byte)(unsafe.Pointer(buffer)), len(pkg))
 		copy(dst, pkg)
 	}
 	return C.size_t(len(pkg))

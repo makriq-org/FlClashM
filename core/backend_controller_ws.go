@@ -43,16 +43,28 @@ type controllerWSConn struct {
 
 var controllerWSRegistry struct {
 	mu    sync.Mutex
+	epoch uint64
 	conns map[*controllerWSConn]struct{}
 }
 
-func registerControllerWS(ws *controllerWSConn) {
+func controllerWSEpoch() uint64 {
 	controllerWSRegistry.mu.Lock()
+	epoch := controllerWSRegistry.epoch
+	controllerWSRegistry.mu.Unlock()
+	return epoch
+}
+
+func registerControllerWS(ws *controllerWSConn, expectedEpoch uint64, ctx context.Context) bool {
+	controllerWSRegistry.mu.Lock()
+	defer controllerWSRegistry.mu.Unlock()
+	if controllerWSRegistry.epoch != expectedEpoch || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
 	if controllerWSRegistry.conns == nil {
 		controllerWSRegistry.conns = make(map[*controllerWSConn]struct{})
 	}
 	controllerWSRegistry.conns[ws] = struct{}{}
-	controllerWSRegistry.mu.Unlock()
+	return true
 }
 
 func unregisterControllerWS(ws *controllerWSConn) {
@@ -63,6 +75,7 @@ func unregisterControllerWS(ws *controllerWSConn) {
 
 func closeControllerWebSockets() {
 	controllerWSRegistry.mu.Lock()
+	controllerWSRegistry.epoch++
 	active := make([]*controllerWSConn, 0, len(controllerWSRegistry.conns))
 	for ws := range controllerWSRegistry.conns {
 		active = append(active, ws)
@@ -75,6 +88,10 @@ func closeControllerWebSockets() {
 }
 
 func upgradeControllerWebSocket(w http.ResponseWriter, r *http.Request) (*controllerWSConn, error) {
+	epoch := controllerWSEpoch()
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
 	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if key == "" {
 		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
@@ -113,7 +130,10 @@ func upgradeControllerWebSocket(w http.ResponseWriter, r *http.Request) (*contro
 		rw:     rw,
 		closed: make(chan struct{}),
 	}
-	registerControllerWS(ws)
+	if !registerControllerWS(ws, epoch, r.Context()) {
+		ws.Close()
+		return nil, net.ErrClosed
+	}
 	go ws.readLoop()
 	return ws, nil
 }
@@ -185,8 +205,14 @@ func (c *controllerWSConn) readLoop() {
 		if _, err := io.ReadFull(c.rw, head[:]); err != nil {
 			return
 		}
+		fin := (head[0] & 0x80) != 0
 		opcode := head[0] & 0x0f
 		masked := (head[1] & 0x80) != 0
+		if !masked {
+			// RFC 6455 section 5.1: client-to-server frames MUST be masked.
+			_ = c.writeFrame(0x8, nil)
+			return
+		}
 		payloadLen := uint64(head[1] & 0x7f)
 		switch payloadLen {
 		case 126:
@@ -203,6 +229,11 @@ func (c *controllerWSConn) readLoop() {
 			payloadLen = binary.BigEndian.Uint64(ext[:])
 		}
 		if payloadLen > 64*1024 {
+			return
+		}
+		if opcode >= 0x8 && (!fin || payloadLen > 125) {
+			// RFC 6455 section 5.5: control frames must not be fragmented and <= 125 bytes.
+			_ = c.writeFrame(0x8, nil)
 			return
 		}
 		var maskKey [4]byte
@@ -299,7 +330,10 @@ func serveControllerLogs(w http.ResponseWriter, r *http.Request) {
 				return
 			case <-ws.closeSignal():
 				return
-			case rec := <-ch:
+			case rec, ok := <-ch:
+				if !ok {
+					return
+				}
 				if rec.Level < minLevel {
 					continue
 				}
