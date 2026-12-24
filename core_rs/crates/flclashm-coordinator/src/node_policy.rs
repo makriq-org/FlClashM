@@ -1,0 +1,404 @@
+//! Node lifecycle policy, ByeDPI strategy selection cache, and demand reconciliation.
+//!
+//! Mirrors `core/backend/node_policy.go`, `node_reconcile.go`, and `node_strategy.go`.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use flclashm_api::{NodeSnapshot, RuntimeState};
+use flclashm_compiler::{TransportKind, TransportSpec};
+use serde::{Deserialize, Serialize};
+
+use crate::node_demand::{
+    GroupProbe, HEAVY_IDLE_TIMEOUT, HeavyNodeState, RoutingGraph, compute_node_demand,
+    is_demand_managed, wake_backoff,
+};
+use crate::store::PersistedNodeState;
+
+/// Cached automatic strategy selection outcome for a ByeDPI node in one network scope.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyCache {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub strategy: String,
+    #[serde(default)]
+    pub checked_at_ms: i64,
+    #[serde(default)]
+    pub last_failure_at_ms: i64,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub selection_revision: u32,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub next_index: usize,
+}
+
+/// Read-only runtime diagnostics for a single built-in external transport node.
+/// Never exposes credentials, tokens, or file contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDetails {
+    pub node_id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub display_type: String,
+    pub state: RuntimeState,
+    pub awake: bool,
+    pub always_on: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strategy: String,
+    #[serde(default)]
+    pub strategy_verified: bool,
+    #[serde(default)]
+    pub strategy_partial: bool,
+    #[serde(default)]
+    pub selection_pending: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub network_scope: String,
+    #[serde(default)]
+    pub can_reselect: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Filters node metadata so only safe display/diagnostic keys are exposed.
+pub fn safe_node_metadata(meta: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in meta {
+        if v.is_empty() {
+            continue;
+        }
+        if k == "soar-discover" || k == "depends-on-system-dns" || k.starts_with("display-") {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// Exponential backoff for ByeDPI strategy selection retries.
+pub fn strategy_retry_backoff(failures: u32, base: Duration) -> Duration {
+    const CAP: Duration = Duration::from_secs(30 * 60);
+    if failures <= 1 {
+        return base.min(CAP);
+    }
+    let mut delay = base;
+    for _ in 1..failures {
+        if delay >= CAP {
+            break;
+        }
+        delay = delay.saturating_mul(2);
+    }
+    delay.min(CAP)
+}
+
+/// Live coordinator tracking entry for one compiled external transport node.
+#[derive(Clone, Debug)]
+pub struct NodeRuntime {
+    pub spec: TransportSpec,
+    pub awake: bool,
+    pub observed: RuntimeState,
+    pub starting: bool,
+    pub wake_failures: u32,
+    pub restart_failures: u32,
+    pub retry_until_ms: Option<i64>,
+    pub idle_since_ms: Option<i64>,
+    pub pending_explicit: bool,
+    pub pending_probes: Vec<GroupProbe>,
+    pub pending_pins: BTreeMap<String, String>,
+    pub strategy: String,
+    pub auto_strategy: bool,
+    pub cache: StrategyCache,
+    pub scope: String,
+    pub selection_pending: bool,
+}
+
+impl NodeRuntime {
+    pub fn from_spec(spec: TransportSpec) -> Self {
+        let demand_managed = is_demand_managed(&spec);
+        let auto_strategy = spec.kind == TransportKind::Byedpi
+            && spec.files.values().any(|body| {
+                body.contains("\"mode\":\"auto\"") || body.contains("\"mode\": \"auto\"")
+            });
+        Self {
+            spec,
+            awake: !demand_managed,
+            observed: RuntimeState::Stopped,
+            starting: false,
+            wake_failures: 0,
+            restart_failures: 0,
+            retry_until_ms: None,
+            idle_since_ms: None,
+            pending_explicit: false,
+            pending_probes: Vec::new(),
+            pending_pins: BTreeMap::new(),
+            strategy: String::new(),
+            auto_strategy,
+            cache: StrategyCache::default(),
+            scope: String::new(),
+            selection_pending: false,
+        }
+    }
+
+    pub fn to_snapshot(&self) -> NodeSnapshot {
+        NodeSnapshot {
+            node_id: self.spec.node_id.clone(),
+            name: self.spec.name.clone(),
+            kind: Some(self.spec.kind.as_str().to_owned()),
+            state: self.observed,
+            awake: self.awake,
+            strategy_verified: self.cache.verified,
+            selection_pending: self.selection_pending,
+        }
+    }
+
+    pub fn to_details(&self) -> NodeDetails {
+        NodeDetails {
+            node_id: self.spec.node_id.clone(),
+            name: self.spec.name.clone(),
+            kind: self.spec.kind.as_str().to_owned(),
+            display_type: self.spec.kind.display_name().to_owned(),
+            state: self.observed,
+            awake: self.awake,
+            always_on: self.spec.always_on,
+            strategy: self.strategy.clone(),
+            strategy_verified: self.cache.verified,
+            strategy_partial: self.cache.partial,
+            selection_pending: self.selection_pending,
+            network_scope: self.scope.clone(),
+            can_reselect: self.auto_strategy && self.awake,
+            metadata: safe_node_metadata(&self.spec.metadata),
+        }
+    }
+}
+
+/// Reconciliation actions computed from live routing graph demand and node states.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReconcilePlan {
+    pub wake: Vec<String>,
+    pub sleep: Vec<String>,
+}
+
+/// Pure node reconciler tracking all compiled nodes for the active plan.
+#[derive(Clone, Debug, Default)]
+pub struct NodePolicyTable {
+    nodes: BTreeMap<String, NodeRuntime>,
+    order: Vec<String>,
+    selected: BTreeMap<String, String>,
+}
+
+impl NodePolicyTable {
+    /// Installs a newly prepared set of transport specs and initial proxy selections.
+    pub fn prepare(&mut self, specs: &[TransportSpec], selected: BTreeMap<String, String>) {
+        self.nodes.clear();
+        self.order.clear();
+        self.selected = selected;
+        for spec in specs {
+            if !self.nodes.contains_key(&spec.node_id) {
+                self.order.push(spec.node_id.clone());
+                self.nodes
+                    .insert(spec.node_id.clone(), NodeRuntime::from_spec(spec.clone()));
+            }
+        }
+    }
+
+    /// Updates user proxy selections (`selected-map`).
+    pub fn set_selected(&mut self, selected: BTreeMap<String, String>) {
+        self.selected = selected;
+    }
+
+    /// Resets wake failure backoff on all demand-managed heavy nodes (e.g. after network change).
+    pub fn reset_heavy_backoff(&mut self) {
+        for node in self.nodes.values_mut() {
+            if is_demand_managed(&node.spec) {
+                node.wake_failures = 0;
+                node.retry_until_ms = None;
+            }
+        }
+    }
+
+    /// Marks all nodes stopped and clears pending demand metadata.
+    pub fn mark_all_stopped(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.awake = false;
+            node.starting = false;
+            node.observed = RuntimeState::Stopped;
+            node.idle_since_ms = None;
+            node.pending_probes.clear();
+            node.pending_pins.clear();
+            node.pending_explicit = false;
+        }
+    }
+
+    /// Records a wake failure on `node_id` and schedules exponential backoff.
+    pub fn record_wake_failure(&mut self, node_id: &str, now_ms: i64) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.awake = false;
+            node.starting = false;
+            node.observed = RuntimeState::Stopped;
+            node.wake_failures = node.wake_failures.saturating_add(1);
+            let backoff_ms =
+                i64::try_from(wake_backoff(node.wake_failures).as_millis()).unwrap_or(i64::MAX);
+            node.retry_until_ms = Some(now_ms.saturating_add(backoff_ms));
+            node.pending_probes.clear();
+            node.pending_pins.clear();
+            node.pending_explicit = false;
+        }
+    }
+
+    /// Marks `node_id` as running and resets its failure counters.
+    pub fn mark_running(&mut self, node_id: &str) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.awake = true;
+            node.starting = false;
+            node.observed = RuntimeState::Running;
+            node.wake_failures = 0;
+            node.restart_failures = 0;
+            node.retry_until_ms = None;
+            node.idle_since_ms = None;
+        }
+    }
+
+    /// Marks `node_id` as degraded (process exited unexpectedly).
+    pub fn mark_degraded(&mut self, node_id: &str) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.starting = false;
+            node.observed = RuntimeState::Degraded;
+        }
+    }
+
+    /// Evaluates [`compute_node_demand`] against current heavy node states and
+    /// active connection chains, returning which heavy node IDs to wake or sleep.
+    pub fn evaluate_reconcile(
+        &mut self,
+        graph: &RoutingGraph,
+        active_chains: &[Vec<String>],
+        has_network: bool,
+        now_ms: i64,
+    ) -> ReconcilePlan {
+        let mut heavy = BTreeMap::new();
+        for id in &self.order {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if !is_demand_managed(&node.spec) {
+                continue;
+            }
+            let in_backoff = node.retry_until_ms.is_some_and(|until| now_ms < until);
+            heavy.insert(
+                node.spec.name.clone(),
+                HeavyNodeState {
+                    awake: node.awake,
+                    running: node.awake && node.observed == RuntimeState::Running,
+                    starting: node.awake && node.starting,
+                    in_backoff,
+                },
+            );
+        }
+
+        let demands = compute_node_demand(graph, &self.selected, &heavy, has_network);
+        let idle_timeout_ms = i64::try_from(HEAVY_IDLE_TIMEOUT.as_millis()).unwrap_or(600_000);
+        let mut plan = ReconcilePlan::default();
+
+        for id in &self.order {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            if !is_demand_managed(&node.spec) {
+                continue;
+            }
+            let demand = demands.get(&node.spec.name);
+            if let Some(d) = demand.filter(|d| d.needed) {
+                node.idle_since_ms = None;
+                if node.awake {
+                    if node.starting {
+                        node.pending_explicit = node.pending_explicit || d.explicit;
+                        for probe in &d.probes {
+                            if !node.pending_probes.contains(probe) {
+                                node.pending_probes.push(probe.clone());
+                            }
+                        }
+                        for (g, t) in &d.pins {
+                            node.pending_pins.insert(g.clone(), t.clone());
+                        }
+                    }
+                    continue;
+                }
+                if node.retry_until_ms.is_some_and(|until| now_ms < until) {
+                    continue;
+                }
+                if !d.explicit && !has_network {
+                    continue;
+                }
+                node.awake = true;
+                node.starting = true;
+                node.pending_explicit = d.explicit;
+                node.pending_probes = d.probes.clone();
+                node.pending_pins = d.pins.clone();
+                plan.wake.push(id.clone());
+            } else {
+                if !node.awake {
+                    continue;
+                }
+                if node.starting {
+                    node.awake = false;
+                    node.starting = false;
+                    node.observed = RuntimeState::Stopped;
+                    plan.sleep.push(id.clone());
+                    continue;
+                }
+                let in_use = active_chains
+                    .iter()
+                    .any(|chain| chain.iter().any(|hop| hop == &node.spec.name));
+                if in_use {
+                    node.idle_since_ms = None;
+                    continue;
+                }
+                match node.idle_since_ms {
+                    None => node.idle_since_ms = Some(now_ms),
+                    Some(since) if now_ms.saturating_sub(since) >= idle_timeout_ms => {
+                        node.awake = false;
+                        node.starting = false;
+                        node.observed = RuntimeState::Stopped;
+                        node.idle_since_ms = None;
+                        plan.sleep.push(id.clone());
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        plan
+    }
+
+    /// Returns snapshots for all tracked nodes in deterministic order.
+    pub fn snapshots(&self) -> Vec<NodeSnapshot> {
+        self.order
+            .iter()
+            .filter_map(|id| self.nodes.get(id).map(NodeRuntime::to_snapshot))
+            .collect()
+    }
+
+    /// Looks up read-only diagnostics for a node by proxy name.
+    pub fn inspect_by_name(&self, name: &str) -> Option<NodeDetails> {
+        self.nodes
+            .values()
+            .find(|n| n.spec.name == name)
+            .map(NodeRuntime::to_details)
+    }
+
+    /// Exports persisted node wake flags for storage commit.
+    pub fn persisted(&self) -> BTreeMap<String, PersistedNodeState> {
+        self.nodes
+            .iter()
+            .map(|(id, node)| (id.clone(), PersistedNodeState { awake: node.awake }))
+            .collect()
+    }
+}
