@@ -42,6 +42,7 @@ runs:
       run: |
         rustup toolchain install "1.100.0" \
           --profile minimal \
+          --component rustfmt \
           --target aarch64-linux-android
         rustup default "1.100.0"
 

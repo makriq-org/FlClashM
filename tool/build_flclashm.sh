@@ -215,6 +215,11 @@ fi
 export BORING_BSSL_RUST_CPPLIB="${BORING_BSSL_RUST_CPPLIB:-c++_static}"
 export AWS_LC_SYS_NO_JITTER_ENTROPY="${AWS_LC_SYS_NO_JITTER_ENTROPY:-1}"
 
+if ! command -v rustfmt >/dev/null 2>&1; then
+  echo "rustfmt not found in PATH (required by boring-sys bindgen on Android arm/x86_64; install rustup component rustfmt)" >&2
+  exit 1
+fi
+
 echo "build_flclashm: target=${target} profile=${profile} ndk=${ndk} CLANG_PATH=${CLANG_PATH} LIBCLANG_PATH=${LIBCLANG_PATH:-<system>}" >&2
 
 if [[ -z "${GO:-}" && -n "${FLCLASHM_OLCRTC_GO:-}" && -x "${FLCLASHM_OLCRTC_GO}" ]]; then

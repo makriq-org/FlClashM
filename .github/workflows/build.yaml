@@ -130,6 +130,7 @@ jobs:
         run: |
           rustup toolchain install "1.100.0" \
             --profile minimal \
+            --component rustfmt \
             --target aarch64-linux-android \
             --target armv7-linux-androideabi \
             --target x86_64-linux-android

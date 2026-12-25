@@ -265,6 +265,7 @@ jobs:
         run: |
           rustup toolchain install "${RUST_VERSION}" \
             --profile minimal \
+            --component rustfmt \
             --target "${{ matrix.rust-target }}"
           rustup default "${RUST_VERSION}"
 
@@ -341,6 +342,7 @@ jobs:
         run: |
           rustup toolchain install "${RUST_VERSION}" \
             --profile minimal \
+            --component rustfmt \
             --target x86_64-linux-android
           rustup default "${RUST_VERSION}"
 
