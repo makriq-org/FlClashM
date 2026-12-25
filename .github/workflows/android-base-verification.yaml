@@ -252,6 +252,15 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
 
+      - name: Install native build dependencies for Rust core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm \
+            clang \
+            libclang-dev \
+            perl
+
       - name: Setup Rust toolchain
         run: |
           rustup toolchain install "${RUST_VERSION}" \
@@ -318,6 +327,15 @@ jobs:
         uses: ./.github/actions/setup-android-go
         with:
           arch: amd64
+
+      - name: Install native build dependencies for Rust core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm \
+            clang \
+            libclang-dev \
+            perl
 
       - name: Setup Rust toolchain
         run: |

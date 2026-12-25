@@ -245,14 +245,21 @@ fi
 
 if [[ -n "$out_path" ]]; then
   if [[ -d "$out_path" || "$out_path" == */ ]]; then
-    mkdir -p "$out_path"
-    cp -f "$built_lib" "${out_path%/}/libflclashm.so"
-    echo "Built ${out_path%/}/libflclashm.so"
+    dest_file="${out_path%/}/libflclashm.so"
   else
-    mkdir -p "$(dirname -- "$out_path")"
-    cp -f "$built_lib" "$out_path"
-    echo "Built $out_path"
+    dest_file="$out_path"
   fi
+  dest_dir="$(dirname -- "$dest_file")"
+  mkdir -p "$dest_dir"
+  tmp_file="$(mktemp "$dest_dir/.libflclashm.so.XXXXXX")"
+  cleanup_tmp() {
+    rm -f "$tmp_file"
+  }
+  trap cleanup_tmp EXIT
+  cp -f "$built_lib" "$tmp_file"
+  mv -f "$tmp_file" "$dest_file"
+  trap - EXIT
+  echo "Built $dest_file"
 else
   echo "Built $built_lib"
 fi

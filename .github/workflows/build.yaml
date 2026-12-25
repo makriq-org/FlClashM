@@ -117,6 +117,15 @@ jobs:
         with:
           arch: all
 
+      - name: Install native build dependencies for Rust core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm \
+            clang \
+            libclang-dev \
+            perl
+
       - name: Setup Rust toolchain
         run: |
           rustup toolchain install "1.100.0" \
