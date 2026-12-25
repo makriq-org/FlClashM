@@ -3317,6 +3317,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("Proxy".to_owned(), "A".to_owned());
+        engine.commands.lock().unwrap().clear();
         let before_count = engine
             .applied_selections
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -3324,7 +3325,7 @@ mod tests {
             .submit(RuntimeCommand {
                 operation_id: "op-sel-3".to_owned(),
                 method: RuntimeCommandMethod::Apply,
-                input: Some(make_input("B", false)),
+                input: Some(make_input("B", true)),
             })
             .await
             .unwrap();
@@ -3349,8 +3350,8 @@ mod tests {
             Some("B")
         );
         assert_eq!(
-            engine.commands.lock().unwrap().last().map(String::as_str),
-            Some("connections.reset")
+            engine.commands.lock().unwrap().as_slice(),
+            &["connections.close".to_owned()]
         );
 
         handle.shutdown().await.unwrap();

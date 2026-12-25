@@ -950,6 +950,109 @@ fn complete_tls_handshake(
     Ok(())
 }
 
+fn socks5_io_slice(
+    deadline: Option<Instant>,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> io::Result<Option<Duration>> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_io_error());
+    }
+    let remaining = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "SOCKS5 negotiation timed out",
+                ));
+            }
+            Some(rem)
+        }
+        None => None,
+    };
+    if cancel.is_some() {
+        Ok(Some(
+            remaining.map_or(CANCEL_POLL_SLICE, |r| r.min(CANCEL_POLL_SLICE)),
+        ))
+    } else {
+        Ok(remaining)
+    }
+}
+
+fn socks5_write_all(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    deadline: Option<Instant>,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let slice = socks5_io_slice(deadline, cancel)?;
+        let _ = stream.set_write_timeout(slice);
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write SOCKS5 handshake",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err)
+                if cancel.is_some()
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_io_error());
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn socks5_read_exact(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Option<Instant>,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let slice = socks5_io_slice(deadline, cancel)?;
+        let _ = stream.set_read_timeout(slice);
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during SOCKS5 handshake",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err)
+                if cancel.is_some()
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_io_error());
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Dials `dest_host:dest_port` through an RFC 1928 / RFC 1929 SOCKS5 endpoint.
 fn dial_socks5_tcp(
     ep: &Socks5Endpoint,
@@ -975,20 +1078,17 @@ fn dial_socks5_tcp(
         }
         None => TcpStream::connect(ep.addr)?,
     };
-    let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-    let _ = stream.set_read_timeout(remaining);
-    let _ = stream.set_write_timeout(remaining);
 
     let has_auth = ep.username.as_deref().is_some_and(|u| !u.is_empty());
 
     // Method negotiation
     if has_auth {
-        stream.write_all(&[0x05, 0x02, 0x00, 0x02])?;
+        socks5_write_all(&mut stream, &[0x05, 0x02, 0x00, 0x02], deadline, cancel)?;
     } else {
-        stream.write_all(&[0x05, 0x01, 0x00])?;
+        socks5_write_all(&mut stream, &[0x05, 0x01, 0x00], deadline, cancel)?;
     }
     let mut method_reply = [0u8; 2];
-    stream.read_exact(&mut method_reply)?;
+    socks5_read_exact(&mut stream, &mut method_reply, deadline, cancel)?;
     if method_reply[0] != 0x05 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1012,9 +1112,9 @@ fn dial_socks5_tcp(
             auth_req.extend_from_slice(user);
             auth_req.push(pass.len() as u8);
             auth_req.extend_from_slice(pass);
-            stream.write_all(&auth_req)?;
+            socks5_write_all(&mut stream, &auth_req, deadline, cancel)?;
             let mut auth_reply = [0u8; 2];
-            stream.read_exact(&mut auth_reply)?;
+            socks5_read_exact(&mut stream, &mut auth_reply, deadline, cancel)?;
             if auth_reply[1] != 0x00 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -1057,10 +1157,10 @@ fn dial_socks5_tcp(
         req.extend_from_slice(host_bytes);
     }
     req.extend_from_slice(&dest_port.to_be_bytes());
-    stream.write_all(&req)?;
+    socks5_write_all(&mut stream, &req, deadline, cancel)?;
 
     let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr)?;
+    socks5_read_exact(&mut stream, &mut hdr, deadline, cancel)?;
     if hdr[0] != 0x05 || hdr[1] != 0x00 {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -1070,17 +1170,17 @@ fn dial_socks5_tcp(
     match hdr[3] {
         0x01 => {
             let mut rest = [0u8; 6];
-            stream.read_exact(&mut rest)?;
+            socks5_read_exact(&mut stream, &mut rest, deadline, cancel)?;
         }
         0x04 => {
             let mut rest = [0u8; 18];
-            stream.read_exact(&mut rest)?;
+            socks5_read_exact(&mut stream, &mut rest, deadline, cancel)?;
         }
         0x03 => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len)?;
+            socks5_read_exact(&mut stream, &mut len, deadline, cancel)?;
             let mut rest = vec![0u8; usize::from(len[0]) + 2];
-            stream.read_exact(&mut rest)?;
+            socks5_read_exact(&mut stream, &mut rest, deadline, cancel)?;
         }
         _ => {
             return Err(io::Error::new(

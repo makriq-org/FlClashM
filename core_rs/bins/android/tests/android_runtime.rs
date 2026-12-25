@@ -1197,13 +1197,24 @@ fn package_list_http_cancellation_background_refresh_and_broker_drop_cleanup() {
     // 2. Active HTTP package-list download must be interrupted promptly on cancellation.
     let stall_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let stall_addr = stall_ln.local_addr().unwrap();
-    let _stall_srv = std::thread::spawn(move || {
+    let server_saw_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let eof_flag = Arc::clone(&server_saw_eof);
+    let stall_srv = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = stall_ln.accept() {
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
             let mut sink = [0u8; 64];
-            while stream.read(&mut sink).unwrap_or(0) > 0 {}
+            loop {
+                match stream.read(&mut sink) {
+                    Ok(0) => {
+                        eof_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
         }
     });
 
@@ -1273,6 +1284,11 @@ fn package_list_http_cancellation_background_refresh_and_broker_drop_cleanup() {
         start.elapsed() < Duration::from_secs(2),
         "HTTP download cancellation must finish promptly, elapsed={:?}",
         start.elapsed()
+    );
+    stall_srv.join().unwrap();
+    assert!(
+        server_saw_eof.load(std::sync::atomic::Ordering::SeqCst),
+        "cancelling compile_plan must close the underlying HTTP socket cleanly (EOF, not timeout)"
     );
 
     // 3. Cached Go package-list returns immediately AND schedules background refresh updating the file.
