@@ -308,6 +308,9 @@ impl Subscriptions {
                 HttpError::Transport(_) => {
                     SubscriptionError::download_failed("subscription download failed")
                 }
+                HttpError::Cancelled => {
+                    SubscriptionError::download_failed("subscription download cancelled")
+                }
             })?;
 
         if !(200..300).contains(&response.status) {

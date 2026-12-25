@@ -18,7 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use flclashm_compiler::{
     CompileCapabilities, CompileInput, CompilerError, DefaultProfileCompiler, ProfileCompiler,
-    RawProfile, RuntimePlan, SecurityPolicy,
+    RawProfile, RuntimePlan, SecurityPolicy, md5_hex,
 };
 use flclashm_coordinator::{AsyncPlanCompiler, CancellationToken};
 use flclashm_service::{HttpClient, HttpRequest};
@@ -111,22 +111,30 @@ impl AndroidProfileCompiler {
                 self_packages: self.self_packages.clone(),
             },
         };
-        self.compile_sync(&input, 1)
+        self.compile_sync(&input, 1, None)
             .map(|_| ())
             .map_err(unwrap_compiler_error)
     }
 
     /// Validates a single compiled Clash proxy config map through `:validator`.
     pub fn validate_compiled_config(&self, config: &Value) -> Result<(), String> {
-        self.validate_through_host_sync(config)
+        self.validate_through_host_sync(config, None)
     }
 
     fn compile_sync(
         &self,
         input: &CompileInput,
         generation: u64,
+        cancel: Option<&CancellationToken>,
     ) -> Result<Arc<RuntimePlan>, CompilerError> {
-        let prepared = self.prepare_external_inputs(input)?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
+        }
+        let prepared = self.prepare_external_inputs(input, cancel)?;
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
+        }
 
         let mut compiler = DefaultProfileCompiler::new(SecurityPolicy)
             .with_home_dir(self.home_dir.to_string_lossy().into_owned())
@@ -146,11 +154,15 @@ impl AndroidProfileCompiler {
 
         let plan = compiler.compile(input, generation)?;
 
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
+        }
+
         if self.validate_via_host {
             let payload: Value = serde_json::from_str(plan.payload_json())
                 .map_err(|err| CompilerError::InvalidJson(err.to_string()))?;
             if let Some(config) = payload.get("config") {
-                self.validate_through_host_sync(config)
+                self.validate_through_host_sync(config, cancel)
                     .map_err(CompilerError::ValidationFailed)?;
             }
         }
@@ -161,8 +173,13 @@ impl AndroidProfileCompiler {
     fn prepare_external_inputs(
         &self,
         input: &CompileInput,
+        cancel: Option<&CancellationToken>,
     ) -> Result<PreparedExternalInputs, CompilerError> {
         let mut prepared = PreparedExternalInputs::default();
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
+        }
 
         let Some(profile) = &input.profile else {
             return Ok(prepared);
@@ -189,8 +206,11 @@ impl AndroidProfileCompiler {
             if !urls.is_empty() {
                 let mut map = BTreeMap::new();
                 for url in &urls {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
+                    }
                     let body = self
-                        .read_or_fetch_cached_list("package-lists", &profile.id, url)
+                        .read_or_fetch_cached_list("package-lists", &profile.id, url, cancel)
                         .map_err(CompilerError::ValidationFailed)?;
                     map.insert(format!("{}:{url}", profile.id), body.clone());
                     map.insert(url.clone(), body);
@@ -198,13 +218,17 @@ impl AndroidProfileCompiler {
                 prepared.package_lists = Some(map);
             }
             if needs_inventory {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
+                }
                 let val = self
                     .broker
-                    .call_sync(
+                    .call_sync_cancellable(
                         &self.rt,
                         "packages.list",
                         Value::Null,
                         PLATFORM_CALL_TIMEOUT,
+                        cancel.cloned(),
                     )
                     .map_err(CompilerError::ValidationFailed)?;
                 let pkgs: Vec<String> = serde_json::from_value(val).map_err(|err| {
@@ -215,7 +239,11 @@ impl AndroidProfileCompiler {
         }
 
         for (kind, url) in collect_remote_resolver_urls(&parsed) {
-            if let Ok(body) = self.read_or_fetch_cached_list("resolver-lists", &kind, &url) {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
+            }
+            if let Ok(body) = self.read_or_fetch_cached_list("resolver-lists", &kind, &url, cancel)
+            {
                 prepared
                     .remote_lists
                     .insert(format!("{kind}:{url}"), body.clone());
@@ -231,7 +259,12 @@ impl AndroidProfileCompiler {
         subdir: &str,
         scope: &str,
         address: &str,
+        cancel: Option<&CancellationToken>,
     ) -> Result<String, String> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err("cancelled".to_owned());
+        }
+
         let dir = self.profiles_dir.join(subdir);
         let key_hex = hex::encode(Sha256::digest(format!("{scope}\n{address}").as_bytes()));
         let path = dir.join(format!("{key_hex}.list"));
@@ -241,23 +274,68 @@ impl AndroidProfileCompiler {
             return Ok(cached);
         }
 
+        // Reuse existing Go package-list cache (`profiles/providers/<profile>/packages/<md5(url)>`)
+        // before attempting any network fetch so migrated profiles work offline immediately.
+        if subdir == "package-lists"
+            && let Some(cached) =
+                read_legacy_go_package_list_cache(&self.profiles_dir, scope, address)
+        {
+            return Ok(cached);
+        }
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err("cancelled".to_owned());
+        }
+
         let mut headers = BTreeMap::new();
         if !self.user_agent.is_empty() {
             headers.insert("User-Agent".to_owned(), self.user_agent.clone());
         }
-        let resp = self
-            .http_client
-            .get(&HttpRequest {
-                url: address.to_owned(),
-                headers,
-                timeout: LIST_FETCH_TIMEOUT,
-                max_body_bytes: MAX_LIST_BYTES,
-            })
-            .map_err(|err| format!("download list {address}: {err}"))?;
+        let req = HttpRequest {
+            url: address.to_owned(),
+            headers,
+            timeout: LIST_FETCH_TIMEOUT,
+            max_body_bytes: MAX_LIST_BYTES,
+        };
+        let resp = if let Some(token) = cancel {
+            let client = Arc::clone(&self.http_client);
+            let token_owned = token.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.rt.spawn(async move {
+                let fetch = tokio::task::spawn_blocking(move || client.get(&req));
+                let outcome = tokio::select! {
+                    biased;
+                    () = token_owned.cancelled() => Err("cancelled".to_owned()),
+                    joined = fetch => match joined {
+                        Ok(Ok(resp)) => Ok(resp),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(err) => Err(err.to_string()),
+                    },
+                };
+                let _ = tx.send(outcome);
+            });
+            rx.recv()
+                .unwrap_or_else(|_| Err("download worker terminated".to_owned()))
+                .map_err(|err| {
+                    if err == "cancelled" {
+                        err
+                    } else {
+                        format!("download list {address}: {err}")
+                    }
+                })?
+        } else {
+            self.http_client
+                .get(&req)
+                .map_err(|err| format!("download list {address}: {err}"))?
+        };
         if !(200..300).contains(&resp.status) {
             return Err(format!("download list {address}: HTTP {}", resp.status));
         }
         let body = String::from_utf8_lossy(&resp.body).into_owned();
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err("cancelled".to_owned());
+        }
 
         let _ = fs::create_dir_all(&dir);
         let tmp = dir.join(format!(
@@ -282,7 +360,15 @@ impl AndroidProfileCompiler {
         Ok(body)
     }
 
-    fn validate_through_host_sync(&self, config: &Value) -> Result<(), String> {
+    fn validate_through_host_sync(
+        &self,
+        config: &Value,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), String> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err("cancelled".to_owned());
+        }
+
         let root = self.home_dir.join("backend").join("validation");
         fs::create_dir_all(&root).map_err(|err| format!("create validation dir: {err}"))?;
         #[cfg(unix)]
@@ -313,11 +399,12 @@ impl AndroidProfileCompiler {
             return Err(err);
         }
 
-        let result = self.broker.call_sync(
+        let result = self.broker.call_sync_cancellable(
             &self.rt,
             "engine.validate",
             json!({ "path": path.to_string_lossy() }),
             PLATFORM_CALL_TIMEOUT,
+            cancel.cloned(),
         );
         let _ = fs::remove_file(&path);
         result.map(|_| ())
@@ -330,7 +417,7 @@ impl ProfileCompiler for AndroidProfileCompiler {
         input: &CompileInput,
         generation: u64,
     ) -> Result<Arc<RuntimePlan>, CompilerError> {
-        self.compile_sync(input, generation)
+        self.compile_sync(input, generation, None)
     }
 }
 
@@ -376,11 +463,61 @@ impl AsyncPlanCompiler for AndroidProfileCompiler {
                 rt,
                 validate_via_host,
             );
-            worker.compile_sync(&compile_input, generation)
+            worker.compile_sync(&compile_input, generation, Some(&cancel))
         })
         .await
         .map_err(|err| CompilerError::ValidationFailed(err.to_string()))?
     }
+}
+
+/// Reads an existing Go package-list cache entry (`profiles/providers/<profile>/packages/<md5(url)>`),
+/// preferring the exact profile scope (excluding synthetic `"validation"`) and falling back to any
+/// sibling profile's cached copy of the same URL (matching Go `PackageListCache.Resolve`).
+fn read_legacy_go_package_list_cache(
+    profiles_dir: &Path,
+    scope: &str,
+    address: &str,
+) -> Option<String> {
+    let md5_name = md5_hex(address.as_bytes());
+    let providers_dir = profiles_dir.join("providers");
+
+    if !scope.is_empty() && scope != "validation" {
+        let exact = providers_dir.join(scope).join("packages").join(&md5_name);
+        if let Some(body) = read_bounded_utf8_file(&exact, MAX_LIST_BYTES) {
+            return Some(body);
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(&providers_dir) {
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if dir.file_name().and_then(|n| n.to_str()) == Some("validation") {
+                continue;
+            }
+            let candidate = dir.join("packages").join(&md5_name);
+            if let Some(body) = read_bounded_utf8_file(&candidate, MAX_LIST_BYTES) {
+                return Some(body);
+            }
+        }
+    }
+    None
+}
+
+fn read_bounded_utf8_file(path: &Path, limit: usize) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    if raw.len() > limit {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// Strips the generic `"profile validation failed: "` wrapper so raw YAML/engine

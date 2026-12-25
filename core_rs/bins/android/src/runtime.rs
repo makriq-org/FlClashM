@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Write as _;
 use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -37,9 +38,9 @@ use flclashm_platform::{
     ProcessProtocol, ProcessQuery,
 };
 use flclashm_service::{
-    BackendService, FileStore, HttpClient, HttpRequest, RuntimeDelegate, RuntimeDelegateError,
-    RustlsHttpClient, ServiceOptions, SubscriptionNotice, SubscriptionNotifier,
-    load_node_service_key,
+    BackendService, FileStore, HttpClient, HttpRouteDecision, RuntimeDelegate,
+    RuntimeDelegateError, RustlsHttpClient, ServiceOptions, Socks5Endpoint, StreamingHttpRequest,
+    SubscriptionNotice, SubscriptionNotifier, load_node_service_key,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -624,11 +625,13 @@ struct OuterAction {
 }
 
 struct OpenBackend {
+    sdk: i32,
     host: Arc<AndroidPlatformHost>,
     engine: Arc<ConcordEngineAdapter>,
     coordinator: RuntimeCoordinatorHandle,
     service: Arc<BackendService>,
     compiler: Arc<AndroidProfileCompiler>,
+    tunnel_http_client: RustlsHttpClient,
     log_task: tokio::task::JoinHandle<()>,
 }
 
@@ -839,10 +842,15 @@ impl AndroidBackendRuntime {
             "includePackage": include_package,
             "excludePackage": exclude_package,
         });
-        if let Some(iso) = core_state.get("app-isolation").filter(|v| v.is_object())
-            && let Some(obj) = options.as_object_mut()
-        {
-            obj.insert("appIsolation".to_owned(), iso.clone());
+        if let Some(obj) = options.as_object_mut() {
+            obj.insert(
+                "appIsolation".to_owned(),
+                build_app_isolation_options(
+                    core_state.get("app-isolation"),
+                    backend.sdk,
+                    backend.engine.is_tun_active(),
+                ),
+            );
         }
         options.to_string()
     }
@@ -1289,10 +1297,12 @@ impl AndroidBackendRuntime {
         if !valid_backend_host(&options.home, &options.package) {
             return Err("invalid backend host".to_owned());
         }
+        let mut extra_der_certs = Vec::with_capacity(options.certificates.len());
         for cert_b64 in &options.certificates {
-            if BASE64_STANDARD.decode(cert_b64).is_err() {
-                return Err("invalid host certificate".to_owned());
-            }
+            let der = BASE64_STANDARD
+                .decode(cert_b64)
+                .map_err(|_| "invalid host certificate".to_owned())?;
+            extra_der_certs.push(der);
         }
 
         let home = PathBuf::from(&options.home);
@@ -1315,7 +1325,40 @@ impl AndroidBackendRuntime {
         let host_dyn: Arc<dyn PlatformHost> = host.clone();
 
         let engine = ConcordEngineAdapter::new_arc(Arc::clone(&host_dyn), options.sdk);
-        let http_client: Arc<dyn HttpClient> = Arc::new(RustlsHttpClient::new());
+        let base_http = RustlsHttpClient::with_extra_root_certs(extra_der_certs);
+
+        let engine_for_sub_http = Arc::clone(&engine);
+        let subscription_http = base_http.with_same_tls_and_route(Some(Arc::new(move || {
+            if !engine_for_sub_http.is_tun_active() {
+                return HttpRouteDecision::Direct;
+            }
+            match engine_for_sub_http.tunnel_socks_endpoint() {
+                Some(ep) => HttpRouteDecision::Socks5(Socks5Endpoint {
+                    addr: ep.addr,
+                    username: ep.username,
+                    password: ep.password,
+                }),
+                None => HttpRouteDecision::Unavailable(
+                    "concord loopback tunnel listener is not available".to_owned(),
+                ),
+            }
+        })));
+        let http_client: Arc<dyn HttpClient> = Arc::new(subscription_http);
+
+        let engine_for_tunnel_http = Arc::clone(&engine);
+        let tunnel_http_client =
+            base_http.with_same_tls_and_route(Some(Arc::new(move || match engine_for_tunnel_http
+                .tunnel_socks_endpoint()
+            {
+                Some(ep) => HttpRouteDecision::Socks5(Socks5Endpoint {
+                    addr: ep.addr,
+                    username: ep.username,
+                    password: ep.password,
+                }),
+                None => HttpRouteDecision::Unavailable(
+                    "concord loopback tunnel listener is not available".to_owned(),
+                ),
+            })));
 
         let port_offset = backend_node_port_offset(&options.package);
         let compiler = Arc::new(AndroidProfileCompiler::new(
@@ -1448,6 +1491,9 @@ impl AndroidBackendRuntime {
         {
             svc_opts.legacy_settings = Some(bytes);
         }
+        svc_opts.legacy_running = options.legacy_running;
+        svc_opts.legacy_time_zone = options.time_zone.clone();
+        svc_opts.legacy_utc_offset = options.utc_offset;
 
         let compiler_for_validate = Arc::clone(&compiler);
         svc_opts.validate_source = Some(Arc::new(move |src: &str| {
@@ -1557,27 +1603,6 @@ impl AndroidBackendRuntime {
                 .map_err(|err| format!("open backend service: {err}"))?,
         );
 
-        // Persist legacy timezone / legacyRunning metadata in journal on first open.
-        if (!options.time_zone.is_empty() || options.legacy_running)
-            && let Ok(mut journal) =
-                flclashm_service::BackendStore::load_journal(service_store.as_ref())
-        {
-            let mut changed = false;
-            if journal.legacy_time_zone.is_empty() && !options.time_zone.is_empty() {
-                journal.legacy_time_zone = options.time_zone.clone();
-                journal.legacy_utc_offset = options.utc_offset;
-                changed = true;
-            }
-            if options.legacy_running && !journal.bootstrap_complete && !journal.legacy_resume {
-                journal.legacy_resume = true;
-                changed = true;
-            }
-            if changed {
-                let _ =
-                    flclashm_service::BackendStore::save_journal(service_store.as_ref(), &journal);
-            }
-        }
-
         // Forward live Concord logs when UI has enabled `startLog`.
         let mut log_rx = engine.subscribe_logs();
         let log_streaming = Arc::clone(&self.log_streaming);
@@ -1603,11 +1628,13 @@ impl AndroidBackendRuntime {
         });
 
         let open_backend = Arc::new(OpenBackend {
+            sdk: options.sdk,
             host,
             engine,
             coordinator,
             service,
             compiler,
+            tunnel_http_client,
             log_task,
         });
 
@@ -2182,7 +2209,11 @@ impl AndroidBackendRuntime {
             #[serde(default)]
             url: String,
             #[serde(default)]
+            method: String,
+            #[serde(default)]
             headers: BTreeMap<String, String>,
+            #[serde(default)]
+            body: String,
             #[serde(default)]
             timeout_millis: i64,
             #[serde(default)]
@@ -2201,6 +2232,9 @@ impl AndroidBackendRuntime {
         if params.url.trim().is_empty() {
             return Ok(json!({ "error": "tunnel HTTP request URL is empty" }));
         }
+        let Some(backend) = self.current_backend() else {
+            return Ok(json!({ "error": "concord loopback tunnel listener is not available" }));
+        };
 
         let timeout_ms = if params.timeout_millis <= 0 {
             DEFAULT_TUNNEL_HTTP_TIMEOUT_MS
@@ -2214,35 +2248,110 @@ impl AndroidBackendRuntime {
         };
 
         let cancel = CancellationToken::new();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         if !params.request_id.is_empty() {
             self.tunnel_cancels
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(params.request_id.clone(), cancel.clone());
         }
+        let cancel_watcher = {
+            let token = cancel.clone();
+            let flag = Arc::clone(&cancel_flag);
+            self.rt.spawn(async move {
+                token.cancelled().await;
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
 
+        let client = backend.tunnel_http_client.clone();
+        let method = if params.method.trim().is_empty() {
+            "GET".to_owned()
+        } else {
+            params.method.clone()
+        };
         let url = params.url.clone();
         let headers = params.headers.clone();
+        let body = params.body.into_bytes();
         let target_path = params.target_path.clone();
         let req_id = params.request_id.clone();
 
-        let outcome = tokio::select! {
-            () = cancel.cancelled() => Err("request cancelled".to_owned()),
-            res = tokio::task::spawn_blocking(move || {
-                let client = RustlsHttpClient::new();
-                client.get(&HttpRequest {
-                    url: url.clone(),
+        struct TunnelHttpOutcome {
+            status: u16,
+            headers: BTreeMap<String, Vec<String>>,
+            final_url: String,
+            body: Vec<u8>,
+            written_len: u64,
+        }
+
+        let cancel_flag_blocking = Arc::clone(&cancel_flag);
+        let outcome: Result<TunnelHttpOutcome, String> = tokio::select! {
+            () = cancel.cancelled() => {
+                cancel_flag.store(true, Ordering::SeqCst);
+                Err("request cancelled".to_owned())
+            }
+            res = tokio::task::spawn_blocking(move || -> Result<TunnelHttpOutcome, String> {
+                let req = StreamingHttpRequest {
+                    method,
+                    url,
                     headers,
+                    body,
                     timeout: Duration::from_millis(timeout_ms),
-                    max_body_bytes: max_len,
-                })
+                    max_redirects: 5,
+                    max_response_bytes: max_len as u64,
+                    cancel: Some(cancel_flag_blocking),
+                };
+                if !target_path.is_empty() {
+                    let mut file = fs::File::create(&target_path)
+                        .map_err(|err| format!("create response file: {err}"))?;
+                    let stream_res = client.execute_streaming(&req, |chunk| {
+                        file.write_all(chunk)
+                            .map_err(|err| format!("write response file: {err}"))
+                    });
+                    let flush_res = file
+                        .flush()
+                        .map_err(|err| format!("flush response file: {err}"));
+                    drop(file);
+                    match (stream_res, flush_res) {
+                        (Ok(meta), Ok(())) => Ok(TunnelHttpOutcome {
+                            status: meta.status,
+                            headers: meta.headers,
+                            final_url: meta.final_url,
+                            body: Vec::new(),
+                            written_len: meta.written_len,
+                        }),
+                        (Err(err), _) => {
+                            let _ = fs::remove_file(&target_path);
+                            Err(err.to_string())
+                        }
+                        (Ok(_), Err(err)) => {
+                            let _ = fs::remove_file(&target_path);
+                            Err(err)
+                        }
+                    }
+                } else {
+                    let mut mem_body = Vec::new();
+                    let meta = client
+                        .execute_streaming(&req, |chunk| {
+                            mem_body.extend_from_slice(chunk);
+                            Ok(())
+                        })
+                        .map_err(|err| err.to_string())?;
+                    Ok(TunnelHttpOutcome {
+                        status: meta.status,
+                        headers: meta.headers,
+                        final_url: meta.final_url,
+                        body: mem_body,
+                        written_len: 0,
+                    })
+                }
             }) => match res {
-                Ok(Ok(resp)) => Ok(resp),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok(inner) => inner,
                 Err(err) => Err(err.to_string()),
             }
         };
 
+        cancel_watcher.abort();
         if !req_id.is_empty() {
             self.tunnel_cancels
                 .lock()
@@ -2254,26 +2363,26 @@ impl AndroidBackendRuntime {
             Err(err) => Ok(json!({ "error": err })),
             Ok(resp) => {
                 let mut hdr_map = Map::new();
-                for (k, v) in resp.headers {
-                    hdr_map.insert(k, Value::Array(vec![Value::String(v)]));
+                for (k, vals) in resp.headers {
+                    hdr_map.insert(
+                        k,
+                        Value::Array(vals.into_iter().map(Value::String).collect()),
+                    );
                 }
-                if !target_path.is_empty() {
-                    if let Err(err) = fs::write(&target_path, &resp.body) {
-                        return Ok(json!({ "error": format!("write response file: {err}") }));
-                    }
+                if !params.target_path.is_empty() {
                     Ok(json!({
                         "status-code": resp.status,
                         "headers": Value::Object(hdr_map),
                         "body": "",
-                        "final-url": params.url,
-                        "written-len": resp.body.len() as i64,
+                        "final-url": resp.final_url,
+                        "written-len": resp.written_len as i64,
                     }))
                 } else {
                     Ok(json!({
                         "status-code": resp.status,
                         "headers": Value::Object(hdr_map),
                         "body": BASE64_STANDARD.encode(&resp.body),
-                        "final-url": params.url,
+                        "final-url": resp.final_url,
                         "written-len": 0,
                     }))
                 }
@@ -2294,6 +2403,91 @@ impl AndroidBackendRuntime {
 
 fn concord_version_string() -> &'static str {
     flclashm_engine::concord::concord_version()
+}
+
+/// Computes the factual `appIsolation` status payload for `getAndroidVpnOptions`,
+/// matching Go `core/isolation_runtime.go` + `core/lib_android.go`.
+pub fn build_app_isolation_options(compiled: Option<&Value>, sdk: i32, tun_active: bool) -> Value {
+    let raw_mode = compiled
+        .and_then(|v| v.get("mode"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mode = match raw_mode.as_str() {
+        "off" => "off",
+        "balanced" => "balanced",
+        "strict" => "strict",
+        _ => "balanced",
+    };
+    let source = compiled
+        .and_then(|v| v.get("source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let profile_id = compiled
+        .and_then(|v| v.get("profileId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_app_rules = compiled
+        .and_then(|v| v.get("hasAppRules"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let capability = if sdk <= 0 {
+        "none"
+    } else if sdk < 29 {
+        "procfs"
+    } else {
+        "android"
+    };
+
+    let (status, detail) = if !tun_active {
+        if mode == "off" {
+            ("off", "")
+        } else if capability == "none" {
+            ("unavailable", "connection owner lookup is unavailable")
+        } else {
+            ("inactive", "")
+        }
+    } else if mode == "off" {
+        ("off", "")
+    } else if capability == "none" {
+        ("unavailable", "connection owner lookup is unavailable")
+    } else if capability == "procfs" {
+        (
+            "limited",
+            "owner lookup uses /proc/net on this Android version",
+        )
+    } else {
+        // Concord currently exposes process-owner lookup callbacks for routing
+        // rules, while per-flow Android app-isolation enforcement hooks are
+        // pending in the Concord host policy API. Report unavailable with an
+        // actionable detail rather than claiming enforcement is applied.
+        (
+            "unavailable",
+            "app isolation enforcement is pending Concord host policy hook",
+        )
+    };
+
+    let mut map = Map::new();
+    if !profile_id.is_empty() {
+        map.insert("profileId".to_owned(), Value::String(profile_id.to_owned()));
+    }
+    map.insert("mode".to_owned(), Value::String(mode.to_owned()));
+    map.insert("source".to_owned(), Value::String(source.to_owned()));
+    if has_app_rules {
+        map.insert("hasAppRules".to_owned(), Value::Bool(true));
+    }
+    map.insert("status".to_owned(), Value::String(status.to_owned()));
+    if !detail.is_empty() {
+        map.insert("detail".to_owned(), Value::String(detail.to_owned()));
+    }
+    map.insert(
+        "capability".to_owned(),
+        Value::String(capability.to_owned()),
+    );
+    Value::Object(map)
 }
 
 fn json_port(value: Option<&Value>) -> u16 {

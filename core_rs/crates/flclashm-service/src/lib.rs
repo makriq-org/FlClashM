@@ -25,8 +25,9 @@ pub use backup::{
     encrypt_backup_archive, is_safe_archive_name, is_valid_blob_token, list_zip_entries,
 };
 pub use http::{
-    Clock, FixedClock, HttpClient, HttpError, HttpRequest, HttpResponse, RustlsHttpClient,
-    SystemClock,
+    Clock, FixedClock, HttpClient, HttpError, HttpRequest, HttpResponse, HttpRouteDecision,
+    HttpRouteResolver, RustlsHttpClient, Socks5Endpoint, StreamingHttpRequest,
+    StreamingHttpResponse, SystemClock,
 };
 pub use inspect::{InspectPackageDeps, ProfileInspection};
 pub use link_session::{DEFAULT_LINK_SESSION_TTL, LinkSessionConfig, LinkSessionManager};
@@ -3081,5 +3082,379 @@ rules:
         .unwrap();
         let eng_replayed = delegate.submit_engine_command("go-eng-1", cmd).unwrap();
         assert_eq!(eng_replayed.status, ReceiptStatus::Succeeded);
+    }
+
+    #[test]
+    fn rustls_http_client_streams_redirects_enforces_limit_route_and_cancel() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::http::{HttpError, HttpRouteDecision, RustlsHttpClient, StreamingHttpRequest};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /redirect ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.starts_with("GET /final ") {
+                    let body = b"hello-streamed-body";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Test: a\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let body = vec![b'z'; 1024];
+                    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let chunk = format!("{:x}\r\n", body.len());
+                    let _ = stream.write_all(chunk.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.write_all(b"\r\n0\r\n\r\n");
+                }
+            }
+        });
+
+        // Malformed extra DER certs must be ignored gracefully while keeping valid roots.
+        let client = RustlsHttpClient::with_extra_root_certs(vec![vec![0x01, 0x02, 0x03]]);
+
+        // 1. Follow 302 redirect and stream chunks.
+        let mut received = Vec::new();
+        let meta = client
+            .execute_streaming(
+                &StreamingHttpRequest {
+                    method: "GET".to_owned(),
+                    url: format!("http://{addr}/redirect"),
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    max_redirects: 5,
+                    max_response_bytes: 1024,
+                    cancel: None,
+                },
+                |chunk| {
+                    received.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .expect("redirected streaming request");
+        assert_eq!(meta.status, 200);
+        assert_eq!(meta.final_url, format!("http://{addr}/final"));
+        assert_eq!(received, b"hello-streamed-body");
+        assert_eq!(meta.written_len, received.len() as u64);
+
+        // 2. Chunked overflow must fail with BodyTooLarge.
+        let overflow = client.execute_streaming(
+            &StreamingHttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/large"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                timeout: Duration::from_secs(5),
+                max_redirects: 5,
+                max_response_bytes: 128,
+                cancel: None,
+            },
+            |_chunk| Ok(()),
+        );
+        assert!(
+            matches!(overflow, Err(HttpError::BodyTooLarge)),
+            "expected BodyTooLarge, got: {overflow:?}"
+        );
+
+        // 3. Pre-cancelled flag must abort immediately with HttpError::Cancelled.
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancelled = client.execute_streaming(
+            &StreamingHttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/final"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                timeout: Duration::from_secs(5),
+                max_redirects: 5,
+                max_response_bytes: 1024,
+                cancel: Some(cancel_flag),
+            },
+            |_chunk| Ok(()),
+        );
+        assert!(matches!(cancelled, Err(HttpError::Cancelled)));
+
+        // 4. Route resolver returning Unavailable must fail cleanly without dialing direct.
+        let blocked = client.with_same_tls_and_route(Some(Arc::new(|| {
+            HttpRouteDecision::Unavailable("tunnel down".to_owned())
+        })));
+        let route_err = blocked.execute_streaming(
+            &StreamingHttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/final"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                timeout: Duration::from_secs(5),
+                max_redirects: 5,
+                max_response_bytes: 1024,
+                cancel: None,
+            },
+            |_chunk| Ok(()),
+        );
+        assert!(
+            matches!(route_err, Err(HttpError::Transport(ref msg)) if msg.contains("tunnel down")),
+            "expected unavailable transport error, got: {route_err:?}"
+        );
+
+        drop(server);
+    }
+
+    struct RecordingRuntimeDelegate {
+        submitted: Mutex<Vec<(String, Option<CompileInput>)>>,
+    }
+
+    impl RecordingRuntimeDelegate {
+        fn new() -> Self {
+            Self {
+                submitted: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RuntimeDelegate for RecordingRuntimeDelegate {
+        fn snapshot(&self) -> RuntimeSnapshot {
+            RuntimeSnapshot {
+                instance_id: "inst-rec".to_owned(),
+                api_version: API_VERSION,
+                seq: 0,
+                nodes: Vec::new(),
+                nodes_generation: 0,
+                generation: 0,
+                applied_generation: 0,
+                desired_running: false,
+                applied_running: false,
+                suspended: false,
+                network_ssid: None,
+                network_transport: None,
+                observed: RuntimeObservation {
+                    state: RuntimeState::Stopped,
+                    message: None,
+                    reason: None,
+                },
+                operation_id: None,
+                started_at: None,
+            }
+        }
+
+        fn applied(&self) -> Option<(Arc<RuntimePlan>, Value)> {
+            None
+        }
+
+        fn runtime_inputs(&self) -> (Option<Value>, Option<Value>) {
+            (None, None)
+        }
+
+        fn operation(&self, _operation_id: &str) -> Option<Receipt> {
+            None
+        }
+
+        fn cancel(&self, _op_id: &str) -> bool {
+            false
+        }
+
+        fn submit_runtime(
+            &self,
+            op_id: &str,
+            method: &str,
+            input: Option<CompileInput>,
+            _expected_generation: Option<u64>,
+        ) -> Result<Receipt, RuntimeDelegateError> {
+            self.submitted
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), input));
+            Ok(Receipt::accepted(op_id, method))
+        }
+
+        fn submit_engine_command(
+            &self,
+            op_id: &str,
+            _command: EngineCommand,
+        ) -> Result<Receipt, RuntimeDelegateError> {
+            Ok(Receipt::accepted(op_id, "engine.command"))
+        }
+    }
+
+    struct FailingJournalSaveStore {
+        inner: InMemoryStore,
+    }
+
+    impl BackendStore for FailingJournalSaveStore {
+        fn load_catalog(&self) -> Result<CatalogDocument, StorageError> {
+            self.inner.load_catalog()
+        }
+        fn save_catalog(&self, doc: &CatalogDocument) -> Result<(), StorageError> {
+            self.inner.save_catalog(doc)
+        }
+        fn save_catalog_cas(
+            &self,
+            doc: &CatalogDocument,
+            expected_revision: u64,
+        ) -> Result<(), StorageError> {
+            self.inner.save_catalog_cas(doc, expected_revision)
+        }
+        fn commit_catalog(
+            &self,
+            doc: &CatalogDocument,
+            expected_revision: u64,
+            new_sources: &[(String, String)],
+            prune_unreferenced: bool,
+        ) -> Result<(), StorageError> {
+            self.inner
+                .commit_catalog(doc, expected_revision, new_sources, prune_unreferenced)
+        }
+        fn load_runtime(&self) -> Result<RuntimeDocument, StorageError> {
+            self.inner.load_runtime()
+        }
+        fn save_runtime(&self, doc: &RuntimeDocument) -> Result<(), StorageError> {
+            self.inner.save_runtime(doc)
+        }
+        fn load_journal(&self) -> Result<ApplicationJournal, StorageError> {
+            self.inner.load_journal()
+        }
+        fn save_journal(&self, _doc: &ApplicationJournal) -> Result<(), StorageError> {
+            Err(StorageError::Backend("journal disk full".to_owned()))
+        }
+        fn read_source(&self, hash: &str) -> Result<String, StorageError> {
+            self.inner.read_source(hash)
+        }
+        fn write_source(&self, hash: &str, source: &str) -> Result<(), StorageError> {
+            self.inner.write_source(hash, source)
+        }
+        fn prune_sources(
+            &self,
+            keep: &std::collections::BTreeSet<String>,
+        ) -> Result<(), StorageError> {
+            self.inner.prune_sources(keep)
+        }
+    }
+
+    #[test]
+    fn open_with_options_persists_legacy_metadata_propagates_save_error_and_resumes_safely() {
+        // 1. Failing journal save on initial legacy metadata must fail open_with_options.
+        let bad_store = Arc::new(FailingJournalSaveStore {
+            inner: InMemoryStore::new(),
+        });
+        let mut opts = ServiceOptions::new(
+            "inst-fail-journal",
+            Arc::new(MockPlatformHost::new("/tmp/flclashm-fail-j")),
+            Arc::new(DefaultProfileCompiler::default()),
+            bad_store,
+        );
+        opts.legacy_time_zone = "Europe/Moscow".to_owned();
+        opts.legacy_utc_offset = 10800;
+        opts.legacy_running = true;
+        let err = BackendService::open_with_options(opts);
+        assert!(
+            err.is_err(),
+            "save_journal failure during open must be propagated"
+        );
+
+        // 2. legacy_running=true with a valid selected profile submits connect with that profile.
+        let store_ok = Arc::new(InMemoryStore::new());
+        let src = "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n";
+        let digest = crate::store::sha256_hex(src.as_bytes());
+        store_ok.write_source(&digest, src).unwrap();
+        let catalog = CatalogDocument {
+            revision: 1,
+            migrated: true,
+            settings: serde_json::Map::from_iter([(
+                "currentProfileId".to_owned(),
+                Value::String("p-resume".to_owned()),
+            )]),
+            profiles: vec![flclashm_api::CatalogProfile {
+                revision: 1,
+                digest: Some(digest),
+                source_missing: false,
+                metadata: serde_json::Map::from_iter([
+                    ("id".to_owned(), Value::String("p-resume".to_owned())),
+                    ("label".to_owned(), Value::String("ResumeMe".to_owned())),
+                ]),
+            }],
+            ..CatalogDocument::default()
+        };
+        store_ok.save_catalog(&catalog).unwrap();
+
+        let rec = Arc::new(RecordingRuntimeDelegate::new());
+        let mut opts_ok = ServiceOptions::new(
+            "inst-resume-ok",
+            Arc::new(MockPlatformHost::new("/tmp/flclashm-resume-ok")),
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::clone(&store_ok) as Arc<dyn BackendStore>,
+        );
+        opts_ok.runtime = Some(Arc::clone(&rec) as Arc<dyn RuntimeDelegate>);
+        opts_ok.legacy_running = true;
+        opts_ok.legacy_time_zone = "Europe/Moscow".to_owned();
+        opts_ok.legacy_utc_offset = 10800;
+        let _svc_ok = BackendService::open_with_options(opts_ok).unwrap();
+
+        let journal = store_ok.load_journal().unwrap();
+        assert_eq!(journal.legacy_time_zone, "Europe/Moscow");
+        assert_eq!(journal.legacy_utc_offset, 10800);
+        assert!(journal.bootstrap_complete);
+        let calls = rec.submitted.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "connect");
+        assert_eq!(
+            calls[0]
+                .1
+                .as_ref()
+                .and_then(|i| i.profile.as_ref())
+                .map(|p| p.id.as_str()),
+            Some("p-resume")
+        );
+
+        // 3. legacy_running=true with a missing selected profile (no URL) must NEVER start default VPN.
+        let store_missing = Arc::new(InMemoryStore::new());
+        let cat_missing = CatalogDocument {
+            migrated: true,
+            settings: serde_json::Map::from_iter([(
+                "currentProfileId".to_owned(),
+                Value::String("p-missing".to_owned()),
+            )]),
+            profiles: vec![flclashm_api::CatalogProfile {
+                revision: 0,
+                digest: None,
+                source_missing: true,
+                metadata: serde_json::Map::from_iter([(
+                    "id".to_owned(),
+                    Value::String("p-missing".to_owned()),
+                )]),
+            }],
+            ..CatalogDocument::default()
+        };
+        store_missing.save_catalog(&cat_missing).unwrap();
+
+        let rec_missing = Arc::new(RecordingRuntimeDelegate::new());
+        let mut opts_missing = ServiceOptions::new(
+            "inst-resume-missing",
+            Arc::new(MockPlatformHost::new("/tmp/flclashm-resume-missing")),
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::clone(&store_missing) as Arc<dyn BackendStore>,
+        );
+        opts_missing.runtime = Some(Arc::clone(&rec_missing) as Arc<dyn RuntimeDelegate>);
+        opts_missing.legacy_running = true;
+        let _svc_missing = BackendService::open_with_options(opts_missing).unwrap();
+        assert!(store_missing.load_journal().unwrap().bootstrap_complete);
+        assert!(
+            rec_missing.submitted.lock().unwrap().is_empty(),
+            "missing selected profile must not start VPN with a default profile"
+        );
     }
 }

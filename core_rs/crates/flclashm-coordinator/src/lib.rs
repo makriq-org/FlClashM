@@ -16,6 +16,7 @@ pub mod transport;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use flclashm_api::{
@@ -1182,22 +1183,41 @@ fn check_current(
 async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) {
     let _cmd_guard = env.command_lock.lock().await;
 
-    let hold_acquired = match check_current(&env, &exec) {
-        Err(_) => false,
-        Ok(()) => env
+    let mut hold_attempted = false;
+    let mut hold_acquired = false;
+    if check_current(&env, &exec).is_ok() {
+        hold_attempted = true;
+        hold_acquired = env
             .platform
             .begin_operation(&exec.operation_id)
             .await
-            .is_ok(),
-    };
+            .is_ok();
+    }
 
     let result = match check_current(&env, &exec) {
         Err(err) => Err(err),
         Ok(()) => perform_runtime_operation(&env, &exec).await,
     };
 
-    if hold_acquired {
-        let _ = env.platform.end_operation(&exec.operation_id).await;
+    if hold_attempted {
+        if hold_acquired {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                env.platform.end_operation(&exec.operation_id),
+            )
+            .await;
+        } else {
+            // `begin_operation` may have timed out after the host already acquired the
+            // foreground hold. Release asynchronously with a short timeout so the hold
+            // cannot leak without stalling final receipt publication.
+            let platform = Arc::clone(&env.platform);
+            let op_id = exec.operation_id.clone();
+            tokio::spawn(async move {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), platform.end_operation(&op_id))
+                        .await;
+            });
+        }
     }
 
     let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2907,6 +2927,91 @@ mod tests {
             engine.applied_generation(),
             Some(1),
             "live engine must roll back to generation 1 plan"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    struct FailingBeginPlatform {
+        begins: std::sync::atomic::AtomicUsize,
+        ends: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::PlatformLifecycleAdapter for FailingBeginPlatform {
+        async fn start(&self, _plan: &super::RuntimePlan) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn observe(&self) -> Result<flclashm_api::RuntimeObservation, String> {
+            Ok(flclashm_api::RuntimeObservation {
+                state: RuntimeState::Stopped,
+                message: None,
+                reason: None,
+            })
+        }
+
+        async fn begin_operation(&self, _operation_id: &str) -> Result<(), String> {
+            self.begins
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("begin_operation timed out".to_owned())
+        }
+
+        async fn end_operation(&self, _operation_id: &str) -> Result<(), String> {
+            self.ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn begin_operation_failure_still_releases_service_hold() {
+        let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let platform = Arc::new(FailingBeginPlatform {
+            begins: std::sync::atomic::AtomicUsize::new(0),
+            ends: Arc::clone(&ends),
+        });
+        let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
+            instance_id: Some("inst-hold-release".to_owned()),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-hold-release")),
+            store: Arc::new(super::InMemoryCoordinatorStore::new()),
+            compiler: Arc::new(super::SyncCompilerAdapter {
+                inner: Arc::new(DefaultProfileCompiler::default()),
+            }),
+            engine: Arc::new(MockEngineAdapter::new()),
+            transports: Arc::new(NoopTransportSupervisor),
+            platform: platform.clone(),
+            effects: Arc::new(super::NoopPlatformEffects),
+            clock: Arc::new(super::SystemClock),
+            channel_capacity: 16,
+        })
+        .unwrap();
+
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-begin-fail".to_owned(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+        let rc = handle.await_operation("op-begin-fail").await.unwrap();
+        assert_eq!(rc.status, ReceiptStatus::Failed);
+        assert_eq!(platform.begins.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // end_operation is spawned asynchronously on begin failure; wait briefly for it.
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            while ends.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "end_operation must be called even when begin_operation fails"
         );
 
         handle.shutdown().await.unwrap();

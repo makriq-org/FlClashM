@@ -240,8 +240,8 @@ impl ProcessTransportSupervisor {
         Ok(())
     }
 
-    fn resolve_physical_dns(&self, spec: &TransportSpec) -> Vec<String> {
-        let Some(provider) = &self.config.physical_dns else {
+    async fn resolve_physical_dns(&self, spec: &TransportSpec) -> Vec<String> {
+        let Some(provider) = self.config.physical_dns.clone() else {
             return Vec::new();
         };
         let needs_dns = spec
@@ -251,9 +251,12 @@ impl ProcessTransportSupervisor {
         if !needs_dns {
             return Vec::new();
         }
+        let ips = tokio::task::spawn_blocking(move || provider())
+            .await
+            .unwrap_or_default();
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for ip in provider() {
+        for ip in ips {
             let unmapped = match ip {
                 IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
                 other => other,
@@ -274,8 +277,12 @@ impl ProcessTransportSupervisor {
         out
     }
 
-    fn render_dynamic_dns(&self, spec: &TransportSpec, dir: &Path) -> Result<(), SupervisorError> {
-        let dns = self.resolve_physical_dns(spec);
+    async fn render_dynamic_dns(
+        &self,
+        spec: &TransportSpec,
+        dir: &Path,
+    ) -> Result<(), SupervisorError> {
+        let dns = self.resolve_physical_dns(spec).await;
         match spec.kind {
             TransportKind::Soar => render_soar_dns(dir, &dns),
             TransportKind::Qwdtt => render_qwdtt_dns(dir, &dns),
@@ -485,7 +492,7 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         }
 
         // Render dynamic DNS config files when required by the transport.
-        self.render_dynamic_dns(spec, &dir)?;
+        self.render_dynamic_dns(spec, &dir).await?;
 
         let args = self.build_arguments(spec, &dir, None)?;
 

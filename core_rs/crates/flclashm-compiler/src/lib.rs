@@ -31,7 +31,8 @@ use thiserror::Error;
 
 use crate::authoring::{authored_rules, authored_script, custom_config, inject_rule_providers};
 use crate::chains::{apply_authored_proxy_chains, authored_proxy_chains};
-use crate::crypto::{md5_hex, sha256_hex};
+pub use crate::crypto::md5_hex;
+use crate::crypto::sha256_hex;
 use crate::defaults::{
     bypass_private_routes, default_bypass_domains, default_patch, default_patch_policy_order,
     join_posix_path, list_cloned, merge_objects, merge_patch, number_f64, object_cloned,

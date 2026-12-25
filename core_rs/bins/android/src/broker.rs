@@ -169,11 +169,26 @@ impl AndroidPlatformBroker {
         input: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.call_sync_cancellable(rt, method, input, timeout, None)
+    }
+
+    /// Synchronous helper with cooperative cancellation support.
+    pub fn call_sync_cancellable(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        method: &str,
+        input: Value,
+        timeout: Duration,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Value, String> {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err("platform request cancelled".to_owned());
+        }
         let broker = Arc::clone(self);
         let method_owned = method.to_owned();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         rt.spawn(async move {
-            let outcome = broker.call(&method_owned, input, timeout, None).await;
+            let outcome = broker.call(&method_owned, input, timeout, cancel).await;
             let _ = tx.send(outcome);
         });
         rx.recv()

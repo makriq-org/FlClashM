@@ -762,3 +762,387 @@ fn migrates_existing_go_storage_v1_and_legacy_preferences_without_loss() {
 
     let _ = invoke(&rt_legacy, "shutdown", Value::Null);
 }
+
+#[test]
+fn legacy_go_package_list_cache_and_compile_cancellation() {
+    use flclashm::compiler::AndroidProfileCompiler;
+    use flclashm_compiler::{CompilerError, md5_hex};
+    use flclashm_coordinator::AsyncPlanCompiler;
+    use flclashm_service::RustlsHttpClient;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let profiles_dir = home.join("profiles");
+
+    // 1. Pre-populate legacy Go package-list cache at profiles/providers/<id>/packages/<md5(url)>
+    let pkg_url = "http://127.0.0.1:9/offline-packages.txt";
+    let go_pkg_dir = profiles_dir
+        .join("providers")
+        .join("p-go-cache")
+        .join("packages");
+    fs::create_dir_all(&go_pkg_dir).unwrap();
+    fs::write(
+        go_pkg_dir.join(md5_hex(pkg_url.as_bytes())),
+        "com.example.cached\n",
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let events = Arc::new(EventSinkHub::new());
+    let broker = Arc::new(AndroidPlatformBroker::new(Arc::clone(&events)));
+
+    // Respond to packages.list with installed packages so compilation completes.
+    let broker_for_ev = Arc::clone(&broker);
+    let rt_handle = rt.handle().clone();
+    events.set_listener(Some(Arc::new(move |raw: &str| {
+        let Ok(env) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let Some(req) = env.get("data").and_then(|d| d.get("data")) else {
+            return;
+        };
+        if req.get("method").and_then(Value::as_str) == Some("packages.list")
+            && let Some(id) = req.get("id").and_then(Value::as_str)
+        {
+            let b = Arc::clone(&broker_for_ev);
+            let id = id.to_owned();
+            rt_handle.spawn(async move {
+                b.complete(&json!({ "id": id, "value": ["com.example.cached"] }));
+            });
+        }
+    })));
+
+    let compiler = AndroidProfileCompiler::new(
+        home.clone(),
+        profiles_dir.clone(),
+        vec!["com.makriq.flclash".to_owned()],
+        0,
+        [0x5au8; 32],
+        "FlClashM/test".to_owned(),
+        Arc::new(RustlsHttpClient::new()),
+        Arc::clone(&broker),
+        rt.handle().clone(),
+        false,
+    );
+
+    let input = json!({
+        "version": 1,
+        "capabilities": {
+            "platform": "android",
+            "homeDir": home.to_string_lossy(),
+            "profilesDir": profiles_dir.to_string_lossy(),
+            "selfPackages": ["com.makriq.flclash"]
+        },
+        "profile": {
+            "id": "p-go-cache",
+            "text": format!(
+                "dns: {{enable: false}}\ntun:\n  exclude-package-url:\n    - {pkg_url}\nrules:\n  - MATCH,DIRECT\n"
+            ),
+            "metadata": { "id": "p-go-cache", "label": "Cached" }
+        },
+        "settings": {}
+    });
+    let compiled = rt
+        .block_on(compiler.compile_plan(&input, 1, CancellationToken::new()))
+        .expect("compile must hit legacy Go package-list cache without network");
+    assert!(
+        compiled.payload_json().contains("com.example.cached"),
+        "compiled config must contain package from legacy Go cache, got: {}",
+        compiled.payload_json()
+    );
+
+    // 2. Cancellation must abort a blocked packages.list broker call promptly.
+    events.set_listener(Some(Arc::new(|_: &str| {})));
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let start = std::time::Instant::now();
+    let input_wildcard = json!({
+        "version": 1,
+        "capabilities": {
+            "platform": "android",
+            "homeDir": home.to_string_lossy(),
+            "profilesDir": profiles_dir.to_string_lossy(),
+            "selfPackages": ["com.makriq.flclash"]
+        },
+        "profile": {
+            "id": "p-cancel",
+            "text": "dns: {enable: false}\ntun:\n  exclude-package:\n    - com.example.*\nrules:\n  - MATCH,DIRECT\n",
+            "metadata": { "id": "p-cancel", "label": "Cancel" }
+        },
+        "settings": {}
+    });
+    let cancelled = rt.block_on(async {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+        compiler.compile_plan(&input_wildcard, 2, cancel).await
+    });
+    assert!(
+        matches!(cancelled, Err(CompilerError::ValidationFailed(ref msg)) if msg.contains("cancelled")),
+        "expected cancelled compile error, got: {cancelled:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "cancellation must interrupt compilation promptly, elapsed={:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn app_isolation_reports_factual_runtime_status() {
+    use flclashm::runtime::build_app_isolation_options;
+
+    let compiled = json!({
+        "profileId": "p1",
+        "mode": "strict",
+        "source": "profile",
+        "hasAppRules": true,
+    });
+
+    // Stopped TUN -> inactive
+    let stopped = build_app_isolation_options(Some(&compiled), 35, false);
+    assert_eq!(stopped["mode"], "strict");
+    assert_eq!(stopped["source"], "profile");
+    assert_eq!(stopped["profileId"], "p1");
+    assert_eq!(stopped["hasAppRules"], true);
+    assert_eq!(stopped["capability"], "android");
+    assert_eq!(stopped["status"], "inactive");
+    assert!(stopped.get("detail").is_none());
+
+    // Running TUN on API 35 -> unavailable until Concord host policy hook exists
+    let running_35 = build_app_isolation_options(Some(&compiled), 35, true);
+    assert_eq!(running_35["status"], "unavailable");
+    assert_eq!(running_35["capability"], "android");
+    assert!(
+        running_35["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Concord host policy hook")
+    );
+
+    // Running TUN on API 28 -> limited (procfs)
+    let running_28 = build_app_isolation_options(Some(&compiled), 28, true);
+    assert_eq!(running_28["status"], "limited");
+    assert_eq!(running_28["capability"], "procfs");
+    assert!(
+        running_28["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/proc/net")
+    );
+
+    // Mode off -> off even while TUN active
+    let off_compiled = json!({ "mode": "off", "source": "user" });
+    let running_off = build_app_isolation_options(Some(&off_compiled), 35, true);
+    assert_eq!(running_off["status"], "off");
+    assert!(running_off.get("detail").is_none());
+
+    // Unknown SDK (<= 0) -> unavailable
+    let no_cap = build_app_isolation_options(Some(&compiled), 0, false);
+    assert_eq!(no_cap["capability"], "none");
+    assert_eq!(no_cap["status"], "unavailable");
+}
+
+#[test]
+fn tunnel_http_request_routes_through_concord_streams_to_file_and_cleans_up_on_overflow() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let runtime = Arc::new(AndroidBackendRuntime::new());
+    let _host = MockKotlinHost::attach(&runtime, home.clone());
+
+    assert_eq!(
+        invoke(
+            &runtime,
+            "backend.open",
+            json!({
+                "home": home.to_string_lossy(),
+                "sdk": 35,
+                "abi": "x86_64",
+                "package": "com.makriq.flclash.rust.dev",
+                "executables": {},
+                "legacy": {},
+                "legacyRunning": false,
+                "timeZone": "UTC",
+                "utcOffset": 0,
+                "userAgent": "FlClashM/tunnel-test",
+                "certificates": [],
+                "validateViaHost": false,
+            }),
+        ),
+        Value::Bool(true)
+    );
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // 1. While Concord is stopped, tunnelHTTPRequest must refuse rather than silently bypass tunnel.
+    let stopped_resp = invoke(
+        &runtime,
+        "tunnelHTTPRequest",
+        Value::String(
+            json!({
+                "url": format!("http://{addr}/hello"),
+                "timeout-millis": 5000,
+                "max-response-len": 4096,
+            })
+            .to_string(),
+        ),
+    );
+    assert!(
+        stopped_resp["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("concord loopback tunnel listener"),
+        "stopped engine must reject tunnelHTTPRequest instead of dialing direct: {stopped_resp}"
+    );
+
+    // Start Concord with a direct-match profile (mixed-port 0 so private internal SOCKS5 is used).
+    let patch = backend_command_settled(
+        &runtime,
+        "t-patch",
+        "settings.patch",
+        json!({
+            "patch": {
+                "vpnProps": { "enable": true, "ipv6": false },
+                "patchClashConfig": {
+                    "mixed-port": 0,
+                    "dns": {
+                        "enable": false,
+                        "nameserver-policy": {},
+                        "fallback-filter": { "geoip": false, "geosite": [] }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(patch["status"], "succeeded");
+    let tok = backend_query(&runtime, "t-blob-1", "blob.create", json!({}))["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = backend_query(
+        &runtime,
+        "t-blob-2",
+        "blob.append",
+        json!({
+            "token": tok,
+            "offset": 0,
+            "data": BASE64_STANDARD.encode(b"dns: {enable: false}\nrules: ['MATCH,DIRECT']\n"),
+        }),
+    );
+    let imp = backend_command_settled(
+        &runtime,
+        "t-imp",
+        "profile.import.file",
+        json!({
+            "token": tok,
+            "metadata": { "id": "p-tun", "label": "TunnelTest" },
+            "select": true,
+        }),
+    );
+    assert_eq!(imp["status"], "succeeded");
+    let started = backend_command_settled(&runtime, "t-start", "runtime.start", json!({}));
+    assert_eq!(started["status"], "succeeded");
+
+    // Verify getAndroidVpnOptions includes factual appIsolation (inactive because TUN fd not attached).
+    let vpn_opts: Value = serde_json::from_str(&runtime.get_android_vpn_options()).unwrap();
+    assert_eq!(vpn_opts["appIsolation"]["status"], "inactive");
+    assert_eq!(vpn_opts["appIsolation"]["capability"], "android");
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /redir ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/payload\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if req.starts_with("GET /payload ") {
+                let body = b"streamed-via-concord-socks5";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            } else {
+                let body = vec![b'X'; 2048];
+                let resp =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let chunk = format!("{:x}\r\n", body.len());
+                let _ = stream.write_all(chunk.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.write_all(b"\r\n0\r\n\r\n");
+            }
+        }
+    });
+
+    // 2. Stream through Concord internal SOCKS5 to target-path with redirect & final-url.
+    let target_ok = home.join("download-ok.bin");
+    let ok_resp = invoke(
+        &runtime,
+        "tunnelHTTPRequest",
+        Value::String(
+            json!({
+                "url": format!("http://{addr}/redir"),
+                "timeout-millis": 10_000,
+                "max-response-len": 4096,
+                "target-path": target_ok.to_string_lossy(),
+            })
+            .to_string(),
+        ),
+    );
+    assert!(
+        ok_resp.get("error").is_none(),
+        "unexpected error: {ok_resp}"
+    );
+    assert_eq!(ok_resp["status-code"], 200);
+    assert_eq!(ok_resp["final-url"], format!("http://{addr}/payload"));
+    assert_eq!(ok_resp["written-len"], 27);
+    assert_eq!(
+        fs::read(&target_ok).unwrap(),
+        b"streamed-via-concord-socks5"
+    );
+
+    // 3. Overflowing target-path must return error AND delete partial file on disk.
+    let target_overflow = home.join("download-overflow.bin");
+    let overflow_resp = invoke(
+        &runtime,
+        "tunnelHTTPRequest",
+        Value::String(
+            json!({
+                "url": format!("http://{addr}/big"),
+                "timeout-millis": 10_000,
+                "max-response-len": 256,
+                "target-path": target_overflow.to_string_lossy(),
+            })
+            .to_string(),
+        ),
+    );
+    assert!(
+        overflow_resp["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "expected overflow error, got: {overflow_resp}"
+    );
+    assert!(
+        !target_overflow.exists(),
+        "partial file at target-path must be deleted on size overflow"
+    );
+
+    let _ = server.join();
+    let _ = invoke(&runtime, "shutdown", Value::Null);
+}

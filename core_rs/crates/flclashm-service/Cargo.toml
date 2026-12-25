@@ -22,6 +22,7 @@ hex = { workspace = true }
 regex = "1"
 rquickjs = { version = "0.14", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types = "1"
 rustls-rustcrypto = "0.1.0-pre.0"
 ruzstd = "0.9"
 saphyr-parser = "0.0.6"
@@ -31,6 +32,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 url = "2"
+webpki-roots = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]

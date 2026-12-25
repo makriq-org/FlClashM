@@ -6,11 +6,11 @@
 //! exposes the [`ControllerBackend`] surface for [`EmbeddedController`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ use concord_engine::{
 use concord_platform::{InterfaceInfo, NativePlatform, Platform, Protection};
 use flclashm_api::{EngineCommand, RuntimeState};
 use flclashm_platform::{PlatformError, PlatformHost, ProcessProtocol, ProcessQuery, TunSource};
+use rand::Rng;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
@@ -46,6 +47,16 @@ use crate::{
 };
 
 const LOG_BROADCAST_CAPACITY: usize = 256;
+const INTERNAL_SOCKS_LISTENER_NAME: &str = "__flclashm_internal_socks";
+const HOST_CRED_USER: &str = "flclashm-host";
+
+/// Loopback SOCKS5 endpoint exposed by Concord for internal tunnel-routed HTTP requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelSocksEndpoint {
+    pub addr: SocketAddr,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
 
 /// Returns the embedded Concord engine version string (`X.Y.Z`).
 #[must_use]
@@ -276,6 +287,9 @@ pub struct ConcordEngineAdapter {
     running: AtomicBool,
     tun_active: AtomicBool,
     tun_started_at_ms: AtomicI64,
+    internal_socks_port: AtomicU16,
+    host_cred_user: String,
+    host_cred_pass: String,
     last_dns: StdMutex<Vec<String>>,
     self_weak: StdRwLock<Weak<Self>>,
     current_raw_config: StdRwLock<Map<String, Value>>,
@@ -328,6 +342,9 @@ impl ConcordEngineAdapter {
             host: profile,
             platform: platform.clone(),
         });
+        let mut raw_cred = [0u8; 16];
+        rand::rng().fill_bytes(&mut raw_cred);
+        let host_cred_pass = hex::encode(raw_cred);
         Self {
             host,
             platform,
@@ -338,6 +355,9 @@ impl ConcordEngineAdapter {
             running: AtomicBool::new(false),
             tun_active: AtomicBool::new(false),
             tun_started_at_ms: AtomicI64::new(0),
+            internal_socks_port: AtomicU16::new(0),
+            host_cred_user: HOST_CRED_USER.to_owned(),
+            host_cred_pass,
             last_dns: StdMutex::new(Vec::new()),
             self_weak: StdRwLock::new(Weak::new()),
             current_raw_config: StdRwLock::new(Map::new()),
@@ -379,6 +399,34 @@ impl ConcordEngineAdapter {
     /// Returns whether the TUN interface is currently attached.
     pub fn is_tun_active(&self) -> bool {
         self.tun_active.load(Ordering::SeqCst)
+    }
+
+    /// Returns the active loopback SOCKS5 endpoint for routing internal HTTP traffic
+    /// through Concord (using the private authenticated internal listener when active,
+    /// or falling back to a configured user SOCKS/mixed listener).
+    pub fn tunnel_socks_endpoint(&self) -> Option<TunnelSocksEndpoint> {
+        if !self.is_running() {
+            return None;
+        }
+        let internal_port = self.internal_socks_port.load(Ordering::SeqCst);
+        if internal_port > 0 {
+            return Some(TunnelSocksEndpoint {
+                addr: SocketAddr::from((Ipv4Addr::LOCALHOST, internal_port)),
+                username: Some(self.host_cred_user.clone()),
+                password: Some(self.host_cred_pass.clone()),
+            });
+        }
+        let cfg = self.current_raw_config();
+        let port =
+            parse_json_port(cfg.get("socks-port")).max(parse_json_port(cfg.get("mixed-port")));
+        if port > 0 {
+            return Some(TunnelSocksEndpoint {
+                addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                username: None,
+                password: None,
+            });
+        }
+        None
     }
 
     /// Returns the unix millisecond timestamp when TUN was last started, if active.
@@ -1033,6 +1081,7 @@ impl ConcordEngineAdapter {
         self.running.store(false, Ordering::SeqCst);
         self.tun_active.store(false, Ordering::SeqCst);
         self.tun_started_at_ms.store(0, Ordering::SeqCst);
+        self.internal_socks_port.store(0, Ordering::SeqCst);
         self.current_raw_config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1138,6 +1187,37 @@ impl EngineAdapter for ConcordEngineAdapter {
             }
         }
 
+        // Stage a private authenticated loopback SOCKS5 listener inside Concord so
+        // internal tunnel HTTP requests and subscription fetches traverse Concord rules
+        // even in VPN-only mode when user mixed-port and socks-port are both 0.
+        let internal_socks_port = allocate_loopback_port();
+        if internal_socks_port > 0 {
+            let mut listeners: Vec<Value> = staged
+                .get("listeners")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|item| {
+                    item.get("name").and_then(Value::as_str) != Some(INTERNAL_SOCKS_LISTENER_NAME)
+                })
+                .collect();
+            listeners.push(json!({
+                "name": INTERNAL_SOCKS_LISTENER_NAME,
+                "type": "socks",
+                "listen": "127.0.0.1",
+                "port": internal_socks_port,
+                "udp": false,
+                "users": [
+                    {
+                        "username": self.host_cred_user,
+                        "password": self.host_cred_pass,
+                    }
+                ],
+            }));
+            staged.insert("listeners".to_owned(), Value::Array(listeners));
+        }
+
         let selected = extract_selected_map(root_obj);
         let test_url = root_obj
             .get("test-url")
@@ -1189,6 +1269,8 @@ impl EngineAdapter for ConcordEngineAdapter {
 
             state.applied_generation = Some(config.generation);
             state.applied_digest = Some(config.digest.clone());
+            self.internal_socks_port
+                .store(internal_socks_port, Ordering::SeqCst);
             std::mem::replace(&mut state.udp_bridges, new_bridges)
         };
 
@@ -1430,10 +1512,16 @@ impl EngineAdapter for ConcordEngineAdapter {
                 let id = params
                     .and_then(|p| p.get("id"))
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        EngineError::InvalidConfig(
+                            "connection.close requires a non-empty string `id`".to_owned(),
+                        )
+                    })?;
                 let _ = self
                     .close_connections(ConnectionCloseFilter {
-                        connection_id: id,
+                        connection_id: Some(id.to_owned()),
                         proxy_group: None,
                     })
                     .await?;
@@ -2120,6 +2208,14 @@ fn dns_rcode_name(rcode: u16) -> &'static str {
         5 => "REFUSED",
         _ => "UNKNOWN",
     }
+}
+
+/// Allocates an ephemeral TCP port on `127.0.0.1` for the private internal SOCKS5 listener.
+fn allocate_loopback_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|ln| ln.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or(0)
 }
 
 /// Returns current unix timestamp in milliseconds.
