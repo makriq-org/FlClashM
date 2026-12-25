@@ -228,12 +228,28 @@ class Request {
       target.deleteSync();
     }
     var lastReported = -1;
+    final sanitizedRequestId = requestId == null
+        ? ''
+        : requestId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '');
+    final partPrefix = sanitizedRequestId.isEmpty
+        ? null
+        : '${target.uri.pathSegments.last}.part.$sanitizedRequestId.';
     void reportProgress() {
       if (onProgress == null) return;
       try {
-        if (!target.existsSync()) return;
-        final received = target.lengthSync();
-        if (received == lastReported) return;
+        int? received;
+        if (target.existsSync()) {
+          received = target.lengthSync();
+        } else if (partPrefix != null && target.parent.existsSync()) {
+          for (final entity in target.parent.listSync(followLinks: false)) {
+            if (entity is File &&
+                entity.uri.pathSegments.last.startsWith(partPrefix)) {
+              received = entity.lengthSync();
+              break;
+            }
+          }
+        }
+        if (received == null || received == lastReported) return;
         lastReported = received;
         onProgress(received, expectedLength ?? -1);
       } on FileSystemException {

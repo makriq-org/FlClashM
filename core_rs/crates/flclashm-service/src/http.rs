@@ -7,8 +7,8 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Once, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Once, Weak};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -160,6 +160,18 @@ pub enum HttpError {
 /// Portable synchronous HTTP(S) client interface (injectable for stubs and loopback tests).
 pub trait HttpClient: Send + Sync {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError>;
+
+    /// Executes a GET request with cooperative cancellation support.
+    fn get_cancellable(
+        &self,
+        request: &HttpRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<HttpResponse, HttpError> {
+        if cancel.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err(HttpError::Cancelled);
+        }
+        self.get(request)
+    }
 }
 
 static RUSTLS_INIT: Once = Once::new();
@@ -245,19 +257,29 @@ impl RustlsHttpClient {
         }
     }
 
-    fn build_agent(&self, timeout: Duration, max_redirects: u32) -> ureq::Agent {
+    fn build_agent(
+        &self,
+        timeout: Duration,
+        max_redirects: u32,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> ureq::Agent {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .max_redirects(max_redirects)
             .max_redirects_will_error(true)
             .build();
+        let resolved_route = Arc::new(Mutex::new(None));
         let connector = FlClashmConnector {
             tls_config: Arc::clone(&self.tls_config),
             route_resolver: self.route_resolver.clone(),
+            resolved_route: Arc::clone(&resolved_route),
+            cancel: cancel.clone(),
         };
         let resolver = FlClashmResolver {
             route_resolver: self.route_resolver.clone(),
+            resolved_route,
+            cancel,
         };
         ureq::Agent::with_parts(config, connector, resolver)
     }
@@ -265,7 +287,7 @@ impl RustlsHttpClient {
     /// Executes an HTTP request and streams response body chunks directly to `on_chunk`.
     ///
     /// Enforces `max_response_bytes` (both upfront via `Content-Length` and while streaming)
-    /// and checks `request.cancel` before connecting and on every received chunk.
+    /// and checks `request.cancel` before connecting, during socket I/O, and on every chunk.
     pub fn execute_streaming<F>(
         &self,
         request: &StreamingHttpRequest,
@@ -274,15 +296,15 @@ impl RustlsHttpClient {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        if request
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
+        if is_cancelled(&request.cancel) {
             return Err(HttpError::Cancelled);
         }
 
-        let agent = self.build_agent(request.timeout, request.max_redirects);
+        let agent = self.build_agent(
+            request.timeout,
+            request.max_redirects,
+            request.cancel.clone(),
+        );
         let normalized_url = url::Url::parse(&request.url)
             .map(|u| u.to_string())
             .unwrap_or_else(|_| request.url.clone());
@@ -304,13 +326,9 @@ impl RustlsHttpClient {
 
         let response = agent
             .run(http_req)
-            .map_err(|err| HttpError::Transport(err.to_string()))?;
+            .map_err(|err| map_ureq_error(err, &request.cancel))?;
 
-        if request
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
+        if is_cancelled(&request.cancel) {
             return Err(HttpError::Cancelled);
         }
 
@@ -344,16 +362,15 @@ impl RustlsHttpClient {
         let mut written_len: u64 = 0;
 
         loop {
-            if request
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::SeqCst))
-            {
+            if is_cancelled(&request.cancel) {
                 return Err(HttpError::Cancelled);
             }
             let read_n = reader
                 .read(&mut buf)
-                .map_err(|err| HttpError::Transport(err.to_string()))?;
+                .map_err(|err| map_io_error(err, &request.cancel))?;
+            if is_cancelled(&request.cancel) {
+                return Err(HttpError::Cancelled);
+            }
             if read_n == 0 {
                 break;
             }
@@ -376,7 +393,18 @@ impl RustlsHttpClient {
 
 impl HttpClient for RustlsHttpClient {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
-        let agent = self.build_agent(request.timeout, 10);
+        self.get_cancellable(request, None)
+    }
+
+    fn get_cancellable(
+        &self,
+        request: &HttpRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<HttpResponse, HttpError> {
+        if is_cancelled(&cancel) {
+            return Err(HttpError::Cancelled);
+        }
+        let agent = self.build_agent(request.timeout, 10, cancel.clone());
 
         let normalized_url = url::Url::parse(&request.url)
             .map(|u| u.to_string())
@@ -386,9 +414,10 @@ impl HttpClient for RustlsHttpClient {
             req = req.header(name.as_str(), value.as_str());
         }
 
-        let response = req
-            .call()
-            .map_err(|err| HttpError::Transport(err.to_string()))?;
+        let response = req.call().map_err(|err| map_ureq_error(err, &cancel))?;
+        if is_cancelled(&cancel) {
+            return Err(HttpError::Cancelled);
+        }
         let status = response.status().as_u16();
 
         let mut headers = BTreeMap::new();
@@ -403,19 +432,49 @@ impl HttpClient for RustlsHttpClient {
         let limit = request.max_body_bytes;
         let mut reader = response.into_body().into_reader();
         let mut body = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
         if (200..300).contains(&status) {
-            reader
-                .by_ref()
-                .take((limit as u64).saturating_add(1))
-                .read_to_end(&mut body)
-                .map_err(|err| HttpError::Transport(err.to_string()))?;
-            if body.len() > limit {
-                return Err(HttpError::BodyTooLarge);
+            loop {
+                if is_cancelled(&cancel) {
+                    return Err(HttpError::Cancelled);
+                }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|err| map_io_error(err, &cancel))?;
+                if is_cancelled(&cancel) {
+                    return Err(HttpError::Cancelled);
+                }
+                if n == 0 {
+                    break;
+                }
+                if body.len().saturating_add(n) > limit {
+                    return Err(HttpError::BodyTooLarge);
+                }
+                body.extend_from_slice(&buf[..n]);
             }
         } else {
             // Preserve non-2xx HTTP status codes even when an error page exceeds
             // `max_body_bytes` or closes early, matching Go's status-before-body check.
-            let _ = reader.by_ref().take(limit as u64).read_to_end(&mut body);
+            while body.len() < limit {
+                if is_cancelled(&cancel) {
+                    return Err(HttpError::Cancelled);
+                }
+                let want = (limit - body.len()).min(buf.len());
+                match reader.read(&mut buf[..want]) {
+                    Ok(0) | Err(_) => {
+                        if is_cancelled(&cancel) {
+                            return Err(HttpError::Cancelled);
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        if is_cancelled(&cancel) {
+                            return Err(HttpError::Cancelled);
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
         }
 
         Ok(HttpResponse {
@@ -430,8 +489,38 @@ impl HttpClient for RustlsHttpClient {
 // Custom ureq Resolver + Connector (SOCKS5 tunnel routing + combined Rustls CA)
 // ---------------------------------------------------------------------------
 
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(150);
+
+fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn cancelled_io_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "request cancelled")
+}
+
+fn map_ureq_error(err: ureq::Error, cancel: &Option<Arc<AtomicBool>>) -> HttpError {
+    if is_cancelled(cancel) {
+        return HttpError::Cancelled;
+    }
+    HttpError::Transport(err.to_string())
+}
+
+fn map_io_error(err: io::Error, cancel: &Option<Arc<AtomicBool>>) -> HttpError {
+    if is_cancelled(cancel) {
+        return HttpError::Cancelled;
+    }
+    HttpError::Transport(err.to_string())
+}
+
+type SharedResolvedRoute = Arc<Mutex<Option<(Uri, HttpRouteDecision)>>>;
+
 struct FlClashmResolver {
     route_resolver: Option<HttpRouteResolver>,
+    resolved_route: SharedResolvedRoute,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for FlClashmResolver {
@@ -447,31 +536,39 @@ impl Resolver for FlClashmResolver {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        if let Some(resolver) = &self.route_resolver {
-            match resolver() {
-                HttpRouteDecision::Direct => {}
-                HttpRouteDecision::Socks5(ep) => {
-                    // Return the loopback proxy address so host DNS is bypassed and
-                    // Concord resolves the destination hostname over SOCKS5 ATYP=0x03.
-                    let mut addrs = self.empty();
-                    addrs.push(ep.addr);
-                    return Ok(addrs);
-                }
-                HttpRouteDecision::Unavailable(msg) => {
-                    return Err(ureq::Error::Io(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        msg,
-                    )));
-                }
-            }
+        if is_cancelled(&self.cancel) {
+            return Err(ureq::Error::Io(cancelled_io_error()));
         }
-        DefaultResolver::default().resolve(uri, config, timeout)
+        let decision = self
+            .route_resolver
+            .as_ref()
+            .map(|r| r())
+            .unwrap_or(HttpRouteDecision::Direct);
+        if let Ok(mut guard) = self.resolved_route.lock() {
+            *guard = Some((uri.clone(), decision.clone()));
+        }
+        match decision {
+            HttpRouteDecision::Direct => DefaultResolver::default().resolve(uri, config, timeout),
+            HttpRouteDecision::Socks5(ep) => {
+                // Return the loopback proxy address so host DNS is bypassed and
+                // Concord resolves the destination hostname over SOCKS5 ATYP=0x03.
+                let mut addrs = self.empty();
+                addrs.push(ep.addr);
+                Ok(addrs)
+            }
+            HttpRouteDecision::Unavailable(msg) => Err(ureq::Error::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                msg,
+            ))),
+        }
     }
 }
 
 struct FlClashmConnector {
     tls_config: Arc<ClientConfig>,
     route_resolver: Option<HttpRouteResolver>,
+    resolved_route: SharedResolvedRoute,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for FlClashmConnector {
@@ -496,11 +593,31 @@ impl Connector<()> for FlClashmConnector {
         details: &ConnectionDetails,
         _chained: Option<()>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        let decision = self
-            .route_resolver
-            .as_ref()
-            .map(|r| r())
-            .unwrap_or(HttpRouteDecision::Direct);
+        if is_cancelled(&self.cancel) {
+            return Err(ureq::Error::Io(cancelled_io_error()));
+        }
+
+        // Reuse the exact route decision captured during `resolve` for this URI so a
+        // TUN state change between `resolve` and `connect` can never dial a SOCKS5
+        // loopback address directly as HTTP/TLS.
+        let cached = self
+            .resolved_route
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .filter(|(u, _)| u == details.uri)
+            .map(|(_, d)| d);
+        let (decision, addrs_matched_direct) = match cached {
+            Some(d) => (d.clone(), matches!(d, HttpRouteDecision::Direct)),
+            None => {
+                let d = self
+                    .route_resolver
+                    .as_ref()
+                    .map(|r| r())
+                    .unwrap_or(HttpRouteDecision::Direct);
+                (d, false)
+            }
+        };
 
         let connect_timeout = match details.timeout.after {
             ureq::unversioned::transport::time::Duration::Exact(d) => Some(d),
@@ -516,10 +633,22 @@ impl Connector<()> for FlClashmConnector {
             }
             HttpRouteDecision::Socks5(ep) => {
                 let (host, port) = uri_host_and_port(details.uri)?;
-                dial_socks5_tcp(&ep, &host, port, connect_timeout).map_err(ureq::Error::Io)?
+                dial_socks5_tcp(&ep, &host, port, connect_timeout, &self.cancel)
+                    .map_err(ureq::Error::Io)?
             }
             HttpRouteDecision::Direct => {
-                connect_direct(&details.addrs, connect_timeout).map_err(ureq::Error::Io)?
+                if addrs_matched_direct {
+                    connect_direct(&details.addrs, connect_timeout, &self.cancel)
+                        .map_err(ureq::Error::Io)?
+                } else {
+                    let fresh_addrs = DefaultResolver::default().resolve(
+                        details.uri,
+                        details.config,
+                        details.timeout,
+                    )?;
+                    connect_direct(&fresh_addrs, connect_timeout, &self.cancel)
+                        .map_err(ureq::Error::Io)?
+                }
             }
         };
 
@@ -545,9 +674,8 @@ impl Connector<()> for FlClashmConnector {
             let mut conn = ClientConnection::new(Arc::clone(&self.tls_config), server_name)
                 .map_err(ureq::Error::Rustls)?;
             let mut stream = raw_stream;
-            let _ = stream.set_read_timeout(connect_timeout);
-            let _ = stream.set_write_timeout(connect_timeout);
-            conn.complete_io(&mut stream).map_err(ureq::Error::Io)?;
+            complete_tls_handshake(&mut conn, &mut stream, connect_timeout, &self.cancel)
+                .map_err(ureq::Error::Io)?;
             TransportInner::Tls(Box::new(StreamOwned::new(conn, stream)))
         } else {
             TransportInner::Plain(raw_stream)
@@ -556,6 +684,7 @@ impl Connector<()> for FlClashmConnector {
         Ok(Some(FlClashmTransport {
             buffers,
             inner,
+            cancel: self.cancel.clone(),
             _shutdown_guard: shutdown_handle,
         }))
     }
@@ -569,6 +698,7 @@ enum TransportInner {
 struct FlClashmTransport {
     buffers: LazyBuffers,
     inner: TransportInner,
+    cancel: Option<Arc<AtomicBool>>,
     _shutdown_guard: Option<Arc<TcpShutdownHandle>>,
 }
 
@@ -585,19 +715,45 @@ impl fmt::Debug for FlClashmTransport {
 }
 
 impl FlClashmTransport {
-    fn set_io_timeout(&self, timeout: NextTimeout) {
-        let dur = match timeout.after {
-            ureq::unversioned::transport::time::Duration::Exact(d) => {
-                Some(d.max(Duration::from_millis(1)))
-            }
-            ureq::unversioned::transport::time::Duration::NotHappening => None,
-        };
+    fn set_io_timeout_dur(&self, dur: Option<Duration>) {
         let sock = match &self.inner {
             TransportInner::Plain(s) => s,
             TransportInner::Tls(tls) => tls.get_ref(),
         };
         let _ = sock.set_read_timeout(dur);
         let _ = sock.set_write_timeout(dur);
+    }
+
+    fn deadline_from(timeout: NextTimeout) -> Option<Instant> {
+        match timeout.after {
+            ureq::unversioned::transport::time::Duration::Exact(d) => {
+                Some(Instant::now() + d.max(Duration::from_millis(1)))
+            }
+            ureq::unversioned::transport::time::Duration::NotHappening => None,
+        }
+    }
+
+    fn next_slice(&self, deadline: Option<Instant>) -> io::Result<Option<Duration>> {
+        if is_cancelled(&self.cancel) {
+            return Err(cancelled_io_error());
+        }
+        let remaining = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "I/O timed out"));
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        if self.cancel.is_some() {
+            Ok(Some(
+                remaining.map_or(CANCEL_POLL_SLICE, |r| r.min(CANCEL_POLL_SLICE)),
+            ))
+        } else {
+            Ok(remaining)
+        }
     }
 }
 
@@ -607,23 +763,76 @@ impl Transport for FlClashmTransport {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.set_io_timeout(timeout);
-        let output = &self.buffers.output()[..amount];
-        match &mut self.inner {
-            TransportInner::Plain(s) => s.write_all(output).map_err(ureq::Error::Io),
-            TransportInner::Tls(tls) => tls.write_all(output).map_err(ureq::Error::Io),
+        let deadline = Self::deadline_from(timeout);
+        let mut written = 0;
+        while written < amount {
+            let slice = self.next_slice(deadline).map_err(ureq::Error::Io)?;
+            self.set_io_timeout_dur(slice);
+            let chunk = &self.buffers.output()[written..amount];
+            let res = match &mut self.inner {
+                TransportInner::Plain(s) => s.write(chunk),
+                TransportInner::Tls(tls) => tls.write(chunk),
+            };
+            match res {
+                Ok(0) => {
+                    return Err(ureq::Error::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write to socket",
+                    )));
+                }
+                Ok(n) => written += n,
+                Err(err)
+                    if self.cancel.is_some()
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if is_cancelled(&self.cancel) {
+                        return Err(ureq::Error::Io(cancelled_io_error()));
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Err(ureq::Error::Io(err));
+                    }
+                }
+                Err(err) => return Err(ureq::Error::Io(err)),
+            }
         }
+        Ok(())
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.set_io_timeout(timeout);
-        let input = self.buffers.input_append_buf();
-        let n = match &mut self.inner {
-            TransportInner::Plain(s) => s.read(input).map_err(ureq::Error::Io)?,
-            TransportInner::Tls(tls) => tls.read(input).map_err(ureq::Error::Io)?,
-        };
-        self.buffers.input_appended(n);
-        Ok(n > 0)
+        let deadline = Self::deadline_from(timeout);
+        loop {
+            let slice = self.next_slice(deadline).map_err(ureq::Error::Io)?;
+            self.set_io_timeout_dur(slice);
+            let input = self.buffers.input_append_buf();
+            let res = match &mut self.inner {
+                TransportInner::Plain(s) => s.read(input),
+                TransportInner::Tls(tls) => tls.read(input),
+            };
+            match res {
+                Ok(n) => {
+                    self.buffers.input_appended(n);
+                    return Ok(n > 0);
+                }
+                Err(err)
+                    if self.cancel.is_some()
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if is_cancelled(&self.cancel) {
+                        return Err(ureq::Error::Io(cancelled_io_error()));
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Err(ureq::Error::Io(err));
+                    }
+                }
+                Err(err) => return Err(ureq::Error::Io(err)),
+            }
+        }
     }
 
     fn is_open(&mut self) -> bool {
@@ -656,11 +865,28 @@ fn uri_host_and_port(uri: &Uri) -> Result<(String, u16), ureq::Error> {
     Ok((host, port))
 }
 
-fn connect_direct(addrs: &ResolvedSocketAddrs, timeout: Option<Duration>) -> io::Result<TcpStream> {
+fn connect_direct(
+    addrs: &ResolvedSocketAddrs,
+    timeout: Option<Duration>,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> io::Result<TcpStream> {
+    let deadline = timeout.map(|t| Instant::now() + t);
     let mut last_err = None;
     for addr in addrs.iter().copied() {
-        let attempt = match timeout {
-            Some(t) => TcpStream::connect_timeout(&addr, t),
+        if is_cancelled(cancel) {
+            return Err(cancelled_io_error());
+        }
+        let attempt = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TCP connect timed out",
+                    ));
+                }
+                TcpStream::connect_timeout(&addr, remaining)
+            }
             None => TcpStream::connect(addr),
         };
         match attempt {
@@ -671,19 +897,87 @@ fn connect_direct(addrs: &ResolvedSocketAddrs, timeout: Option<Duration>) -> io:
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no addresses")))
 }
 
+fn complete_tls_handshake(
+    conn: &mut ClientConnection,
+    stream: &mut TcpStream,
+    timeout: Option<Duration>,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
+    let deadline = timeout.map(|t| Instant::now() + t);
+    while conn.is_handshaking() {
+        if is_cancelled(cancel) {
+            return Err(cancelled_io_error());
+        }
+        let remaining = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TLS handshake timed out",
+                    ));
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        let slice = if cancel.is_some() {
+            Some(remaining.map_or(CANCEL_POLL_SLICE, |r| r.min(CANCEL_POLL_SLICE)))
+        } else {
+            remaining
+        };
+        let _ = stream.set_read_timeout(slice);
+        let _ = stream.set_write_timeout(slice);
+        match conn.complete_io(stream) {
+            Ok(_) => {}
+            Err(err)
+                if cancel.is_some()
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_io_error());
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Dials `dest_host:dest_port` through an RFC 1928 / RFC 1929 SOCKS5 endpoint.
 fn dial_socks5_tcp(
     ep: &Socks5Endpoint,
     dest_host: &str,
     dest_port: u16,
     timeout: Option<Duration>,
+    cancel: &Option<Arc<AtomicBool>>,
 ) -> io::Result<TcpStream> {
-    let mut stream = match timeout {
-        Some(t) => TcpStream::connect_timeout(&ep.addr, t)?,
+    if is_cancelled(cancel) {
+        return Err(cancelled_io_error());
+    }
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut stream = match deadline {
+        Some(dl) => {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "SOCKS5 connect timed out",
+                ));
+            }
+            TcpStream::connect_timeout(&ep.addr, remaining)?
+        }
         None => TcpStream::connect(ep.addr)?,
     };
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+    let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+    let _ = stream.set_read_timeout(remaining);
+    let _ = stream.set_write_timeout(remaining);
 
     let has_auth = ep.username.as_deref().is_some_and(|u| !u.is_empty());
 

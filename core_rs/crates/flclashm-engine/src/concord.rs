@@ -1405,6 +1405,23 @@ impl EngineAdapter for ConcordEngineAdapter {
         Ok(true)
     }
 
+    async fn live_selections(&self) -> Option<BTreeMap<String, String>> {
+        if !self.engine.is_initialized() {
+            return None;
+        }
+        let views = self.engine.proxy_views();
+        let mut out = BTreeMap::new();
+        for (name, view) in &views.proxies {
+            if let ProxyView::Group(group) = view
+                && let Some(now) = &group.now
+                && !now.is_empty()
+            {
+                out.insert(name.as_ref().to_owned(), now.to_string());
+            }
+        }
+        Some(out)
+    }
+
     async fn apply_selection(
         &self,
         old: &EngineConfig,
@@ -1425,9 +1442,10 @@ impl EngineAdapter for ConcordEngineAdapter {
             .as_object()
             .map(extract_selected_map)
             .unwrap_or_default();
+        let live_selected = self.live_selections().await.unwrap_or_default();
 
         for (group, target) in &next_selected {
-            if old_selected.get(group) != Some(target) {
+            if live_selected.get(group) != Some(target) || old_selected.get(group) != Some(target) {
                 self.select_proxy(group, target).await?;
             }
         }

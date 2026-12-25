@@ -184,8 +184,6 @@ AndroidArch _requireArch(String name) {
 Future<void> _buildAndroidCore({
   required List<AndroidArch> arches,
 }) async {
-  final ndkRoot = _resolveNdkRoot();
-  _findNdkBinDir(ndkRoot);
   final targetRoot = Directory(_projectPath(_libclashDir));
   if (!targetRoot.existsSync()) {
     targetRoot.createSync(recursive: true);
@@ -205,8 +203,6 @@ Future<void> _buildAndroidCore({
         _projectPath('tool', 'build_flclashm.sh'),
         '--arch',
         arch.cliName,
-        '--ndk',
-        ndkRoot,
         '--release',
         '--out',
         outFile,

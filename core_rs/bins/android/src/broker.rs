@@ -112,6 +112,34 @@ impl AndroidPlatformBroker {
             guard.insert(id.clone(), tx);
         }
 
+        struct PendingGuard<'a> {
+            broker: &'a AndroidPlatformBroker,
+            id: String,
+            armed: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let removed = self
+                    .broker
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&self.id)
+                    .is_some();
+                if removed {
+                    self.broker.send_cancel(&self.id);
+                }
+            }
+        }
+        let mut pending_guard = PendingGuard {
+            broker: self,
+            id: id.clone(),
+            armed: true,
+        };
+
         let payload = if input.is_null() {
             json!({
                 "id": id,
@@ -146,17 +174,10 @@ impl AndroidPlatformBroker {
             },
         };
 
-        if result.is_err() {
-            let removed = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&id)
-                .is_some();
-            if removed {
-                self.send_cancel(&id);
-            }
+        if result.is_ok() {
+            pending_guard.armed = false;
         }
+        drop(pending_guard);
 
         result
     }

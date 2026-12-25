@@ -7,13 +7,13 @@
 //! - On-disk cached remote resolver lists for StormDNS / Soar.
 //! - Isolated `:validator` verification (`engine.validate`) of compiled configs.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use flclashm_compiler::{
@@ -31,6 +31,8 @@ use crate::broker::AndroidPlatformBroker;
 const ACCESS_CONTROL_SETTING_KEY: &str = "vpn.access-control";
 const MAX_LIST_BYTES: usize = 4 << 20;
 const LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const LIST_BG_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
+const LIST_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const PLATFORM_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 static VALIDATION_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -54,6 +56,7 @@ pub struct AndroidProfileCompiler {
     broker: Arc<AndroidPlatformBroker>,
     rt: tokio::runtime::Handle,
     validate_via_host: bool,
+    refresh_attempts: Arc<Mutex<HashMap<PathBuf, Instant>>>,
 }
 
 impl AndroidProfileCompiler {
@@ -84,6 +87,23 @@ impl AndroidProfileCompiler {
             broker,
             rt,
             validate_via_host,
+            refresh_attempts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn with_shared_refresh_state(&self) -> Self {
+        Self {
+            home_dir: self.home_dir.clone(),
+            profiles_dir: self.profiles_dir.clone(),
+            self_packages: self.self_packages.clone(),
+            port_offset: self.port_offset,
+            service_key: self.service_key,
+            user_agent: self.user_agent.clone(),
+            http_client: Arc::clone(&self.http_client),
+            broker: Arc::clone(&self.broker),
+            rt: self.rt.clone(),
+            validate_via_host: self.validate_via_host,
+            refresh_attempts: Arc::clone(&self.refresh_attempts),
         }
     }
 
@@ -271,15 +291,17 @@ impl AndroidProfileCompiler {
         if path.is_file()
             && let Ok(cached) = fs::read_to_string(&path)
         {
+            self.schedule_background_refresh(path, address);
             return Ok(cached);
         }
 
         // Reuse existing Go package-list cache (`profiles/providers/<profile>/packages/<md5(url)>`)
-        // before attempting any network fetch so migrated profiles work offline immediately.
+        // immediately so migrated profiles work offline, and refresh in background with rate limiting.
         if subdir == "package-lists"
-            && let Some(cached) =
+            && let Some((legacy_path, cached)) =
                 read_legacy_go_package_list_cache(&self.profiles_dir, scope, address)
         {
+            self.schedule_background_refresh(legacy_path, address);
             return Ok(cached);
         }
 
@@ -298,31 +320,19 @@ impl AndroidProfileCompiler {
             max_body_bytes: MAX_LIST_BYTES,
         };
         let resp = if let Some(token) = cancel {
-            let client = Arc::clone(&self.http_client);
-            let token_owned = token.clone();
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            self.rt.spawn(async move {
-                let fetch = tokio::task::spawn_blocking(move || client.get(&req));
-                let outcome = tokio::select! {
-                    biased;
-                    () = token_owned.cancelled() => Err("cancelled".to_owned()),
-                    joined = fetch => match joined {
-                        Ok(Ok(resp)) => Ok(resp),
-                        Ok(Err(err)) => Err(err.to_string()),
-                        Err(err) => Err(err.to_string()),
-                    },
-                };
-                let _ = tx.send(outcome);
+            let cancel_flag = Arc::new(AtomicBool::new(token.is_cancelled()));
+            let watcher_flag = Arc::clone(&cancel_flag);
+            let watcher_token = token.clone();
+            let watcher = self.rt.spawn(async move {
+                watcher_token.cancelled().await;
+                watcher_flag.store(true, Ordering::SeqCst);
             });
-            rx.recv()
-                .unwrap_or_else(|_| Err("download worker terminated".to_owned()))
-                .map_err(|err| {
-                    if err == "cancelled" {
-                        err
-                    } else {
-                        format!("download list {address}: {err}")
-                    }
-                })?
+            let res = self.http_client.get_cancellable(&req, Some(cancel_flag));
+            watcher.abort();
+            res.map_err(|err| match err {
+                flclashm_service::HttpError::Cancelled => "cancelled".to_owned(),
+                other => format!("download list {address}: {other}"),
+            })?
         } else {
             self.http_client
                 .get(&req)
@@ -337,27 +347,51 @@ impl AndroidProfileCompiler {
             return Err("cancelled".to_owned());
         }
 
-        let _ = fs::create_dir_all(&dir);
-        let tmp = dir.join(format!(
-            "{key_hex}.{}.{}.tmp",
-            std::process::id(),
-            VALIDATION_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        if let Ok(mut file) = fs::File::create(&tmp) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-            }
-            if file.write_all(body.as_bytes()).is_ok() && file.sync_all().is_ok() {
-                drop(file);
-                let _ = fs::rename(&tmp, &path);
-            } else {
-                drop(file);
-                let _ = fs::remove_file(&tmp);
-            }
+        write_cached_list_atomic(&path, &body);
+        if let Ok(mut attempts) = self.refresh_attempts.lock() {
+            attempts.insert(path, Instant::now());
         }
         Ok(body)
+    }
+
+    /// Triggers a rate-limited (at most once per 15 minutes per path) background HTTP
+    /// refresh for a cached package/resolver list without stalling offline compilation.
+    fn schedule_background_refresh(&self, target_path: PathBuf, address: &str) {
+        let now = Instant::now();
+        {
+            let mut attempts = self
+                .refresh_attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if attempts.get(&target_path).is_some_and(|prev| {
+                now.saturating_duration_since(*prev) < LIST_REFRESH_MIN_INTERVAL
+            }) {
+                return;
+            }
+            attempts.insert(target_path.clone(), now);
+        }
+
+        let client = Arc::clone(&self.http_client);
+        let url = address.to_owned();
+        let user_agent = self.user_agent.clone();
+        self.rt.spawn_blocking(move || {
+            let mut headers = BTreeMap::new();
+            if !user_agent.is_empty() {
+                headers.insert("User-Agent".to_owned(), user_agent);
+            }
+            let req = HttpRequest {
+                url,
+                headers,
+                timeout: LIST_BG_REFRESH_TIMEOUT,
+                max_body_bytes: MAX_LIST_BYTES,
+            };
+            if let Ok(resp) = client.get(&req)
+                && (200..300).contains(&resp.status)
+            {
+                let body = String::from_utf8_lossy(&resp.body);
+                write_cached_list_atomic(&target_path, &body);
+            }
+        });
     }
 
     fn validate_through_host_sync(
@@ -439,34 +473,39 @@ impl AsyncPlanCompiler for AndroidProfileCompiler {
                 .map_err(|err| CompilerError::InvalidJson(err.to_string()))?
         };
 
-        let home_dir = self.home_dir.clone();
-        let profiles_dir = self.profiles_dir.clone();
-        let self_packages = self.self_packages.clone();
-        let port_offset = self.port_offset;
-        let service_key = self.service_key;
-        let user_agent = self.user_agent.clone();
-        let http_client = Arc::clone(&self.http_client);
-        let broker = Arc::clone(&self.broker);
-        let rt = self.rt.clone();
-        let validate_via_host = self.validate_via_host;
-
+        let worker = self.with_shared_refresh_state();
         tokio::task::spawn_blocking(move || {
-            let worker = AndroidProfileCompiler::new(
-                home_dir,
-                profiles_dir,
-                self_packages,
-                port_offset,
-                service_key,
-                user_agent,
-                http_client,
-                broker,
-                rt,
-                validate_via_host,
-            );
             worker.compile_sync(&compile_input, generation, Some(&cancel))
         })
         .await
         .map_err(|err| CompilerError::ValidationFailed(err.to_string()))?
+    }
+}
+
+fn write_cached_list_atomic(path: &Path, body: &str) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(dir);
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("list");
+    let tmp = dir.join(format!(
+        ".{stem}.{}.{}.tmp",
+        std::process::id(),
+        VALIDATION_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Ok(mut file) = fs::File::create(&tmp) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        if file.write_all(body.as_bytes()).is_ok() && file.sync_all().is_ok() {
+            drop(file);
+            let _ = fs::rename(&tmp, path);
+        } else {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -477,14 +516,14 @@ fn read_legacy_go_package_list_cache(
     profiles_dir: &Path,
     scope: &str,
     address: &str,
-) -> Option<String> {
+) -> Option<(PathBuf, String)> {
     let md5_name = md5_hex(address.as_bytes());
     let providers_dir = profiles_dir.join("providers");
 
     if !scope.is_empty() && scope != "validation" {
         let exact = providers_dir.join(scope).join("packages").join(&md5_name);
         if let Some(body) = read_bounded_utf8_file(&exact, MAX_LIST_BYTES) {
-            return Some(body);
+            return Some((exact, body));
         }
     }
 
@@ -501,7 +540,7 @@ fn read_legacy_go_package_list_cache(
             }
             let candidate = dir.join("packages").join(&md5_name);
             if let Some(body) = read_bounded_utf8_file(&candidate, MAX_LIST_BYTES) {
-                return Some(body);
+                return Some((candidate, body));
             }
         }
     }

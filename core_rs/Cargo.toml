@@ -45,8 +45,103 @@ allow_attributes_without_reason = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [profile.release]
-strip = "symbols"
+opt-level = "z"
+lto = "thin"
 panic = "unwind"
+strip = true
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.mio]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.concord-config]
+opt-level = "s"
+
+[profile.release.package.concord-rules]
+opt-level = "s"
+
+[profile.release.package.concord-tun]
+opt-level = 3
+
+[profile.release.package.concord-netstack]
+opt-level = 3
+
+[profile.release.package.concord-net]
+opt-level = 3
+
+[profile.release.package.concord-tunnel]
+opt-level = 3
+
+[profile.release.package.concord-common]
+opt-level = 3
+
+[profile.release.package.concord-proxy]
+opt-level = 3
+
+[profile.release.package.concord-quic]
+opt-level = 3
+
+[profile.release.package.concord-mesh]
+opt-level = 3
+
+[profile.release.package.concord-transport]
+opt-level = 3
+
+[profile.release.package.concord-tls]
+opt-level = 3
+
+[profile.release.package.concord-inbound]
+opt-level = 3
+
+[profile.release.package.concord-download]
+opt-level = 3
+
+[profile.release.package.concord-group]
+opt-level = 3
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+
+[profile.release.package.boring-sys]
+opt-level = 3
+
+[profile.release.package.regex-syntax]
+opt-level = 3
+
+[profile.release.package.fancy-regex]
+opt-level = 3
+
+[profile.release.package.ruzstd]
+opt-level = 3
+
+[profile.release.package.rquickjs-sys]
+opt-level = 2
 
 [patch.crates-io]
 cpufeatures = { path = "../third_party/concord/vendor/cpufeatures" }

@@ -108,6 +108,10 @@ pub struct ServiceOptions {
     pub legacy_running: bool,
     pub legacy_time_zone: String,
     pub legacy_utc_offset: i32,
+    /// When `true`, [`BackendService::open_with_options`] skips launching boot
+    /// resume/recovery commands so the host can publish the backend handle first
+    /// and then invoke [`BackendService::start_boot_resume`].
+    pub defer_boot_resume: bool,
     pub read_legacy_source: Option<LegacySourceReader>,
     pub read_provider_resource: Option<ProviderResourceReader>,
     pub read_proxy_definition: Option<ProxyDefinitionReader>,
@@ -142,6 +146,7 @@ impl ServiceOptions {
             legacy_running: false,
             legacy_time_zone: String::new(),
             legacy_utc_offset: 0,
+            defer_boot_resume: false,
             read_legacy_source: None,
             read_provider_resource: None,
             read_proxy_definition: None,
@@ -434,8 +439,16 @@ impl BackendService {
                 known_runtime_op_order: VecDeque::new(),
             }),
         };
-        service.run_boot_resume()?;
+        if !options.defer_boot_resume {
+            service.run_boot_resume()?;
+        }
         Ok(service)
+    }
+
+    /// Executes deferred boot resume / cold-start VPN recovery after the host
+    /// has published the backend instance (preventing `getAndroidVpnOptions` races).
+    pub fn start_boot_resume(&self) -> Result<(), ServiceError> {
+        self.run_boot_resume()
     }
 
     fn run_boot_resume(&self) -> Result<(), ServiceError> {
@@ -448,7 +461,9 @@ impl BackendService {
         if applied.is_none() && bootstrap {
             if let Some((profile_id, has_url)) = self.current_missing_source_profile() {
                 // Consume the one-time legacy resume before starting network work.
-                // Never start VPN with a default profile in place of the missing one.
+                // Capture current generation before spawning so an explicit `stop`
+                // while downloading rejects the stale deferred `connect`.
+                let expected_generation = self.runtime.snapshot().generation;
                 self.disable_bootstrap()?;
                 if has_url {
                     let profiles = Arc::clone(&self.profiles);
@@ -468,7 +483,7 @@ impl BackendService {
                                     &new_id("boot"),
                                     "connect",
                                     Some(input),
-                                    None,
+                                    Some(expected_generation),
                                 );
                             }
                         });
@@ -490,9 +505,18 @@ impl BackendService {
             return Ok(());
         }
 
-        if applied.is_some() && bootstrap {
-            self.disable_bootstrap()?;
-        } else if applied.is_none() && !bootstrap && self.runtime.snapshot().desired_running {
+        if applied.is_some() {
+            if bootstrap {
+                self.disable_bootstrap()?;
+            }
+            if self.runtime.snapshot().desired_running {
+                // Cold-start recovery for an already-confirmed running plan on disk
+                // (matching Go `service.go:272-304`).
+                self.runtime
+                    .submit_runtime(&new_id("boot"), "recover", None, None)
+                    .map_err(|err| ServiceError::Storage(StorageError::Backend(err.message)))?;
+            }
+        } else if !bootstrap && self.runtime.snapshot().desired_running {
             // Withdraw an unconfirmed first-connect running intent when no plan ever committed.
             let _ = self
                 .runtime
@@ -1548,13 +1572,17 @@ impl BackendService {
             };
             let message = match self.read_source_param(&p.source, &p.token) {
                 Ok(src) => {
-                    if !p.age_secret_key.is_empty() {
-                        "encrypted profile decoder is unavailable".to_owned()
+                    let decoded = if !p.age_secret_key.is_empty() {
+                        crate::subscriptions::decode_age_profile(&src, &p.age_secret_key)
                     } else {
-                        match (self.validate_source)(&src) {
+                        Ok(src)
+                    };
+                    match decoded {
+                        Ok(plain) => match (self.validate_source)(&plain) {
                             Ok(()) => String::new(),
                             Err(err) => err,
-                        }
+                        },
+                        Err(err) => err,
                     }
                 }
                 Err(err) => err,
@@ -2046,17 +2074,18 @@ impl BackendService {
                 let Some(mut metadata) = p.metadata else {
                     return Err(CommandFailure::failed("profile metadata is required"));
                 };
-                if !p.age_secret_key.is_empty() {
-                    return Err(CommandFailure::failed(
-                        "encrypted profile decoder is unavailable",
-                    ));
-                }
                 let bytes = self.blobs.read_all_bounded(&p.token, MAX_PROFILE_BYTES)?;
-                let source = String::from_utf8(bytes)
+                let raw_source = String::from_utf8(bytes)
                     .map_err(|_| CommandFailure::failed("source must be bounded UTF-8"))?;
-                if !p.age_secret_key.is_empty() {
+                let source = if !p.age_secret_key.is_empty() {
+                    let decoded =
+                        crate::subscriptions::decode_age_profile(&raw_source, &p.age_secret_key)
+                            .map_err(CommandFailure::failed)?;
                     metadata.insert("ageSecretKey".to_owned(), Value::String(p.age_secret_key));
-                }
+                    decoded
+                } else {
+                    raw_source
+                };
                 let nested = json!({
                     "metadata": metadata,
                     "source": source,
@@ -3079,18 +3108,19 @@ impl BackendService {
         let Some(expected) = p.expected_revision else {
             return Err(CommandFailure::failed("expectedRevision is required"));
         };
-        if !p.age_secret_key.is_empty() {
-            return Err(CommandFailure::failed(
-                "encrypted profile decoder is unavailable",
-            ));
-        }
         let snapshot = self.profiles.snapshot();
         if snapshot.revision != expected {
             return Err(CommandFailure::conflict("profile revision changed"));
         }
-        let source = self
+        let raw_source = self
             .read_source_param(&p.source, &p.token)
             .map_err(CommandFailure::failed)?;
+        let source = if !p.age_secret_key.is_empty() {
+            crate::subscriptions::decode_age_profile(&raw_source, &p.age_secret_key)
+                .map_err(CommandFailure::failed)?
+        } else {
+            raw_source
+        };
 
         let mut config = if p.links {
             let proxies = decode_links(&source).map_err(CommandFailure::failed)?;

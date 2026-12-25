@@ -2033,6 +2033,7 @@ name = "flclashm-service"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "age",
  "argon2 0.5.3",
  "base64 0.22.1",
  "chrono",

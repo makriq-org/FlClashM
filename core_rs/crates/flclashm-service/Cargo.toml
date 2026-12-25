@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 aes-gcm = "0.10"
+age = { version = "0.13.0", default-features = false, features = ["armor", "legacy-decrypt"] }
 argon2 = "0.5"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
@@ -39,4 +40,5 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 rquickjs = { version = "0.14", default-features = false, features = ["bindgen"] }
 
 [dev-dependencies]
+age = { version = "0.13.0", default-features = false, features = ["armor", "legacy"] }
 flclashm-platform = { workspace = true, features = ["test-support"] }

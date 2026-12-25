@@ -55,10 +55,13 @@ const DEFAULT_IPV6_ADDRESS: &str = "fdfe:dcba:9876::1/126";
 const DEFAULT_DNS_ADDRESS: &str = "172.19.0.2";
 const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const PLATFORM_TIMEOUT: Duration = Duration::from_secs(60);
+const SERVICE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TUNNEL_HTTP_TIMEOUT_MS: u64 = 60_000;
 const MAX_TUNNEL_HTTP_TIMEOUT_MS: u64 = 600_000;
 const DEFAULT_TUNNEL_HTTP_MAX_LEN: usize = 16 << 20;
 const MAX_TUNNEL_HTTP_MAX_LEN: usize = 256 << 20;
+
+static TUNNEL_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Trusted Android application package names permitted to open the backend.
 pub const ALLOWED_BACKEND_PACKAGES: [&str; 8] = [
@@ -442,7 +445,7 @@ impl PlatformLifecycleAdapter for AndroidPlatformLifecycle {
             .call(
                 "service.release",
                 json!({ "operationId": operation_id }),
-                PLATFORM_TIMEOUT,
+                SERVICE_RELEASE_TIMEOUT,
                 None,
             )
             .await?;
@@ -1494,6 +1497,9 @@ impl AndroidBackendRuntime {
         svc_opts.legacy_running = options.legacy_running;
         svc_opts.legacy_time_zone = options.time_zone.clone();
         svc_opts.legacy_utc_offset = options.utc_offset;
+        // Defer boot resume / cold-start recovery until after `self.open` is published
+        // so `getAndroidVpnOptions()` can never observe an empty backend slot.
+        svc_opts.defer_boot_resume = true;
 
         let compiler_for_validate = Arc::clone(&compiler);
         svc_opts.validate_source = Some(Arc::new(move |src: &str| {
@@ -1638,16 +1644,26 @@ impl AndroidBackendRuntime {
             log_task,
         });
 
-        let _guard = self
-            .open_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut slot = self
-            .open
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.is_none() {
-            *slot = Some(open_backend);
+        let published = {
+            let _guard = self
+                .open_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut slot = self
+                .open
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(Arc::clone(&open_backend));
+                true
+            } else {
+                false
+            }
+        };
+
+        if published && let Err(err) = open_backend.service.start_boot_resume() {
+            self.shutdown_backend().await;
+            return Err(format!("open backend boot resume: {err}"));
         }
         Ok(())
     }
@@ -2284,13 +2300,28 @@ impl AndroidBackendRuntime {
             written_len: u64,
         }
 
-        let cancel_flag_blocking = Arc::clone(&cancel_flag);
-        let outcome: Result<TunnelHttpOutcome, String> = tokio::select! {
-            () = cancel.cancelled() => {
-                cancel_flag.store(true, Ordering::SeqCst);
-                Err("request cancelled".to_owned())
+        let part_path = if !target_path.is_empty() {
+            let seq = TUNNEL_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+            let req_tag: String = req_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(48)
+                .collect();
+            if req_tag.is_empty() {
+                format!("{target_path}.part.{}.{seq}", std::process::id())
+            } else {
+                format!("{target_path}.part.{req_tag}.{seq}")
             }
-            res = tokio::task::spawn_blocking(move || -> Result<TunnelHttpOutcome, String> {
+        } else {
+            String::new()
+        };
+
+        let has_target_path = !target_path.is_empty();
+        let publish_guard = Arc::new(Mutex::new(false));
+        let publish_guard_blocking = Arc::clone(&publish_guard);
+        let cancel_flag_blocking = Arc::clone(&cancel_flag);
+        let mut blocking =
+            tokio::task::spawn_blocking(move || -> Result<TunnelHttpOutcome, String> {
                 let req = StreamingHttpRequest {
                     method,
                     url,
@@ -2299,10 +2330,10 @@ impl AndroidBackendRuntime {
                     timeout: Duration::from_millis(timeout_ms),
                     max_redirects: 5,
                     max_response_bytes: max_len as u64,
-                    cancel: Some(cancel_flag_blocking),
+                    cancel: Some(Arc::clone(&cancel_flag_blocking)),
                 };
                 if !target_path.is_empty() {
-                    let mut file = fs::File::create(&target_path)
+                    let mut file = fs::File::create(&part_path)
                         .map_err(|err| format!("create response file: {err}"))?;
                     let stream_res = client.execute_streaming(&req, |chunk| {
                         file.write_all(chunk)
@@ -2312,20 +2343,33 @@ impl AndroidBackendRuntime {
                         .flush()
                         .map_err(|err| format!("flush response file: {err}"));
                     drop(file);
+                    let cancelled = publish_guard_blocking
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if *cancelled || cancel_flag_blocking.load(Ordering::SeqCst) {
+                        let _ = fs::remove_file(&part_path);
+                        return Err("request cancelled".to_owned());
+                    }
                     match (stream_res, flush_res) {
-                        (Ok(meta), Ok(())) => Ok(TunnelHttpOutcome {
-                            status: meta.status,
-                            headers: meta.headers,
-                            final_url: meta.final_url,
-                            body: Vec::new(),
-                            written_len: meta.written_len,
-                        }),
+                        (Ok(meta), Ok(())) => {
+                            if let Err(err) = fs::rename(&part_path, &target_path) {
+                                let _ = fs::remove_file(&part_path);
+                                return Err(format!("publish response file: {err}"));
+                            }
+                            Ok(TunnelHttpOutcome {
+                                status: meta.status,
+                                headers: meta.headers,
+                                final_url: meta.final_url,
+                                body: Vec::new(),
+                                written_len: meta.written_len,
+                            })
+                        }
                         (Err(err), _) => {
-                            let _ = fs::remove_file(&target_path);
+                            let _ = fs::remove_file(&part_path);
                             Err(err.to_string())
                         }
                         (Ok(_), Err(err)) => {
-                            let _ = fs::remove_file(&target_path);
+                            let _ = fs::remove_file(&part_path);
                             Err(err)
                         }
                     }
@@ -2337,6 +2381,9 @@ impl AndroidBackendRuntime {
                             Ok(())
                         })
                         .map_err(|err| err.to_string())?;
+                    if cancel_flag_blocking.load(Ordering::SeqCst) {
+                        return Err("request cancelled".to_owned());
+                    }
                     Ok(TunnelHttpOutcome {
                         status: meta.status,
                         headers: meta.headers,
@@ -2345,7 +2392,28 @@ impl AndroidBackendRuntime {
                         written_len: 0,
                     })
                 }
-            }) => match res {
+            });
+        let outcome: Result<TunnelHttpOutcome, String> = tokio::select! {
+            () = cancel.cancelled() => {
+                {
+                    let mut cancelled = publish_guard
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *cancelled = true;
+                }
+                cancel_flag.store(true, Ordering::SeqCst);
+                if has_target_path {
+                    // Wait for the blocking streaming task to observe cancellation,
+                    // close the file handle, and remove `part_path` before returning.
+                    match blocking.await {
+                        Ok(inner) => inner,
+                        Err(_) => Err("request cancelled".to_owned()),
+                    }
+                } else {
+                    Err("request cancelled".to_owned())
+                }
+            }
+            res = &mut blocking => match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err.to_string()),
             }

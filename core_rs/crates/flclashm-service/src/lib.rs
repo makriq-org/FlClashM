@@ -3457,4 +3457,177 @@ rules:
             "missing selected profile must not start VPN with a default profile"
         );
     }
+
+    #[test]
+    #[allow(
+        deprecated,
+        reason = "test exercises X25519 age profiles, which match Go's filippo.io/age X25519 subscription format"
+    )]
+    fn age_profile_decryption_and_cold_start_recover_and_expected_generation() {
+        use age::secrecy::ExposeSecret as _;
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Armored age profile decrypts with matching identity; plain YAML passes through; PQ rejected.
+        let identity = age::x25519::Identity::generate();
+        let secret_str = identity.to_string();
+        let plain_yaml = "dns: {enable: false}\nrules: ['MATCH,DIRECT']\n";
+        let armored = age::encrypt_and_armor(&identity.to_public(), plain_yaml.as_bytes()).unwrap();
+        let decrypted =
+            crate::subscriptions::decode_age_profile(&armored, secret_str.expose_secret()).unwrap();
+        assert_eq!(decrypted, plain_yaml);
+        assert_eq!(
+            crate::subscriptions::decode_age_profile(plain_yaml, secret_str.expose_secret())
+                .unwrap(),
+            plain_yaml
+        );
+        let wrong_id = age::x25519::Identity::generate();
+        assert!(
+            crate::subscriptions::decode_age_profile(
+                &armored,
+                wrong_id.to_string().expose_secret()
+            )
+            .is_err()
+        );
+        assert!(crate::subscriptions::verify_age_secret_key("AGE-SECRET-KEY-PQ-1FAKE").is_err());
+
+        // 2. Active stalling HTTP download is interrupted promptly when cancel flag is raised.
+        let stall_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stall_addr = stall_ln.local_addr().unwrap();
+        let server_saw_eof = Arc::new(AtomicBool::new(false));
+        let eof_clone = Arc::clone(&server_saw_eof);
+        let _stall_srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = stall_ln.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                // Hold connection open without sending response until client closes.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut sink = [0u8; 64];
+                loop {
+                    match stream.read(&mut sink) {
+                        Ok(0) | Err(_) => {
+                            eof_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let start = std::time::Instant::now();
+        let client = crate::http::RustlsHttpClient::new();
+        let res = client.get_cancellable(
+            &crate::http::HttpRequest {
+                url: format!("http://{stall_addr}/stall"),
+                headers: BTreeMap::new(),
+                timeout: Duration::from_secs(10),
+                max_body_bytes: 1024,
+            },
+            Some(cancel_flag),
+        );
+        assert!(
+            matches!(res, Err(crate::http::HttpError::Cancelled)),
+            "stalling HTTP request must return Cancelled, got: {res:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancellation must interrupt socket promptly, elapsed={:?}",
+            start.elapsed()
+        );
+
+        // 3. Cold-start with applied plan and desired_running=true submits `recover`.
+        struct AppliedRunningDelegate {
+            plan: Arc<RuntimePlan>,
+            submitted: Mutex<Vec<(String, Option<u64>)>>,
+        }
+        impl RuntimeDelegate for AppliedRunningDelegate {
+            fn snapshot(&self) -> RuntimeSnapshot {
+                RuntimeSnapshot {
+                    instance_id: "inst-cold".to_owned(),
+                    api_version: API_VERSION,
+                    seq: 1,
+                    nodes: Vec::new(),
+                    nodes_generation: 0,
+                    generation: 4,
+                    applied_generation: 4,
+                    desired_running: true,
+                    applied_running: true,
+                    suspended: false,
+                    network_ssid: None,
+                    network_transport: None,
+                    observed: RuntimeObservation {
+                        state: RuntimeState::Unknown,
+                        message: None,
+                        reason: None,
+                    },
+                    operation_id: None,
+                    started_at: None,
+                }
+            }
+            fn applied(&self) -> Option<(Arc<RuntimePlan>, Value)> {
+                Some((Arc::clone(&self.plan), json!({})))
+            }
+            fn runtime_inputs(&self) -> (Option<Value>, Option<Value>) {
+                (None, None)
+            }
+            fn operation(&self, _id: &str) -> Option<Receipt> {
+                None
+            }
+            fn cancel(&self, _id: &str) -> bool {
+                false
+            }
+            fn submit_runtime(
+                &self,
+                op_id: &str,
+                method: &str,
+                _input: Option<CompileInput>,
+                expected_generation: Option<u64>,
+            ) -> Result<Receipt, RuntimeDelegateError> {
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push((method.to_owned(), expected_generation));
+                Ok(Receipt::accepted(op_id, method))
+            }
+            fn submit_engine_command(
+                &self,
+                op_id: &str,
+                _command: EngineCommand,
+            ) -> Result<Receipt, RuntimeDelegateError> {
+                Ok(Receipt::accepted(op_id, "engine.command"))
+            }
+        }
+        let compiled_plan = flclashm_compiler::ProfileCompiler::compile(
+            &DefaultProfileCompiler::default(),
+            &CompileInput::default(),
+            4,
+        )
+        .unwrap();
+        let cold_rt = Arc::new(AppliedRunningDelegate {
+            plan: compiled_plan,
+            submitted: Mutex::new(Vec::new()),
+        });
+        let mut cold_opts = ServiceOptions::new(
+            "inst-cold",
+            Arc::new(MockPlatformHost::new("/tmp/flclashm-cold")),
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::new(InMemoryStore::new()),
+        );
+        cold_opts.runtime = Some(Arc::clone(&cold_rt) as Arc<dyn RuntimeDelegate>);
+        cold_opts.defer_boot_resume = true;
+        let cold_svc = BackendService::open_with_options(cold_opts).unwrap();
+        assert!(
+            cold_rt.submitted.lock().unwrap().is_empty(),
+            "defer_boot_resume must not submit before start_boot_resume"
+        );
+        cold_svc.start_boot_resume().unwrap();
+        let cold_calls = cold_rt.submitted.lock().unwrap();
+        assert_eq!(cold_calls.len(), 1);
+        assert_eq!(cold_calls[0].0, "recover");
+    }
 }

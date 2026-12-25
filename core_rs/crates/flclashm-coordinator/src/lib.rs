@@ -1200,23 +1200,15 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
     };
 
     if hold_attempted {
+        // Spawn `end_operation` so awaiting a bounded 5 s window for receipt publication
+        // never drops or aborts the underlying platform broker future mid-flight.
+        let platform = Arc::clone(&env.platform);
+        let op_id = exec.operation_id.clone();
+        let release_handle = tokio::spawn(async move {
+            let _ = platform.end_operation(&op_id).await;
+        });
         if hold_acquired {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                env.platform.end_operation(&exec.operation_id),
-            )
-            .await;
-        } else {
-            // `begin_operation` may have timed out after the host already acquired the
-            // foreground hold. Release asynchronously with a short timeout so the hold
-            // cannot leak without stalling final receipt publication.
-            let platform = Arc::clone(&env.platform);
-            let op_id = exec.operation_id.clone();
-            tokio::spawn(async move {
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), platform.end_operation(&op_id))
-                        .await;
-            });
+            let _ = tokio::time::timeout(Duration::from_secs(5), release_handle).await;
         }
     }
 
@@ -1292,10 +1284,10 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
     if st.active_op_id.as_deref() == Some(exec.operation_id.as_str()) {
         st.active_op_id = None;
     }
-    st.notify_waiters(&exec.operation_id, &final_receipt);
     if !already_closed {
         st.publish_snapshot();
     }
+    st.notify_waiters(&exec.operation_id, &final_receipt);
     st.retain_bounded_executions(&exec.operation_id);
 }
 
@@ -1527,7 +1519,49 @@ async fn perform_runtime_operation(
         };
         if is_resident && observe_runtime(env, effective_running).await.is_ok() {
             if prev_applied.plan.digest == plan.digest() {
-                handled_in_place = true;
+                let (desired_selected, close_on_select) = extract_plan_selection_info(plan);
+                let live_drifted = env
+                    .engine
+                    .live_selections()
+                    .await
+                    .is_some_and(|live| selection_drifted_from_live(&desired_selected, &live));
+                if !live_drifted {
+                    handled_in_place = true;
+                } else if let Ok(old_plan) = RuntimePlan::restore(prev_applied.plan.clone()) {
+                    let old_cfg = EngineConfig {
+                        generation: old_plan.generation(),
+                        digest: old_plan.digest().to_owned(),
+                        payload_json: old_plan.payload_json().to_owned(),
+                    };
+                    let next_cfg = EngineConfig {
+                        generation: plan.generation(),
+                        digest: plan.digest().to_owned(),
+                        payload_json: plan.payload_json().to_owned(),
+                    };
+                    touched = true;
+                    match env.engine.apply_selection(&old_cfg, &next_cfg).await {
+                        Ok(true) => {
+                            handled_in_place = true;
+                            {
+                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.resident_digest = Some(plan.digest().to_owned());
+                            }
+                            if let Err(err) = close_or_reset_connections(env, close_on_select).await
+                            {
+                                apply_err = Some(map_engine_error(err));
+                            } else if let Err(obs_err) =
+                                observe_runtime(env, effective_running).await
+                            {
+                                apply_err = Some(obs_err);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            handled_in_place = true;
+                            apply_err = Some(map_engine_error(err));
+                        }
+                    }
+                }
             } else if let Ok(old_plan) = RuntimePlan::restore(prev_applied.plan.clone()) {
                 let old_cfg = EngineConfig {
                     generation: old_plan.generation(),
@@ -1540,6 +1574,13 @@ async fn perform_runtime_operation(
                     payload_json: plan.payload_json().to_owned(),
                 };
                 if selection_only(&old_plan, plan) {
+                    let (old_selected, _) = extract_plan_selection_info(&old_plan);
+                    let (next_selected, close_on_select) = extract_plan_selection_info(plan);
+                    let live_before = env.engine.live_selections().await;
+                    let selection_changed = old_selected != next_selected
+                        || live_before
+                            .as_ref()
+                            .is_some_and(|live| selection_drifted_from_live(&next_selected, live));
                     touched = true;
                     match env.engine.apply_selection(&old_cfg, &next_cfg).await {
                         Ok(true) => {
@@ -1548,7 +1589,14 @@ async fn perform_runtime_operation(
                                 let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
                                 st.resident_digest = Some(plan.digest().to_owned());
                             }
-                            if let Err(obs_err) = observe_runtime(env, effective_running).await {
+                            if selection_changed
+                                && let Err(err) =
+                                    close_or_reset_connections(env, close_on_select).await
+                            {
+                                apply_err = Some(map_engine_error(err));
+                            } else if let Err(obs_err) =
+                                observe_runtime(env, effective_running).await
+                            {
                                 apply_err = Some(obs_err);
                             }
                         }
@@ -1996,10 +2044,10 @@ async fn execute_engine_command(
     if let Some(stored) = st.executions.get_mut(&exec.operation_id) {
         stored.receipt = final_receipt.clone();
     }
-    st.notify_waiters(&exec.operation_id, &final_receipt);
     if !already_closed {
         st.publish_snapshot();
     }
+    st.notify_waiters(&exec.operation_id, &final_receipt);
     st.retain_bounded_executions(&exec.operation_id);
 }
 
@@ -2260,6 +2308,51 @@ fn plan_requires_vpn(plan: &RuntimePlan) -> bool {
                 .as_bool()
         })
         .unwrap_or(false)
+}
+
+fn extract_plan_selection_info(plan: &RuntimePlan) -> (BTreeMap<String, String>, bool) {
+    let Ok(val) = serde_json::from_str::<Value>(plan.payload_json()) else {
+        return (BTreeMap::new(), false);
+    };
+    let mut selected = BTreeMap::new();
+    if let Some(map) = val.get("selected-map").and_then(Value::as_object) {
+        for (k, v) in map {
+            if let Some(target) = v.as_str() {
+                selected.insert(k.clone(), target.to_owned());
+            }
+        }
+    }
+    let close_on_select = val
+        .get("closeConnectionsOnSelect")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (selected, close_on_select)
+}
+
+fn selection_drifted_from_live(
+    desired: &BTreeMap<String, String>,
+    live: &BTreeMap<String, String>,
+) -> bool {
+    desired
+        .iter()
+        .any(|(group, target)| live.get(group) != Some(target))
+}
+
+async fn close_or_reset_connections(
+    env: &RuntimeEnv,
+    close_on_select: bool,
+) -> Result<(), EngineError> {
+    let method = if close_on_select {
+        "connections.close"
+    } else {
+        "connections.reset"
+    };
+    env.engine
+        .execute_command(&EngineCommand {
+            method: method.to_owned(),
+            params: None,
+        })
+        .await
 }
 
 fn selection_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
@@ -3012,6 +3105,252 @@ mod tests {
         assert!(
             released.is_ok(),
             "end_operation must be called even when begin_operation fails"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    struct SelectionTrackingEngine {
+        inner: MockEngineAdapter,
+        live_selected: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+        applied_selections: std::sync::atomic::AtomicUsize,
+        commands: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SelectionTrackingEngine {
+        fn new() -> Self {
+            Self {
+                inner: MockEngineAdapter::new(),
+                live_selected: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                applied_selections: std::sync::atomic::AtomicUsize::new(0),
+                commands: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::EngineAdapter for SelectionTrackingEngine {
+        async fn apply_config(
+            &self,
+            config: &flclashm_engine::EngineConfig,
+        ) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.apply_config(config).await?;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&config.payload_json)
+                && let Some(map) = val
+                    .get("selected-map")
+                    .and_then(serde_json::Value::as_object)
+            {
+                let mut live = self.live_selected.lock().unwrap();
+                live.clear();
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        live.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn apply_selection(
+            &self,
+            _old: &flclashm_engine::EngineConfig,
+            next: &flclashm_engine::EngineConfig,
+        ) -> Result<bool, flclashm_engine::EngineError> {
+            self.applied_selections
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&next.payload_json)
+                && let Some(map) = val
+                    .get("selected-map")
+                    .and_then(serde_json::Value::as_object)
+            {
+                let mut live = self.live_selected.lock().unwrap();
+                live.clear();
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        live.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            Ok(true)
+        }
+
+        async fn live_selections(&self) -> Option<std::collections::BTreeMap<String, String>> {
+            Some(self.live_selected.lock().unwrap().clone())
+        }
+
+        async fn execute_command(
+            &self,
+            command: &flclashm_api::EngineCommand,
+        ) -> Result<(), flclashm_engine::EngineError> {
+            self.commands.lock().unwrap().push(command.method.clone());
+            Ok(())
+        }
+
+        async fn start(&self) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.start().await
+        }
+
+        async fn stop(&self) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.stop().await
+        }
+
+        async fn start_tun(
+            &self,
+            source: flclashm_platform::TunSource,
+            options: flclashm_engine::TunOptions,
+        ) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.start_tun(source, options).await
+        }
+
+        async fn stop_tun(&self) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.stop_tun().await
+        }
+
+        async fn update_dns(&self, servers: &[String]) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.update_dns(servers).await
+        }
+
+        async fn close_connections(
+            &self,
+            filter: flclashm_engine::ConnectionCloseFilter,
+        ) -> Result<u64, flclashm_engine::EngineError> {
+            self.inner.close_connections(filter).await
+        }
+
+        async fn traffic_snapshot(
+            &self,
+        ) -> Result<flclashm_engine::TrafficSnapshot, flclashm_engine::EngineError> {
+            self.inner.traffic_snapshot().await
+        }
+
+        async fn diagnose(
+            &self,
+        ) -> Result<flclashm_engine::EngineDiagnostics, flclashm_engine::EngineError> {
+            self.inner.diagnose().await
+        }
+    }
+
+    #[tokio::test]
+    async fn live_selection_drift_is_reconciled_and_close_connections_on_select_runs() {
+        let engine = Arc::new(SelectionTrackingEngine::new());
+        let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
+            instance_id: Some("inst-sel-close".to_owned()),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-sel-close")),
+            store: Arc::new(super::InMemoryCoordinatorStore::new()),
+            compiler: Arc::new(super::SyncCompilerAdapter {
+                inner: Arc::new(DefaultProfileCompiler::default()),
+            }),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            platform: Arc::new(super::NoopPlatformLifecycle::default()),
+            effects: Arc::new(super::NoopPlatformEffects),
+            clock: Arc::new(super::SystemClock),
+            channel_capacity: 16,
+        })
+        .unwrap();
+
+        let make_input = |selected: &str, close_on_select: bool| -> CompileInput {
+            CompileInput {
+                profile: Some(flclashm_compiler::RawProfile {
+                    id: "p1".to_owned(),
+                    revision: 1,
+                    text: "proxies:\n  - {name: A, type: direct}\n  - {name: B, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [A, B]}\nrules: ['MATCH,Proxy']\n".to_owned(),
+                    metadata: serde_json::Map::from_iter([
+                        ("id".to_owned(), serde_json::json!("p1")),
+                        ("selectedMap".to_owned(), serde_json::json!({ "Proxy": selected })),
+                    ]),
+                    source_missing: false,
+                }),
+                settings: serde_json::Map::from_iter([(
+                    "appSetting".to_owned(),
+                    serde_json::json!({ "closeConnections": close_on_select }),
+                )]),
+                ..CompileInput::default()
+            }
+        };
+
+        // 1. Connect with Proxy -> A
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-sel-1".to_owned(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(make_input("A", true)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-sel-1").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(
+            engine
+                .live_selected
+                .lock()
+                .unwrap()
+                .get("Proxy")
+                .map(String::as_str),
+            Some("A")
+        );
+
+        // 2. Change selection to Proxy -> B with closeConnections=true -> must call connections.close
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-sel-2".to_owned(),
+                method: RuntimeCommandMethod::Apply,
+                input: Some(make_input("B", true)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-sel-2").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(
+            engine.commands.lock().unwrap().as_slice(),
+            &["connections.close".to_owned()]
+        );
+
+        // 3. Simulate external controller changing live selection away from B back to A;
+        // re-applying the exact same plan (same digest!) must detect drift and reconcile B.
+        engine
+            .live_selected
+            .lock()
+            .unwrap()
+            .insert("Proxy".to_owned(), "A".to_owned());
+        let before_count = engine
+            .applied_selections
+            .load(std::sync::atomic::Ordering::SeqCst);
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-sel-3".to_owned(),
+                method: RuntimeCommandMethod::Apply,
+                input: Some(make_input("B", false)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-sel-3").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert!(
+            engine
+                .applied_selections
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > before_count,
+            "live selection drift must trigger apply_selection even when digest matches"
+        );
+        assert_eq!(
+            engine
+                .live_selected
+                .lock()
+                .unwrap()
+                .get("Proxy")
+                .map(String::as_str),
+            Some("B")
+        );
+        assert_eq!(
+            engine.commands.lock().unwrap().last().map(String::as_str),
+            Some("connections.reset")
         );
 
         handle.shutdown().await.unwrap();

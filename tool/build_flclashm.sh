@@ -118,6 +118,8 @@ if [[ -n "$ndk_override" ]]; then
   ndk="$ndk_override"
 elif [[ -n "${FLCLASHM_ANDROID_NDK:-}" ]]; then
   ndk="$FLCLASHM_ANDROID_NDK"
+elif [[ -n "${ANDROID_SDK_ROOT:-}" && -d "$ANDROID_SDK_ROOT/ndk/28.2.13676358" ]]; then
+  ndk="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
 elif [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
   ndk="$ANDROID_NDK_HOME"
 elif [[ -n "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
@@ -126,8 +128,6 @@ elif [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
   ndk="$ANDROID_NDK_ROOT"
 elif [[ -n "${ANDROID_NDK:-}" ]]; then
   ndk="$ANDROID_NDK"
-elif [[ -n "${ANDROID_SDK_ROOT:-}" && -d "$ANDROID_SDK_ROOT/ndk/28.2.13676358" ]]; then
-  ndk="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
 elif [[ -d "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/ndk" ]]; then
   ndk="$(ls -1d "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"/ndk/* 2>/dev/null | sort -V | tail -n1)"
 else
@@ -206,11 +206,16 @@ export "${rustflags_var}=${!rustflags_var:+${!rustflags_var} }${extra_rustflags}
 export "CMAKE_TOOLCHAIN_FILE_${target_under}=$toolchain_file"
 export "BINDGEN_EXTRA_CLANG_ARGS_${target_under}=--sysroot=${prebuilt}/sysroot --target=${clang_prefix}${api}"
 export CLANG_PATH="$clang_bin"
-if [[ -f "$prebuilt/lib/libclang.so" ]]; then
+shopt -s nullglob
+ndk_libclangs=("$prebuilt/lib"/libclang.so*)
+shopt -u nullglob
+if ((${#ndk_libclangs[@]} > 0)); then
   export LIBCLANG_PATH="$prebuilt/lib"
 fi
 export BORING_BSSL_RUST_CPPLIB="${BORING_BSSL_RUST_CPPLIB:-c++_static}"
 export AWS_LC_SYS_NO_JITTER_ENTROPY="${AWS_LC_SYS_NO_JITTER_ENTROPY:-1}"
+
+echo "build_flclashm: target=${target} profile=${profile} ndk=${ndk} CLANG_PATH=${CLANG_PATH} LIBCLANG_PATH=${LIBCLANG_PATH:-<system>}" >&2
 
 if [[ -z "${GO:-}" && -n "${FLCLASHM_OLCRTC_GO:-}" && -x "${FLCLASHM_OLCRTC_GO}" ]]; then
   export GO="$FLCLASHM_OLCRTC_GO"
@@ -228,9 +233,33 @@ if ((${#extra_args[@]} > 0)); then
   cargo_args+=("${extra_args[@]}")
 fi
 
+dump_boring_sys_diagnostics() {
+  local build_root="$target_dir/$target/$profile/build"
+  if [[ ! -d "$build_root" ]]; then
+    return
+  fi
+  echo "=== boring-sys diagnostics ($target / $profile) ===" >&2
+  echo "LIBCLANG_PATH=${LIBCLANG_PATH:-<unset>} CLANG_PATH=${CLANG_PATH:-<unset>}" >&2
+  local d
+  for d in "$build_root"/boring-sys/* "$build_root"/boring-sys-*; do
+    [[ -d "$d" ]] || continue
+    if [[ -f "$d/stderr" ]]; then
+      echo "--- $d/stderr ---" >&2
+      tail -n 60 "$d/stderr" >&2 || true
+    fi
+    if [[ -f "$d/out/bindings.rs" ]]; then
+      echo "--- head $d/out/bindings.rs ---" >&2
+      head -n 20 "$d/out/bindings.rs" >&2 || true
+    fi
+  done
+}
+
 (
   cd "$core_rs_dir"
-  cargo "${cargo_args[@]}"
+  if ! cargo "${cargo_args[@]}"; then
+    dump_boring_sys_diagnostics
+    exit 1
+  fi
 )
 
 if [[ "$mode" == "check" ]]; then

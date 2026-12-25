@@ -1146,3 +1146,194 @@ fn tunnel_http_request_routes_through_concord_streams_to_file_and_cleans_up_on_o
     let _ = server.join();
     let _ = invoke(&runtime, "shutdown", Value::Null);
 }
+
+#[test]
+fn package_list_http_cancellation_background_refresh_and_broker_drop_cleanup() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    use flclashm::compiler::AndroidProfileCompiler;
+    use flclashm_compiler::{CompilerError, md5_hex};
+    use flclashm_coordinator::AsyncPlanCompiler;
+    use flclashm_service::RustlsHttpClient;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let profiles_dir = home.join("profiles");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let events = Arc::new(EventSinkHub::new());
+    let broker = Arc::new(AndroidPlatformBroker::new(Arc::clone(&events)));
+
+    // 1. Verify PendingGuard removes pending entry and emits request.cancel on external future drop.
+    let cancel_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cancel_events_clone = Arc::clone(&cancel_events);
+    events.set_listener(Some(Arc::new(move |raw: &str| {
+        if let Ok(env) = serde_json::from_str::<Value>(raw)
+            && let Some(req) = env.get("data").and_then(|d| d.get("data"))
+            && req.get("method").and_then(Value::as_str) == Some("request.cancel")
+            && let Some(id) = req.get("id").and_then(Value::as_str)
+        {
+            cancel_events_clone.lock().unwrap().push(id.to_owned());
+        }
+    })));
+    let timed_out = rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            broker.call("service.release", json!({}), Duration::from_secs(60), None),
+        )
+        .await
+    });
+    assert!(timed_out.is_err());
+    assert_eq!(
+        cancel_events.lock().unwrap().len(),
+        1,
+        "dropping broker future externally must still emit request.cancel"
+    );
+
+    // 2. Active HTTP package-list download must be interrupted promptly on cancellation.
+    let stall_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let stall_addr = stall_ln.local_addr().unwrap();
+    let _stall_srv = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = stall_ln.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut sink = [0u8; 64];
+            while stream.read(&mut sink).unwrap_or(0) > 0 {}
+        }
+    });
+
+    let broker_for_ev = Arc::clone(&broker);
+    let rt_handle = rt.handle().clone();
+    events.set_listener(Some(Arc::new(move |raw: &str| {
+        let Ok(env) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let Some(req) = env.get("data").and_then(|d| d.get("data")) else {
+            return;
+        };
+        if req.get("method").and_then(Value::as_str) == Some("packages.list")
+            && let Some(id) = req.get("id").and_then(Value::as_str)
+        {
+            let b = Arc::clone(&broker_for_ev);
+            let id = id.to_owned();
+            rt_handle.spawn(async move {
+                b.complete(&json!({ "id": id, "value": ["com.example.old", "com.example.new"] }));
+            });
+        }
+    })));
+
+    let compiler = AndroidProfileCompiler::new(
+        home.clone(),
+        profiles_dir.clone(),
+        vec!["com.makriq.flclash".to_owned()],
+        0,
+        [0x5au8; 32],
+        "FlClashM/test".to_owned(),
+        Arc::new(RustlsHttpClient::new()),
+        Arc::clone(&broker),
+        rt.handle().clone(),
+        false,
+    );
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let stall_input = json!({
+        "version": 1,
+        "capabilities": {
+            "platform": "android",
+            "homeDir": home.to_string_lossy(),
+            "profilesDir": profiles_dir.to_string_lossy(),
+            "selfPackages": ["com.makriq.flclash"]
+        },
+        "profile": {
+            "id": "p-http-cancel",
+            "text": format!("dns: {{enable: false}}\ntun:\n  exclude-package-url:\n    - http://{stall_addr}/slow.txt\nrules:\n  - MATCH,DIRECT\n"),
+            "metadata": { "id": "p-http-cancel", "label": "Slow" }
+        },
+        "settings": {}
+    });
+    let start = std::time::Instant::now();
+    let cancelled = rt.block_on(async {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_trigger.cancel();
+        });
+        compiler.compile_plan(&stall_input, 1, cancel).await
+    });
+    assert!(
+        matches!(cancelled, Err(CompilerError::ValidationFailed(ref msg)) if msg.contains("cancelled")),
+        "expected cancelled HTTP compile error, got: {cancelled:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "HTTP download cancellation must finish promptly, elapsed={:?}",
+        start.elapsed()
+    );
+
+    // 3. Cached Go package-list returns immediately AND schedules background refresh updating the file.
+    let refresh_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let refresh_addr = refresh_ln.local_addr().unwrap();
+    let refresh_url = format!("http://{refresh_addr}/pkgs.txt");
+    let go_pkg_path = profiles_dir
+        .join("providers")
+        .join("p-refresh")
+        .join("packages")
+        .join(md5_hex(refresh_url.as_bytes()));
+    fs::create_dir_all(go_pkg_path.parent().unwrap()).unwrap();
+    fs::write(&go_pkg_path, "com.example.old\n").unwrap();
+
+    let refresh_srv = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = refresh_ln.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = b"com.example.new\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let refresh_input = json!({
+        "version": 1,
+        "capabilities": {
+            "platform": "android",
+            "homeDir": home.to_string_lossy(),
+            "profilesDir": profiles_dir.to_string_lossy(),
+            "selfPackages": ["com.makriq.flclash"]
+        },
+        "profile": {
+            "id": "p-refresh",
+            "text": format!("dns: {{enable: false}}\ntun:\n  exclude-package-url:\n    - {refresh_url}\nrules:\n  - MATCH,DIRECT\n"),
+            "metadata": { "id": "p-refresh", "label": "Refresh" }
+        },
+        "settings": {}
+    });
+    let compiled = rt
+        .block_on(compiler.compile_plan(&refresh_input, 2, CancellationToken::new()))
+        .expect("cached compile must succeed immediately");
+    assert!(compiled.payload_json().contains("com.example.old"));
+    let _ = refresh_srv.join();
+    // Wait briefly for atomic rename to complete in background worker.
+    for _ in 0..40 {
+        if fs::read_to_string(&go_pkg_path)
+            .unwrap_or_default()
+            .contains("com.example.new")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read_to_string(&go_pkg_path).unwrap().trim(),
+        "com.example.new",
+        "background refresh must update the cached Go package-list file on disk"
+    );
+}

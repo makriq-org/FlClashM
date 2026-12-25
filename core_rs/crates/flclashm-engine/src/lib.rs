@@ -10,6 +10,8 @@ pub mod controller;
 pub mod diagnostics;
 pub mod udp_token_bridge;
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use flclashm_api::{EngineCommand, RuntimeState};
 use flclashm_platform::TunSource;
@@ -233,6 +235,12 @@ pub trait EngineAdapter: Send + Sync {
         _next: &EngineConfig,
     ) -> Result<bool, EngineError> {
         Ok(false)
+    }
+
+    /// Returns the engine's current live proxy group selections (`group -> now`),
+    /// when supported and initialized.
+    async fn live_selections(&self) -> Option<BTreeMap<String, String>> {
+        None
     }
 
     /// Verifies that the applied configuration exposes at least one usable ingress
