@@ -56,7 +56,7 @@ pub struct AndroidProfileCompiler {
     broker: Arc<AndroidPlatformBroker>,
     rt: tokio::runtime::Handle,
     validate_via_host: bool,
-    refresh_attempts: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    refresh_attempts: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl AndroidProfileCompiler {
@@ -286,12 +286,20 @@ impl AndroidProfileCompiler {
         }
 
         let dir = self.profiles_dir.join(subdir);
-        let key_hex = hex::encode(Sha256::digest(format!("{scope}\n{address}").as_bytes()));
+        // Package-list URLs identify the same list across temporary validation IDs and
+        // persisted profile IDs (matching Go `PackageListCache.Read`), so key them by URL.
+        let key_input = if subdir == "package-lists" {
+            address.to_owned()
+        } else {
+            format!("{scope}\n{address}")
+        };
+        let key_hex = hex::encode(Sha256::digest(key_input.as_bytes()));
+        let refresh_key = format!("{subdir}\n{address}");
         let path = dir.join(format!("{key_hex}.list"));
         if path.is_file()
             && let Ok(cached) = fs::read_to_string(&path)
         {
-            self.schedule_background_refresh(path, address);
+            self.schedule_background_refresh(path, &refresh_key, address);
             return Ok(cached);
         }
 
@@ -301,7 +309,7 @@ impl AndroidProfileCompiler {
             && let Some((legacy_path, cached)) =
                 read_legacy_go_package_list_cache(&self.profiles_dir, scope, address)
         {
-            self.schedule_background_refresh(legacy_path, address);
+            self.schedule_background_refresh(legacy_path, &refresh_key, address);
             return Ok(cached);
         }
 
@@ -349,26 +357,26 @@ impl AndroidProfileCompiler {
 
         write_cached_list_atomic(&path, &body);
         if let Ok(mut attempts) = self.refresh_attempts.lock() {
-            attempts.insert(path, Instant::now());
+            attempts.insert(refresh_key, Instant::now());
         }
         Ok(body)
     }
 
-    /// Triggers a rate-limited (at most once per 15 minutes per path) background HTTP
+    /// Triggers a rate-limited (at most once per 15 minutes per URL) background HTTP
     /// refresh for a cached package/resolver list without stalling offline compilation.
-    fn schedule_background_refresh(&self, target_path: PathBuf, address: &str) {
+    fn schedule_background_refresh(&self, target_path: PathBuf, refresh_key: &str, address: &str) {
         let now = Instant::now();
         {
             let mut attempts = self
                 .refresh_attempts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if attempts.get(&target_path).is_some_and(|prev| {
+            if attempts.get(refresh_key).is_some_and(|prev| {
                 now.saturating_duration_since(*prev) < LIST_REFRESH_MIN_INTERVAL
             }) {
                 return;
             }
-            attempts.insert(target_path.clone(), now);
+            attempts.insert(refresh_key.to_owned(), now);
         }
 
         let client = Arc::clone(&self.http_client);

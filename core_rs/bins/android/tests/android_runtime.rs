@@ -1197,13 +1197,32 @@ fn package_list_http_cancellation_background_refresh_and_broker_drop_cleanup() {
     // 2. Active HTTP package-list download must be interrupted promptly on cancellation.
     let stall_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let stall_addr = stall_ln.local_addr().unwrap();
+    stall_ln.set_nonblocking(true).unwrap();
     let server_saw_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let eof_flag = Arc::clone(&server_saw_eof);
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
     let stall_srv = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = stall_ln.accept() {
-            let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf);
+        let accept_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut accepted = None;
+        while std::time::Instant::now() < accept_deadline {
+            match stall_ln.accept() {
+                Ok((stream, _)) => {
+                    accepted = Some(stream);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(mut stream) = accepted {
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 512];
+            if stream.read(&mut buf).is_ok_and(|n| n > 0) {
+                let _ = req_tx.send(());
+            }
             let mut sink = [0u8; 64];
             loop {
                 match stream.read(&mut sink) {
@@ -1270,8 +1289,8 @@ fn package_list_http_cancellation_background_refresh_and_broker_drop_cleanup() {
     });
     let start = std::time::Instant::now();
     let cancelled = rt.block_on(async {
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::task::spawn_blocking(move || {
+            let _ = req_rx.recv_timeout(Duration::from_secs(5));
             cancel_trigger.cancel();
         });
         compiler.compile_plan(&stall_input, 1, cancel).await
@@ -1351,5 +1370,68 @@ fn package_list_http_cancellation_background_refresh_and_broker_drop_cleanup() {
         fs::read_to_string(&go_pkg_path).unwrap().trim(),
         "com.example.new",
         "background refresh must update the cached Go package-list file on disk"
+    );
+
+    // 4. Package-list fetched during temporary validation is reused across profile IDs
+    // without a second HTTP download during runtime start.
+    let once_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let once_addr = once_ln.local_addr().unwrap();
+    let once_url = format!("http://{once_addr}/once.txt");
+    let once_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let once_hits_srv = Arc::clone(&once_hits);
+    once_ln.set_nonblocking(true).unwrap();
+    let once_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let once_stop_srv = Arc::clone(&once_stop);
+    let once_srv = std::thread::spawn(move || {
+        while !once_stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+            match once_ln.accept() {
+                Ok((mut stream, _)) => {
+                    once_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = b"com.example.new\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    for (gen_no, pid) in [(3u64, "validation"), (4u64, "fixture")] {
+        let input = json!({
+            "version": 1,
+            "capabilities": {
+                "platform": "android",
+                "homeDir": home.to_string_lossy(),
+                "profilesDir": profiles_dir.to_string_lossy(),
+                "selfPackages": ["com.makriq.flclash"]
+            },
+            "profile": {
+                "id": pid,
+                "text": format!("dns: {{enable: false}}\ntun:\n  exclude-package-url:\n    - {once_url}\nrules:\n  - MATCH,DIRECT\n"),
+                "metadata": { "id": pid, "label": pid }
+            },
+            "settings": {}
+        });
+        let plan = rt
+            .block_on(compiler.compile_plan(&input, gen_no, CancellationToken::new()))
+            .expect("compile with package list URL must succeed");
+        assert!(plan.payload_json().contains("com.example.new"));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    once_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    once_srv.join().unwrap();
+    assert_eq!(
+        once_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "validation followed by profile compile must not download the package list twice"
     );
 }
