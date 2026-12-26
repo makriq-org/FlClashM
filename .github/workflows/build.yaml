@@ -117,20 +117,30 @@ jobs:
         with:
           arch: all
 
+      - name: Install native build dependencies for Rust core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm \
+            clang \
+            libclang-dev \
+            perl
+
       - name: Setup Rust toolchain
         run: |
           rustup toolchain install "1.100.0" \
             --profile minimal \
+            --component rustfmt \
             --target aarch64-linux-android \
             --target armv7-linux-androideabi \
             --target x86_64-linux-android
           rustup default "1.100.0"
 
-      - name: Cache Concord Cargo build
+      - name: Cache Rust Cargo build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: "third_party/concord -> target"
-          key: concord-android-all
+          workspaces: "core_rs -> target"
+          key: flclashm-android-all
 
       - name: Require continuity signing for tag releases
         if: env.HAS_RELEASE_SIGNING != 'true'

@@ -49,13 +49,6 @@ android {
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
-    }
-
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -67,25 +60,15 @@ dependencies {
 
 val syncNativeLibs by tasks.register<Sync>("syncNativeLibs") {
     from("../../libclash/android") {
-        exclude("includes/**")
         for (abi in activeNativeAbis) {
-            include("$abi/**")
+            include("$abi/libflclashm.so")
         }
     }
     into("src/main/jniLibs")
 }
 
-val syncNativeIncludes by tasks.register<Copy>("syncNativeIncludes") {
-    from("../../libclash/android/includes") {
-        for (abi in activeNativeAbis) {
-            include("$abi/**")
-        }
-    }
-    into("src/main/cpp/includes")
-}
-
 val copyNativeLibs by tasks.register("copyNativeLibs") {
-    dependsOn(syncNativeLibs, syncNativeIncludes)
+    dependsOn(syncNativeLibs)
 }
 
 afterEvaluate {

@@ -16,6 +16,7 @@ pub mod transport;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use flclashm_api::{
@@ -313,6 +314,7 @@ struct SharedState {
     epoch: u64,
     event_seq: u64,
     document: CoordinatorDocument,
+    resident_digest: Option<String>,
     observed: RuntimeObservation,
     started_at: Option<i64>,
     suspended: bool,
@@ -715,6 +717,7 @@ impl RuntimeCoordinator {
                 epoch: doc.generation,
                 event_seq: doc.sequence,
                 document: doc,
+                resident_digest: None,
                 observed: RuntimeObservation {
                     state: initial_observed_state,
                     message: None,
@@ -1180,10 +1183,34 @@ fn check_current(
 async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) {
     let _cmd_guard = env.command_lock.lock().await;
 
+    let mut hold_attempted = false;
+    let mut hold_acquired = false;
+    if check_current(&env, &exec).is_ok() {
+        hold_attempted = true;
+        hold_acquired = env
+            .platform
+            .begin_operation(&exec.operation_id)
+            .await
+            .is_ok();
+    }
+
     let result = match check_current(&env, &exec) {
         Err(err) => Err(err),
         Ok(()) => perform_runtime_operation(&env, &exec).await,
     };
+
+    if hold_attempted {
+        // Spawn `end_operation` so awaiting a bounded 5 s window for receipt publication
+        // never drops or aborts the underlying platform broker future mid-flight.
+        let platform = Arc::clone(&env.platform);
+        let op_id = exec.operation_id.clone();
+        let release_handle = tokio::spawn(async move {
+            let _ = platform.end_operation(&op_id).await;
+        });
+        if hold_acquired {
+            let _ = tokio::time::timeout(Duration::from_secs(5), release_handle).await;
+        }
+    }
 
     let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
     let already_closed = st.closed;
@@ -1218,6 +1245,9 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
                 (status, code, msg)
             };
             final_receipt.status = status;
+            if msg == "VPN permission is required" {
+                final_receipt.permission_required = true;
+            }
             final_receipt.error_code = Some(code);
             final_receipt.error = Some(msg);
 
@@ -1254,10 +1284,10 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
     if st.active_op_id.as_deref() == Some(exec.operation_id.as_str()) {
         st.active_op_id = None;
     }
-    st.notify_waiters(&exec.operation_id, &final_receipt);
     if !already_closed {
         st.publish_snapshot();
     }
+    st.notify_waiters(&exec.operation_id, &final_receipt);
     st.retain_bounded_executions(&exec.operation_id);
 }
 
@@ -1429,11 +1459,11 @@ async fn perform_runtime_operation(
             st.policy.network.transport.clone(),
         )
     };
-    let suspended = next_doc.desired.running
+    let mut suspended = next_doc.desired.running
         && compiled_plan.as_ref().is_some_and(|plan| {
             plan_excluded_raw(plan.payload_json(), ssid.as_deref(), transport.as_deref())
         });
-    let effective_running = next_doc.desired.running && !suspended;
+    let mut effective_running = next_doc.desired.running && !suspended;
 
     // Pre-flight validation of the final persisted document size before mutating the live
     // engine/runtime, so oversized inputs cannot diverge live runtime from persisted state.
@@ -1468,8 +1498,168 @@ async fn perform_runtime_operation(
         }
     }
 
-    if let Err(err) = install_plan(env, exec, compiled_plan.as_deref(), effective_running).await {
-        return rollback_and_fail(env, exec, &previous_doc, err).await;
+    let mut apply_err: Option<(ReceiptStatus, ErrorCode, String)> = None;
+    let mut handled_in_place = false;
+    let mut touched = false;
+
+    if let Some(plan) = compiled_plan.as_deref()
+        && exec.method != "restart"
+        && let Some(prev_applied) = &previous_doc.applied
+        && prev_applied.running == effective_running
+    {
+        let is_resident = {
+            let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            let expected_state = if effective_running {
+                RuntimeState::Running
+            } else {
+                RuntimeState::Stopped
+            };
+            st.resident_digest.as_deref() == Some(prev_applied.plan.digest.as_str())
+                && st.observed.state == expected_state
+        };
+        if is_resident && observe_runtime(env, effective_running).await.is_ok() {
+            if prev_applied.plan.digest == plan.digest() {
+                let (desired_selected, close_on_select) = extract_plan_selection_info(plan);
+                let live_drifted = env
+                    .engine
+                    .live_selections()
+                    .await
+                    .is_some_and(|live| selection_drifted_from_live(&desired_selected, &live));
+                if !live_drifted {
+                    handled_in_place = true;
+                } else if let Ok(old_plan) = RuntimePlan::restore(prev_applied.plan.clone()) {
+                    let old_cfg = EngineConfig {
+                        generation: old_plan.generation(),
+                        digest: old_plan.digest().to_owned(),
+                        payload_json: old_plan.payload_json().to_owned(),
+                    };
+                    let next_cfg = EngineConfig {
+                        generation: plan.generation(),
+                        digest: plan.digest().to_owned(),
+                        payload_json: plan.payload_json().to_owned(),
+                    };
+                    touched = true;
+                    match env.engine.apply_selection(&old_cfg, &next_cfg).await {
+                        Ok(true) => {
+                            handled_in_place = true;
+                            {
+                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.resident_digest = Some(plan.digest().to_owned());
+                            }
+                            if let Err(err) = close_or_reset_connections(env, close_on_select).await
+                            {
+                                apply_err = Some(map_engine_error(err));
+                            } else if let Err(obs_err) =
+                                observe_runtime(env, effective_running).await
+                            {
+                                apply_err = Some(obs_err);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            handled_in_place = true;
+                            apply_err = Some(map_engine_error(err));
+                        }
+                    }
+                }
+            } else if let Ok(old_plan) = RuntimePlan::restore(prev_applied.plan.clone()) {
+                let old_cfg = EngineConfig {
+                    generation: old_plan.generation(),
+                    digest: old_plan.digest().to_owned(),
+                    payload_json: old_plan.payload_json().to_owned(),
+                };
+                let next_cfg = EngineConfig {
+                    generation: plan.generation(),
+                    digest: plan.digest().to_owned(),
+                    payload_json: plan.payload_json().to_owned(),
+                };
+                if selection_only(&old_plan, plan) {
+                    let (old_selected, _) = extract_plan_selection_info(&old_plan);
+                    let (next_selected, close_on_select) = extract_plan_selection_info(plan);
+                    let live_before = env.engine.live_selections().await;
+                    let selection_changed = old_selected != next_selected
+                        || live_before
+                            .as_ref()
+                            .is_some_and(|live| selection_drifted_from_live(&next_selected, live));
+                    touched = true;
+                    match env.engine.apply_selection(&old_cfg, &next_cfg).await {
+                        Ok(true) => {
+                            handled_in_place = true;
+                            {
+                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.resident_digest = Some(plan.digest().to_owned());
+                            }
+                            if selection_changed
+                                && let Err(err) =
+                                    close_or_reset_connections(env, close_on_select).await
+                            {
+                                apply_err = Some(map_engine_error(err));
+                            } else if let Err(obs_err) =
+                                observe_runtime(env, effective_running).await
+                            {
+                                apply_err = Some(obs_err);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            handled_in_place = true;
+                            apply_err = Some(map_engine_error(err));
+                        }
+                    }
+                } else if live_settings_only(&old_plan, plan) {
+                    touched = true;
+                    match env.engine.apply_live_settings(&old_cfg, &next_cfg).await {
+                        Ok(true) => {
+                            handled_in_place = true;
+                            {
+                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.resident_digest = Some(plan.digest().to_owned());
+                            }
+                            if let Err(obs_err) = observe_runtime(env, effective_running).await {
+                                apply_err = Some(obs_err);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            handled_in_place = true;
+                            apply_err = Some(map_engine_error(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !handled_in_place {
+        touched = true;
+        if let Err(err) = install_plan(env, exec, compiled_plan.as_deref(), effective_running).await
+        {
+            apply_err = Some(err);
+        }
+    }
+
+    // Mirror Go coordinator: removing the last proxy ingress during apply/recover/warm
+    // gracefully stops the runtime instead of failing with NoIngress.
+    if effective_running
+        && matches!(exec.method.as_str(), "apply" | "recover" | "warm")
+        && apply_err
+            .as_ref()
+            .is_some_and(|(_, _, msg)| msg.contains("enable a proxy port or turn on VPN"))
+    {
+        next_doc.desired.running = false;
+        suspended = false;
+        effective_running = false;
+        touched = true;
+        apply_err = install_plan(env, exec, compiled_plan.as_deref(), false)
+            .await
+            .err();
+    }
+
+    if let Some(err) = apply_err {
+        if touched {
+            return rollback_and_fail(env, exec, &previous_doc, err).await;
+        }
+        return Err(err);
     }
 
     check_current(env, exec)?;
@@ -1484,6 +1674,7 @@ async fn perform_runtime_operation(
             ));
         }
         let mut committed = st.document.clone();
+        committed.desired.running = next_doc.desired.running;
         if let Some(plan) = compiled_plan {
             let input_for_applied = next_doc
                 .desired
@@ -1576,12 +1767,34 @@ async fn install_plan(
             .apply_config(&engine_cfg)
             .await
             .map_err(map_engine_error)?;
+        {
+            let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.resident_digest = Some(plan.digest().to_owned());
+        }
         check_current(env, exec)?;
     }
 
     if running {
-        // 4. engine.start
+        if let Some(plan) = plan
+            && plan_requires_vpn(plan)
+        {
+            let granted = env
+                .platform
+                .vpn_permission()
+                .await
+                .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err))?;
+            if !granted {
+                return Err((
+                    ReceiptStatus::Failed,
+                    ErrorCode::Failed,
+                    "VPN permission is required".to_owned(),
+                ));
+            }
+        }
+
+        // 4. engine.start + ingress check
         env.engine.start().await.map_err(map_engine_error)?;
+        env.engine.check_ingress().await.map_err(map_engine_error)?;
         check_current(env, exec)?;
 
         // 5. platform.start
@@ -1646,6 +1859,7 @@ async fn cleanup_runtime_inner(
     }
 
     let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    st.resident_digest = None;
     st.nodes.mark_all_stopped();
     st.started_at = None;
     if errors.is_empty() {
@@ -1793,7 +2007,11 @@ async fn execute_engine_command(
                 .await
                 .map(|_| ())
                 .map_err(map_engine_error),
-            _ => Ok(()),
+            _ => env
+                .engine
+                .execute_command(&command)
+                .await
+                .map_err(map_engine_error),
         },
     };
 
@@ -1826,10 +2044,10 @@ async fn execute_engine_command(
     if let Some(stored) = st.executions.get_mut(&exec.operation_id) {
         stored.receipt = final_receipt.clone();
     }
-    st.notify_waiters(&exec.operation_id, &final_receipt);
     if !already_closed {
         st.publish_snapshot();
     }
+    st.notify_waiters(&exec.operation_id, &final_receipt);
     st.retain_bounded_executions(&exec.operation_id);
 }
 
@@ -2078,6 +2296,122 @@ async fn shutdown_coordinator(env: &Arc<RuntimeEnv>) {
         reason: None,
     };
     st.publish_snapshot();
+}
+
+fn plan_requires_vpn(plan: &RuntimePlan) -> bool {
+    serde_json::from_str::<Value>(plan.payload_json())
+        .ok()
+        .and_then(|v| {
+            v.get("coreState")?
+                .get("vpn-props")?
+                .get("enable")?
+                .as_bool()
+        })
+        .unwrap_or(false)
+}
+
+fn extract_plan_selection_info(plan: &RuntimePlan) -> (BTreeMap<String, String>, bool) {
+    let Ok(val) = serde_json::from_str::<Value>(plan.payload_json()) else {
+        return (BTreeMap::new(), false);
+    };
+    let mut selected = BTreeMap::new();
+    if let Some(map) = val.get("selected-map").and_then(Value::as_object) {
+        for (k, v) in map {
+            if let Some(target) = v.as_str() {
+                selected.insert(k.clone(), target.to_owned());
+            }
+        }
+    }
+    let close_on_select = val
+        .get("closeConnectionsOnSelect")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (selected, close_on_select)
+}
+
+fn selection_drifted_from_live(
+    desired: &BTreeMap<String, String>,
+    live: &BTreeMap<String, String>,
+) -> bool {
+    desired
+        .iter()
+        .any(|(group, target)| live.get(group) != Some(target))
+}
+
+async fn close_or_reset_connections(
+    env: &RuntimeEnv,
+    close_on_select: bool,
+) -> Result<(), EngineError> {
+    let method = if close_on_select {
+        "connections.close"
+    } else {
+        "connections.reset"
+    };
+    env.engine
+        .execute_command(&EngineCommand {
+            method: method.to_owned(),
+            params: None,
+        })
+        .await
+}
+
+fn selection_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
+    fn strip(plan: &RuntimePlan) -> Option<String> {
+        let mut val: Value = serde_json::from_str(plan.payload_json()).ok()?;
+        let obj = val.as_object_mut()?;
+        obj.remove("selected-map");
+        obj.remove("closeConnectionsOnSelect");
+        obj.remove("excludeSSIDs");
+        obj.remove("suspendRules");
+        if let Some(state) = obj.get_mut("coreState").and_then(Value::as_object_mut) {
+            state.remove("current-profile-name");
+        }
+        Some(canonical_json_value(&val))
+    }
+    match (strip(previous), strip(next)) {
+        (Some(l), Some(r)) => l == r,
+        _ => false,
+    }
+}
+
+fn live_settings_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
+    const LIVE_KEYS: [&str; 8] = [
+        "mode",
+        "log-level",
+        "tcp-concurrent",
+        "unified-delay",
+        "find-process-mode",
+        "allow-lan",
+        "mixed-port",
+        "external-controller",
+    ];
+    fn strip(plan: &RuntimePlan) -> Option<String> {
+        let mut val: Value = serde_json::from_str(plan.payload_json()).ok()?;
+        let obj = val.as_object_mut()?;
+        obj.remove("excludeSSIDs");
+        obj.remove("suspendRules");
+        let system_proxy = obj
+            .get("coreState")
+            .and_then(|s| s.get("vpn-props"))
+            .and_then(|v| v.get("systemProxy"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for section in ["config", "patch"] {
+            let fields = obj.get_mut(section)?.as_object_mut()?;
+            for key in LIVE_KEYS {
+                // A system proxy endpoint is baked into VpnService.Builder.
+                if key == "mixed-port" && system_proxy {
+                    continue;
+                }
+                fields.remove(key);
+            }
+        }
+        Some(canonical_json_value(&val))
+    }
+    match (strip(previous), strip(next)) {
+        (Some(l), Some(r)) => l == r,
+        _ => false,
+    }
 }
 
 fn extract_selected_from_plan(plan: &RuntimePlan) -> BTreeMap<String, String> {
@@ -2686,6 +3020,338 @@ mod tests {
             engine.applied_generation(),
             Some(1),
             "live engine must roll back to generation 1 plan"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    struct FailingBeginPlatform {
+        begins: std::sync::atomic::AtomicUsize,
+        ends: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::PlatformLifecycleAdapter for FailingBeginPlatform {
+        async fn start(&self, _plan: &super::RuntimePlan) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn observe(&self) -> Result<flclashm_api::RuntimeObservation, String> {
+            Ok(flclashm_api::RuntimeObservation {
+                state: RuntimeState::Stopped,
+                message: None,
+                reason: None,
+            })
+        }
+
+        async fn begin_operation(&self, _operation_id: &str) -> Result<(), String> {
+            self.begins
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("begin_operation timed out".to_owned())
+        }
+
+        async fn end_operation(&self, _operation_id: &str) -> Result<(), String> {
+            self.ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn begin_operation_failure_still_releases_service_hold() {
+        let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let platform = Arc::new(FailingBeginPlatform {
+            begins: std::sync::atomic::AtomicUsize::new(0),
+            ends: Arc::clone(&ends),
+        });
+        let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
+            instance_id: Some("inst-hold-release".to_owned()),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-hold-release")),
+            store: Arc::new(super::InMemoryCoordinatorStore::new()),
+            compiler: Arc::new(super::SyncCompilerAdapter {
+                inner: Arc::new(DefaultProfileCompiler::default()),
+            }),
+            engine: Arc::new(MockEngineAdapter::new()),
+            transports: Arc::new(NoopTransportSupervisor),
+            platform: platform.clone(),
+            effects: Arc::new(super::NoopPlatformEffects),
+            clock: Arc::new(super::SystemClock),
+            channel_capacity: 16,
+        })
+        .unwrap();
+
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-begin-fail".to_owned(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+        let rc = handle.await_operation("op-begin-fail").await.unwrap();
+        assert_eq!(rc.status, ReceiptStatus::Failed);
+        assert_eq!(platform.begins.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // end_operation is spawned asynchronously on begin failure; wait briefly for it.
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            while ends.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "end_operation must be called even when begin_operation fails"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    struct SelectionTrackingEngine {
+        inner: MockEngineAdapter,
+        live_selected: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+        applied_selections: std::sync::atomic::AtomicUsize,
+        commands: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SelectionTrackingEngine {
+        fn new() -> Self {
+            Self {
+                inner: MockEngineAdapter::new(),
+                live_selected: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                applied_selections: std::sync::atomic::AtomicUsize::new(0),
+                commands: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::EngineAdapter for SelectionTrackingEngine {
+        async fn apply_config(
+            &self,
+            config: &flclashm_engine::EngineConfig,
+        ) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.apply_config(config).await?;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&config.payload_json)
+                && let Some(map) = val
+                    .get("selected-map")
+                    .and_then(serde_json::Value::as_object)
+            {
+                let mut live = self.live_selected.lock().unwrap();
+                live.clear();
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        live.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn apply_selection(
+            &self,
+            _old: &flclashm_engine::EngineConfig,
+            next: &flclashm_engine::EngineConfig,
+        ) -> Result<bool, flclashm_engine::EngineError> {
+            self.applied_selections
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&next.payload_json)
+                && let Some(map) = val
+                    .get("selected-map")
+                    .and_then(serde_json::Value::as_object)
+            {
+                let mut live = self.live_selected.lock().unwrap();
+                live.clear();
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        live.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            Ok(true)
+        }
+
+        async fn live_selections(&self) -> Option<std::collections::BTreeMap<String, String>> {
+            Some(self.live_selected.lock().unwrap().clone())
+        }
+
+        async fn execute_command(
+            &self,
+            command: &flclashm_api::EngineCommand,
+        ) -> Result<(), flclashm_engine::EngineError> {
+            self.commands.lock().unwrap().push(command.method.clone());
+            Ok(())
+        }
+
+        async fn start(&self) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.start().await
+        }
+
+        async fn stop(&self) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.stop().await
+        }
+
+        async fn start_tun(
+            &self,
+            source: flclashm_platform::TunSource,
+            options: flclashm_engine::TunOptions,
+        ) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.start_tun(source, options).await
+        }
+
+        async fn stop_tun(&self) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.stop_tun().await
+        }
+
+        async fn update_dns(&self, servers: &[String]) -> Result<(), flclashm_engine::EngineError> {
+            self.inner.update_dns(servers).await
+        }
+
+        async fn close_connections(
+            &self,
+            filter: flclashm_engine::ConnectionCloseFilter,
+        ) -> Result<u64, flclashm_engine::EngineError> {
+            self.inner.close_connections(filter).await
+        }
+
+        async fn traffic_snapshot(
+            &self,
+        ) -> Result<flclashm_engine::TrafficSnapshot, flclashm_engine::EngineError> {
+            self.inner.traffic_snapshot().await
+        }
+
+        async fn diagnose(
+            &self,
+        ) -> Result<flclashm_engine::EngineDiagnostics, flclashm_engine::EngineError> {
+            self.inner.diagnose().await
+        }
+    }
+
+    #[tokio::test]
+    async fn live_selection_drift_is_reconciled_and_close_connections_on_select_runs() {
+        let engine = Arc::new(SelectionTrackingEngine::new());
+        let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
+            instance_id: Some("inst-sel-close".to_owned()),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-sel-close")),
+            store: Arc::new(super::InMemoryCoordinatorStore::new()),
+            compiler: Arc::new(super::SyncCompilerAdapter {
+                inner: Arc::new(DefaultProfileCompiler::default()),
+            }),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            platform: Arc::new(super::NoopPlatformLifecycle::default()),
+            effects: Arc::new(super::NoopPlatformEffects),
+            clock: Arc::new(super::SystemClock),
+            channel_capacity: 16,
+        })
+        .unwrap();
+
+        let make_input = |selected: &str, close_on_select: bool| -> CompileInput {
+            CompileInput {
+                profile: Some(flclashm_compiler::RawProfile {
+                    id: "p1".to_owned(),
+                    revision: 1,
+                    text: "proxies:\n  - {name: A, type: direct}\n  - {name: B, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [A, B]}\nrules: ['MATCH,Proxy']\n".to_owned(),
+                    metadata: serde_json::Map::from_iter([
+                        ("id".to_owned(), serde_json::json!("p1")),
+                        ("selectedMap".to_owned(), serde_json::json!({ "Proxy": selected })),
+                    ]),
+                    source_missing: false,
+                }),
+                settings: serde_json::Map::from_iter([(
+                    "appSetting".to_owned(),
+                    serde_json::json!({ "closeConnections": close_on_select }),
+                )]),
+                ..CompileInput::default()
+            }
+        };
+
+        // 1. Connect with Proxy -> A
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-sel-1".to_owned(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(make_input("A", true)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-sel-1").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(
+            engine
+                .live_selected
+                .lock()
+                .unwrap()
+                .get("Proxy")
+                .map(String::as_str),
+            Some("A")
+        );
+
+        // 2. Change selection to Proxy -> B with closeConnections=true -> must call connections.close
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-sel-2".to_owned(),
+                method: RuntimeCommandMethod::Apply,
+                input: Some(make_input("B", true)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-sel-2").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(
+            engine.commands.lock().unwrap().as_slice(),
+            &["connections.close".to_owned()]
+        );
+
+        // 3. Simulate external controller changing live selection away from B back to A;
+        // re-applying the exact same plan (same digest!) must detect drift and reconcile B.
+        engine
+            .live_selected
+            .lock()
+            .unwrap()
+            .insert("Proxy".to_owned(), "A".to_owned());
+        engine.commands.lock().unwrap().clear();
+        let before_count = engine
+            .applied_selections
+            .load(std::sync::atomic::Ordering::SeqCst);
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "op-sel-3".to_owned(),
+                method: RuntimeCommandMethod::Apply,
+                input: Some(make_input("B", true)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("op-sel-3").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert!(
+            engine
+                .applied_selections
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > before_count,
+            "live selection drift must trigger apply_selection even when digest matches"
+        );
+        assert_eq!(
+            engine
+                .live_selected
+                .lock()
+                .unwrap()
+                .get("Proxy")
+                .map(String::as_str),
+            Some("B")
+        );
+        assert_eq!(
+            engine.commands.lock().unwrap().as_slice(),
+            &["connections.close".to_owned()]
         );
 
         handle.shutdown().await.unwrap();

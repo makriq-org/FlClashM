@@ -281,15 +281,13 @@ impl Subscriptions {
             check()?;
         }
 
-        if profile
+        let age_secret = profile
             .metadata
             .get("ageSecretKey")
             .and_then(Value::as_str)
-            .is_some_and(|key| !key.is_empty())
-        {
-            return Err(SubscriptionError::failed(
-                "encrypted profile decoder is unavailable",
-            ));
+            .filter(|k| !k.is_empty());
+        if let Some(secret) = age_secret {
+            verify_age_secret_key(secret).map_err(SubscriptionError::failed)?;
         }
 
         let request_url = parsed.to_string();
@@ -308,14 +306,25 @@ impl Subscriptions {
                 HttpError::Transport(_) => {
                     SubscriptionError::download_failed("subscription download failed")
                 }
+                HttpError::Cancelled => {
+                    SubscriptionError::download_failed("subscription download cancelled")
+                }
             })?;
 
         if !(200..300).contains(&response.status) {
             return Err(SubscriptionError::http_error(response.status));
         }
 
-        let source = String::from_utf8(response.body)
+        let mut source = String::from_utf8(response.body)
             .map_err(|_| SubscriptionError::failed("profile must be UTF-8"))?;
+        if let Some(secret) = profile
+            .metadata
+            .get("ageSecretKey")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+        {
+            source = decode_age_profile(&source, secret).map_err(SubscriptionError::failed)?;
+        }
 
         let mut metadata = profile.metadata.clone();
         let incoming = collect_provider_headers(&response.headers);
@@ -699,4 +708,62 @@ pub(crate) fn extract_string_map(val: Option<&Value>) -> BTreeMap<String, String
         }
     }
     out
+}
+
+const AGE_ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
+
+fn parse_age_identities(secret: &str) -> Result<Vec<Box<dyn age::Identity + Send + Sync>>, String> {
+    if secret.lines().any(|line| {
+        line.trim()
+            .to_ascii_uppercase()
+            .starts_with("AGE-SECRET-KEY-PQ-")
+    }) {
+        return Err(
+            "post-quantum (AGE-SECRET-KEY-PQ-1) keys are not supported by this core".to_owned(),
+        );
+    }
+    let file = age::IdentityFile::from_buffer(std::io::BufReader::new(secret.as_bytes()))
+        .map_err(|err| format!("invalid age secret key: {err}"))?;
+    let identities = file
+        .into_identities()
+        .map_err(|err| format!("invalid age secret key: {err}"))?;
+    if identities.is_empty() {
+        return Err("invalid age secret key: no identities found".to_owned());
+    }
+    Ok(identities)
+}
+
+/// Validates that `secret` contains at least one parseable `age` identity.
+pub fn verify_age_secret_key(secret: &str) -> Result<(), String> {
+    parse_age_identities(secret).map(|_| ())
+}
+
+/// Decrypts an ASCII-armored `age` profile using only the supplied identity;
+/// plain YAML sources pass through unchanged (matching Go `compile.DecodeProfile`).
+pub fn decode_age_profile(source: &str, secret: &str) -> Result<String, String> {
+    use std::io::Read as _;
+
+    if !source.starts_with(AGE_ARMOR_HEADER) {
+        return Ok(source.to_owned());
+    }
+    let identities = parse_age_identities(secret)?;
+    let decryptor = age::Decryptor::new_buffered(age::armor::ArmoredReader::new(source.as_bytes()))
+        .map_err(|err| format!("age decrypt header: {err}"))?;
+    let mut reader = decryptor
+        .decrypt(
+            identities
+                .iter()
+                .map(|id| id.as_ref() as &dyn age::Identity),
+        )
+        .map_err(|err| format!("age decrypt: {err}"))?;
+    let mut out = Vec::new();
+    reader
+        .by_ref()
+        .take((MAX_PROFILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|err| format!("age decrypt read: {err}"))?;
+    if out.len() > MAX_PROFILE_BYTES {
+        return Err("decrypted profile exceeds size limit".to_owned());
+    }
+    String::from_utf8(out).map_err(|_| "decrypted profile must be UTF-8".to_owned())
 }

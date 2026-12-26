@@ -105,6 +105,13 @@ pub struct ServiceOptions {
     pub device_headers: Option<DeviceHeadersProvider>,
     pub user_agent: String,
     pub legacy_settings: Option<Vec<u8>>,
+    pub legacy_running: bool,
+    pub legacy_time_zone: String,
+    pub legacy_utc_offset: i32,
+    /// When `true`, [`BackendService::open_with_options`] skips launching boot
+    /// resume/recovery commands so the host can publish the backend handle first
+    /// and then invoke [`BackendService::start_boot_resume`].
+    pub defer_boot_resume: bool,
     pub read_legacy_source: Option<LegacySourceReader>,
     pub read_provider_resource: Option<ProviderResourceReader>,
     pub read_proxy_definition: Option<ProxyDefinitionReader>,
@@ -136,6 +143,10 @@ impl ServiceOptions {
             device_headers: None,
             user_agent: "FlClashM".to_owned(),
             legacy_settings: None,
+            legacy_running: false,
+            legacy_time_zone: String::new(),
+            legacy_utc_offset: 0,
+            defer_boot_resume: false,
             read_legacy_source: None,
             read_provider_resource: None,
             read_proxy_definition: None,
@@ -334,6 +345,17 @@ impl BackendService {
         if migrate_notices_into_journal(&mut journal, options.legacy_settings.as_deref()) {
             journal_dirty = true;
         }
+        if !journal.bootstrap_complete {
+            if journal.legacy_time_zone.is_empty() && !options.legacy_time_zone.is_empty() {
+                journal.legacy_time_zone = options.legacy_time_zone;
+                journal.legacy_utc_offset = options.legacy_utc_offset;
+                journal_dirty = true;
+            }
+            if options.legacy_running && !journal.legacy_resume {
+                journal.legacy_resume = true;
+                journal_dirty = true;
+            }
+        }
         journal.receipts = app_receipt_order
             .iter()
             .filter_map(|id| app_receipts.get(id).cloned())
@@ -378,7 +400,7 @@ impl BackendService {
         let link_session = LinkSessionManager::new(options.link_session_config);
         let initial_seq = runtime.snapshot().seq;
 
-        Ok(Self {
+        let service = Self {
             instance_id: options.instance_id,
             host: options.host,
             compiler: options.compiler,
@@ -416,7 +438,110 @@ impl BackendService {
                 known_runtime_ops: BTreeSet::new(),
                 known_runtime_op_order: VecDeque::new(),
             }),
-        })
+        };
+        if !options.defer_boot_resume {
+            service.run_boot_resume()?;
+        }
+        Ok(service)
+    }
+
+    /// Executes deferred boot resume / cold-start VPN recovery after the host
+    /// has published the backend instance (preventing `getAndroidVpnOptions` races).
+    pub fn start_boot_resume(&self) -> Result<(), ServiceError> {
+        self.run_boot_resume()
+    }
+
+    fn run_boot_resume(&self) -> Result<(), ServiceError> {
+        let bootstrap = {
+            let guard = lock_unpoisoned(&self.state);
+            !guard.journal.bootstrap_complete && guard.journal.legacy_resume
+        };
+        let applied = self.runtime.applied();
+
+        if applied.is_none() && bootstrap {
+            if let Some((profile_id, has_url)) = self.current_missing_source_profile() {
+                // Consume the one-time legacy resume before starting network work.
+                // Capture current generation before spawning so an explicit `stop`
+                // while downloading rejects the stale deferred `connect`.
+                let expected_generation = self.runtime.snapshot().generation;
+                self.disable_bootstrap()?;
+                if has_url {
+                    let profiles = Arc::clone(&self.profiles);
+                    let subscriptions = Arc::clone(&self.subscriptions);
+                    let runtime = Arc::clone(&self.runtime);
+                    let host = Arc::clone(&self.host);
+                    let send_headers = self.device_headers_requested(None);
+                    let _ = std::thread::Builder::new()
+                        .name("flclashm-boot-resume".to_owned())
+                        .spawn(move || {
+                            if subscriptions.update(&profile_id, send_headers).is_ok()
+                                && let Ok(input) =
+                                    capture_profile_input_from(&profiles, host.as_ref(), None)
+                                && input.profile.is_some()
+                            {
+                                let _ = runtime.submit_runtime(
+                                    &new_id("boot"),
+                                    "connect",
+                                    Some(input),
+                                    Some(expected_generation),
+                                );
+                            }
+                        });
+                }
+                return Ok(());
+            }
+
+            let captured = self.capture_profile_input(None)?;
+            if captured.profile.is_none() {
+                // Damaged or skipped legacy selection must never resume with a default plan.
+                self.disable_bootstrap()?;
+                return Ok(());
+            }
+
+            self.disable_bootstrap()?;
+            self.runtime
+                .submit_runtime(&new_id("boot"), "connect", Some(captured), None)
+                .map_err(|err| ServiceError::Storage(StorageError::Backend(err.message)))?;
+            return Ok(());
+        }
+
+        if applied.is_some() {
+            if bootstrap {
+                self.disable_bootstrap()?;
+            }
+            if self.runtime.snapshot().desired_running {
+                // Cold-start recovery for an already-confirmed running plan on disk
+                // (matching Go `service.go:272-304`).
+                self.runtime
+                    .submit_runtime(&new_id("boot"), "recover", None, None)
+                    .map_err(|err| ServiceError::Storage(StorageError::Backend(err.message)))?;
+            }
+        } else if !bootstrap && self.runtime.snapshot().desired_running {
+            // Withdraw an unconfirmed first-connect running intent when no plan ever committed.
+            let _ = self
+                .runtime
+                .submit_runtime(&new_id("boot"), "recover", None, None);
+        }
+
+        Ok(())
+    }
+
+    fn current_missing_source_profile(&self) -> Option<(String, bool)> {
+        let id = self
+            .profiles
+            .setting("currentProfileId")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| !s.is_empty())?;
+        let rec = self.profiles.get(&id).ok()?;
+        if !rec.source_missing {
+            return None;
+        }
+        let has_url = rec
+            .metadata
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| !u.trim().is_empty());
+        Some((id, has_url))
     }
 
     /// Returns the configured [`PlatformHost`].
@@ -1447,13 +1572,17 @@ impl BackendService {
             };
             let message = match self.read_source_param(&p.source, &p.token) {
                 Ok(src) => {
-                    if !p.age_secret_key.is_empty() {
-                        "encrypted profile decoder is unavailable".to_owned()
+                    let decoded = if !p.age_secret_key.is_empty() {
+                        crate::subscriptions::decode_age_profile(&src, &p.age_secret_key)
                     } else {
-                        match (self.validate_source)(&src) {
+                        Ok(src)
+                    };
+                    match decoded {
+                        Ok(plain) => match (self.validate_source)(&plain) {
                             Ok(()) => String::new(),
                             Err(err) => err,
-                        }
+                        },
+                        Err(err) => err,
                     }
                 }
                 Err(err) => err,
@@ -1945,17 +2074,18 @@ impl BackendService {
                 let Some(mut metadata) = p.metadata else {
                     return Err(CommandFailure::failed("profile metadata is required"));
                 };
-                if !p.age_secret_key.is_empty() {
-                    return Err(CommandFailure::failed(
-                        "encrypted profile decoder is unavailable",
-                    ));
-                }
                 let bytes = self.blobs.read_all_bounded(&p.token, MAX_PROFILE_BYTES)?;
-                let source = String::from_utf8(bytes)
+                let raw_source = String::from_utf8(bytes)
                     .map_err(|_| CommandFailure::failed("source must be bounded UTF-8"))?;
-                if !p.age_secret_key.is_empty() {
+                let source = if !p.age_secret_key.is_empty() {
+                    let decoded =
+                        crate::subscriptions::decode_age_profile(&raw_source, &p.age_secret_key)
+                            .map_err(CommandFailure::failed)?;
                     metadata.insert("ageSecretKey".to_owned(), Value::String(p.age_secret_key));
-                }
+                    decoded
+                } else {
+                    raw_source
+                };
                 let nested = json!({
                     "metadata": metadata,
                     "source": source,
@@ -2536,122 +2666,7 @@ impl BackendService {
         &self,
         override_profile_id: Option<&str>,
     ) -> Result<CompileInput, StorageError> {
-        for _ in 0..8 {
-            let catalog = self.profiles.snapshot();
-            let id = match override_profile_id {
-                Some(pid) => pid.to_owned(),
-                None => catalog
-                    .settings
-                    .get("currentProfileId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            };
-
-            let mut input = CompileInput {
-                version: 1,
-                catalog_revision: catalog.revision,
-                profile: None,
-                profiles: BTreeMap::new(),
-                settings: catalog.settings.clone(),
-                authoring: catalog.authoring.clone(),
-                capabilities: CompileCapabilities::from_host(self.host.as_ref()),
-            };
-
-            let mut is_custom = false;
-            if !id.is_empty() {
-                match self.profiles.get(&id) {
-                    Ok(rec) => {
-                        is_custom =
-                            rec.metadata.get("type").and_then(Value::as_str) == Some("custom");
-                        input.profile = Some(RawProfile {
-                            id: id.clone(),
-                            revision: rec.revision,
-                            text: rec.source,
-                            metadata: rec.metadata,
-                            source_missing: rec.source_missing,
-                        });
-                    }
-                    Err(err) => {
-                        if self.profiles.revision() != catalog.revision {
-                            continue;
-                        }
-                        if !matches!(err, StorageError::NotFound(_)) {
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-
-            if override_profile_id.is_some() && input.profile.is_none() {
-                return Err(StorageError::NotFound(format!("profile {id}")));
-            }
-
-            if input.profile.is_some() && is_custom {
-                let cols = collections_from_value(catalog.authoring.as_ref())
-                    .map_err(|err| StorageError::InvalidDocument(err.to_string()))?;
-                let mut used = BTreeSet::new();
-                let mut all = false;
-                if let Some(groups) = cols.get("proxyGroups") {
-                    for row in scoped(groups, &id) {
-                        if let Some(arr) = row.get("use").and_then(Value::as_array) {
-                            for item in arr {
-                                if let Some(s) = item.as_str() {
-                                    used.insert(s.to_owned());
-                                }
-                            }
-                        }
-                        if row.get("include-all-providers").and_then(Value::as_bool) == Some(true)
-                            || row.get("include-all").and_then(Value::as_bool) == Some(true)
-                        {
-                            all = true;
-                        }
-                    }
-                }
-                for entry in &catalog.profiles {
-                    let kind = entry
-                        .metadata
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let key = entry
-                        .metadata
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let label = entry
-                        .metadata
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(key);
-                    if kind == "custom" || (!all && !used.contains(label)) {
-                        continue;
-                    }
-                    let rec = self.profiles.get(key)?;
-                    input.profiles.insert(
-                        key.to_owned(),
-                        RawProfile {
-                            id: key.to_owned(),
-                            revision: rec.revision,
-                            text: rec.source,
-                            metadata: rec.metadata,
-                            source_missing: rec.source_missing,
-                        },
-                    );
-                }
-            }
-
-            if self.profiles.revision() != catalog.revision {
-                continue;
-            }
-            return Ok(input);
-        }
-
-        Err(StorageError::Conflict {
-            expected: 0,
-            actual: self.profiles.revision(),
-        })
+        capture_profile_input_from(&self.profiles, self.host.as_ref(), override_profile_id)
     }
 
     fn render_profile(
@@ -3093,18 +3108,19 @@ impl BackendService {
         let Some(expected) = p.expected_revision else {
             return Err(CommandFailure::failed("expectedRevision is required"));
         };
-        if !p.age_secret_key.is_empty() {
-            return Err(CommandFailure::failed(
-                "encrypted profile decoder is unavailable",
-            ));
-        }
         let snapshot = self.profiles.snapshot();
         if snapshot.revision != expected {
             return Err(CommandFailure::conflict("profile revision changed"));
         }
-        let source = self
+        let raw_source = self
             .read_source_param(&p.source, &p.token)
             .map_err(CommandFailure::failed)?;
+        let source = if !p.age_secret_key.is_empty() {
+            crate::subscriptions::decode_age_profile(&raw_source, &p.age_secret_key)
+                .map_err(CommandFailure::failed)?
+        } else {
+            raw_source
+        };
 
         let mut config = if p.links {
             let proxies = decode_links(&source).map_err(CommandFailure::failed)?;
@@ -4181,6 +4197,128 @@ fn rename_logical_rule_set_refs(content: &str, rule_names: &BTreeMap<String, Str
         }
     }
     out
+}
+
+fn capture_profile_input_from(
+    profiles: &ProfileRepository,
+    host: &dyn PlatformHost,
+    override_profile_id: Option<&str>,
+) -> Result<CompileInput, StorageError> {
+    for _ in 0..8 {
+        let catalog = profiles.snapshot();
+        let id = match override_profile_id {
+            Some(pid) => pid.to_owned(),
+            None => catalog
+                .settings
+                .get("currentProfileId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        };
+
+        let mut input = CompileInput {
+            version: 1,
+            catalog_revision: catalog.revision,
+            profile: None,
+            profiles: BTreeMap::new(),
+            settings: catalog.settings.clone(),
+            authoring: catalog.authoring.clone(),
+            capabilities: CompileCapabilities::from_host(host),
+        };
+
+        let mut is_custom = false;
+        if !id.is_empty() {
+            match profiles.get(&id) {
+                Ok(rec) => {
+                    is_custom = rec.metadata.get("type").and_then(Value::as_str) == Some("custom");
+                    input.profile = Some(RawProfile {
+                        id: id.clone(),
+                        revision: rec.revision,
+                        text: rec.source,
+                        metadata: rec.metadata,
+                        source_missing: rec.source_missing,
+                    });
+                }
+                Err(err) => {
+                    if profiles.revision() != catalog.revision {
+                        continue;
+                    }
+                    if !matches!(err, StorageError::NotFound(_)) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if override_profile_id.is_some() && input.profile.is_none() {
+            return Err(StorageError::NotFound(format!("profile {id}")));
+        }
+
+        if input.profile.is_some() && is_custom {
+            let cols = collections_from_value(catalog.authoring.as_ref())
+                .map_err(|err| StorageError::InvalidDocument(err.to_string()))?;
+            let mut used = BTreeSet::new();
+            let mut all = false;
+            if let Some(groups) = cols.get("proxyGroups") {
+                for row in scoped(groups, &id) {
+                    if let Some(arr) = row.get("use").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                used.insert(s.to_owned());
+                            }
+                        }
+                    }
+                    if row.get("include-all-providers").and_then(Value::as_bool) == Some(true)
+                        || row.get("include-all").and_then(Value::as_bool) == Some(true)
+                    {
+                        all = true;
+                    }
+                }
+            }
+            for entry in &catalog.profiles {
+                let kind = entry
+                    .metadata
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = entry
+                    .metadata
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let label = entry
+                    .metadata
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(key);
+                if kind == "custom" || (!all && !used.contains(label)) {
+                    continue;
+                }
+                let rec = profiles.get(key)?;
+                input.profiles.insert(
+                    key.to_owned(),
+                    RawProfile {
+                        id: key.to_owned(),
+                        revision: rec.revision,
+                        text: rec.source,
+                        metadata: rec.metadata,
+                        source_missing: rec.source_missing,
+                    },
+                );
+            }
+        }
+
+        if profiles.revision() != catalog.revision {
+            continue;
+        }
+        return Ok(input);
+    }
+
+    Err(StorageError::Conflict {
+        expected: 0,
+        actual: profiles.revision(),
+    })
 }
 
 fn runtime_ownership_differs(before: Option<&Value>, after: Option<&Value>) -> bool {

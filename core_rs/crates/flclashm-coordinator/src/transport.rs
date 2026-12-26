@@ -84,8 +84,10 @@ struct ManagedProcess {
     spec: TransportSpec,
     child: Arc<AsyncMutex<Option<Child>>>,
     exited: Arc<AtomicBool>,
+    exit_logged: Arc<AtomicBool>,
     exit_message: Arc<std::sync::Mutex<Option<String>>>,
     exit_notify: Arc<Notify>,
+    log_sink: Option<TransportLogSink>,
     reaper_handle: tokio::task::JoinHandle<()>,
     restarts: u32,
 }
@@ -93,13 +95,30 @@ struct ManagedProcess {
 impl ManagedProcess {
     async fn stop_and_reap(&self) -> Result<(), SupervisorError> {
         let mut child_guard = self.child.lock().await;
+        let mut exit_line: Option<String> = None;
         if let Some(child) = child_guard.as_mut() {
             let _ = child.kill().await;
-            let _ = timeout(Duration::from_secs(5), child.wait()).await;
+            match timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(status)) => {
+                    exit_line = Some(format!("process exited: {status}"));
+                }
+                Ok(Err(err)) => {
+                    exit_line = Some(format!("process exited: {err}"));
+                }
+                Err(_) => {
+                    exit_line = Some("process exited: wait timed out".to_owned());
+                }
+            }
         }
         *child_guard = None;
         drop(child_guard);
         self.exited.store(true, Ordering::SeqCst);
+        if let Some(line) = exit_line
+            && !self.exit_logged.swap(true, Ordering::SeqCst)
+            && let Some(sink) = &self.log_sink
+        {
+            sink(self.spec.kind.as_str(), &line);
+        }
         self.exit_notify.notify_waiters();
         self.reaper_handle.abort();
         Ok(())
@@ -221,8 +240,8 @@ impl ProcessTransportSupervisor {
         Ok(())
     }
 
-    fn resolve_physical_dns(&self, spec: &TransportSpec) -> Vec<String> {
-        let Some(provider) = &self.config.physical_dns else {
+    async fn resolve_physical_dns(&self, spec: &TransportSpec) -> Vec<String> {
+        let Some(provider) = self.config.physical_dns.clone() else {
             return Vec::new();
         };
         let needs_dns = spec
@@ -232,9 +251,12 @@ impl ProcessTransportSupervisor {
         if !needs_dns {
             return Vec::new();
         }
+        let ips = tokio::task::spawn_blocking(move || provider())
+            .await
+            .unwrap_or_default();
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for ip in provider() {
+        for ip in ips {
             let unmapped = match ip {
                 IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
                 other => other,
@@ -255,8 +277,12 @@ impl ProcessTransportSupervisor {
         out
     }
 
-    fn render_dynamic_dns(&self, spec: &TransportSpec, dir: &Path) -> Result<(), SupervisorError> {
-        let dns = self.resolve_physical_dns(spec);
+    async fn render_dynamic_dns(
+        &self,
+        spec: &TransportSpec,
+        dir: &Path,
+    ) -> Result<(), SupervisorError> {
+        let dns = self.resolve_physical_dns(spec).await;
         match spec.kind {
             TransportKind::Soar => render_soar_dns(dir, &dns),
             TransportKind::Qwdtt => render_qwdtt_dns(dir, &dns),
@@ -466,7 +492,7 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         }
 
         // Render dynamic DNS config files when required by the transport.
-        self.render_dynamic_dns(spec, &dir)?;
+        self.render_dynamic_dns(spec, &dir).await?;
 
         let args = self.build_arguments(spec, &dir, None)?;
 
@@ -540,14 +566,18 @@ impl TransportSupervisor for ProcessTransportSupervisor {
 
         let child_arc = Arc::new(AsyncMutex::new(Some(child)));
         let exited = Arc::new(AtomicBool::new(false));
+        let exit_logged = Arc::new(AtomicBool::new(false));
         let exit_message = Arc::new(std::sync::Mutex::new(None));
         let exit_notify = Arc::new(Notify::new());
 
         let reaper_child = Arc::clone(&child_arc);
         let reaper_exited = Arc::clone(&exited);
+        let reaper_exit_logged = Arc::clone(&exit_logged);
         let reaper_msg = Arc::clone(&exit_message);
         let reaper_notify = Arc::clone(&exit_notify);
         let reaper_node_id = spec.node_id.clone();
+        let reaper_kind = spec.kind.as_str().to_owned();
+        let reaper_log_sink = self.config.log_sink.clone();
 
         let reaper_handle = tokio::spawn(async move {
             loop {
@@ -570,10 +600,15 @@ impl TransportSupervisor for ProcessTransportSupervisor {
                 };
                 if let Some(outcome) = status {
                     let msg = match outcome {
-                        Ok(st) => format!("external process exited with status {st}"),
-                        Err(err) => format!("external process wait error: {err}"),
+                        Ok(st) => format!("process exited: {st}"),
+                        Err(err) => format!("process exited: {err}"),
                     };
                     debug!(node_id = %reaper_node_id, %msg, "supervised transport exited");
+                    if !reaper_exit_logged.swap(true, Ordering::SeqCst)
+                        && let Some(sink) = &reaper_log_sink
+                    {
+                        sink(&reaper_kind, &msg);
+                    }
                     *reaper_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
                     reaper_exited.store(true, Ordering::SeqCst);
                     reaper_notify.notify_waiters();
@@ -589,8 +624,10 @@ impl TransportSupervisor for ProcessTransportSupervisor {
                 spec: spec.clone(),
                 child: child_arc,
                 exited,
+                exit_logged,
                 exit_message,
                 exit_notify,
+                log_sink: self.config.log_sink.clone(),
                 reaper_handle,
                 restarts: 0,
             },

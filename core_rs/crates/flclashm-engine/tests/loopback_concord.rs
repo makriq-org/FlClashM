@@ -1017,3 +1017,65 @@ async fn concord_forget_stops_controller_and_allows_reapply() {
     assert_eq!(diag2.applied_generation, Some(2));
     adapter.shutdown().await;
 }
+
+#[tokio::test]
+async fn concord_connection_close_requires_non_empty_id_and_exposes_internal_socks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host: Arc<dyn PlatformHost> = Arc::new(MockPlatformHost::new(tmp.path()));
+    let adapter = ConcordEngineAdapter::new_arc(Arc::clone(&host), 35);
+
+    assert!(
+        adapter.tunnel_socks_endpoint().is_none(),
+        "stopped engine must not advertise a tunnel SOCKS5 endpoint"
+    );
+
+    let cfg = serde_json::json!({
+        "mode": "rule",
+        "mixed-port": 0,
+        "rules": ["MATCH,DIRECT"]
+    });
+    adapter
+        .apply_config(&flclashm_engine::EngineConfig {
+            generation: 1,
+            digest: "d-socks-1".to_owned(),
+            payload_json: cfg.to_string(),
+        })
+        .await
+        .expect("apply_config");
+    adapter.start().await.expect("start");
+
+    let ep = adapter
+        .tunnel_socks_endpoint()
+        .expect("running engine must expose private authenticated internal SOCKS5 endpoint");
+    assert_eq!(ep.addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert!(ep.addr.port() > 0);
+    assert!(ep.username.as_deref().is_some_and(|u| !u.is_empty()));
+    assert!(ep.password.as_deref().is_some_and(|p| !p.is_empty()));
+
+    // connection.close must reject missing, empty, or non-string id instead of closing all.
+    for bad_params in [
+        None,
+        Some(serde_json::json!({})),
+        Some(serde_json::json!({ "id": "" })),
+        Some(serde_json::json!({ "id": "   " })),
+        Some(serde_json::json!({ "id": 42 })),
+    ] {
+        let res = adapter
+            .execute_command(&flclashm_api::EngineCommand {
+                method: "connection.close".to_owned(),
+                params: bad_params,
+            })
+            .await;
+        assert!(
+            matches!(res, Err(flclashm_engine::EngineError::InvalidConfig(_))),
+            "expected InvalidConfig for bad connection.close params, got: {res:?}"
+        );
+    }
+
+    adapter.stop().await.expect("stop");
+    assert!(
+        adapter.tunnel_socks_endpoint().is_none(),
+        "stopped engine must clear tunnel SOCKS5 availability"
+    );
+    adapter.shutdown().await;
+}

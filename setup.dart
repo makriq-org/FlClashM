@@ -14,7 +14,6 @@ import 'package:flclashx/product/runtime/soar_release.dart';
 import 'package:flclashx/product/runtime/stormdns_release.dart';
 
 const _appName = 'FlClashM';
-const _coreDir = 'core';
 const _distDir = 'dist';
 const _libclashDir = 'libclash/android';
 const _coreVersionFile = 'lib/core_version.dart';
@@ -94,7 +93,7 @@ Future<void> main(List<String> args) async {
     final arches = command.arch == null
         ? _androidArches.values.toList()
         : [_requireArch(command.arch!)];
-    await _buildAndroidCore(arches: arches, coreVersion: coreVersion);
+    await _buildAndroidCore(arches: arches);
   }
 
   if (command.out == 'core') {
@@ -182,82 +181,12 @@ AndroidArch _requireArch(String name) {
   return arch;
 }
 
-// Go's pidfd probe can be intercepted by Android's native signal handler in a
-// c-shared process. Android 10/11 seccomp kills the process instead of returning
-// an error. Use Go's PID fallback for Android builds until the toolchain fixes it.
-Future<void> _withAndroidGoOverlay(
-  Future<void> Function(String overlayPath, Map<String, String> extraEnv) build,
-) async {
-  var goEnv = await _readGoEnv(['GOROOT', 'GOMODCACHE']);
-  final extraEnv = <String, String>{};
-  final goModCache = goEnv['GOMODCACHE'] ?? '';
-  if (goModCache.isNotEmpty && (goEnv['GOROOT'] ?? '').startsWith(goModCache)) {
-    extraEnv['GOTOOLCHAIN'] = 'local';
-    goEnv = await _readGoEnv(['GOROOT'], extraEnv: extraEnv);
-  }
-  final source = File(_join(
-    goEnv['GOROOT'] ?? '', 'src', 'os', 'pidfd_linux.go',
-  ));
-  final contents = source.readAsStringSync();
-  const marker = 'func checkPidfd() error {';
-  if (marker.allMatches(contents).length != 1) {
-    throw StateError('Go pidfd implementation changed; review Android workaround');
-  }
-  final directory = Directory.systemTemp.createTempSync('flclashm-go-overlay-');
-  try {
-    final patched = File(_join(directory.path, 'pidfd_linux.go'))
-      ..writeAsStringSync(contents.replaceFirst(
-        marker,
-        '$marker\n\tif runtime.GOOS == "android" { return syscall.ENOSYS }',
-      ));
-    final overlay = File(_join(directory.path, 'overlay.json'))
-      ..writeAsStringSync(jsonEncode({'Replace': {source.path: patched.path}}));
-    await build(overlay.path, extraEnv);
-  } finally {
-    directory.deleteSync(recursive: true);
-  }
-}
-
-Future<Map<String, String>> _readGoEnv(
-  List<String> keys, {
-  Map<String, String> extraEnv = const {},
-}) async {
-  final result = await Process.run(
-    'go',
-    ['env', ...keys],
-    workingDirectory: _projectPath(_coreDir),
-    environment: extraEnv.isEmpty ? null : {...Platform.environment, ...extraEnv},
-  );
-  if (result.exitCode != 0) {
-    throw StateError('Cannot locate Go toolchain: ${result.stderr}');
-  }
-  final lines = (result.stdout as String).trim().split('\n');
-  final map = <String, String>{};
-  for (var i = 0; i < keys.length && i < lines.length; i++) {
-    map[keys[i]] = lines[i].trim();
-  }
-  return map;
-}
-
 Future<void> _buildAndroidCore({
   required List<AndroidArch> arches,
-  required String coreVersion,
 }) async {
-  await _exec(
-    ['bash', _projectPath('tool', 'prepare_core.sh')],
-    workingDirectory: _projectRoot,
-    name: 'prepare core Go vendor dependencies',
-  );
-  final ndkRoot = _resolveNdkRoot();
-  final ndkBin = _findNdkBinDir(ndkRoot);
   final targetRoot = Directory(_projectPath(_libclashDir));
   if (!targetRoot.existsSync()) {
     targetRoot.createSync(recursive: true);
-  }
-
-  final includesRoot = Directory(_projectPath(_libclashDir, 'includes'));
-  if (!includesRoot.existsSync()) {
-    includesRoot.createSync(recursive: true);
   }
 
   for (final arch in arches) {
@@ -267,68 +196,19 @@ Future<void> _buildAndroidCore({
     }
     abiDir.createSync(recursive: true);
 
-    final includeDir =
-        Directory(_projectPath(_libclashDir, 'includes', arch.abi));
-    if (includeDir.existsSync()) {
-      includeDir.deleteSync(recursive: true);
-    }
-    includeDir.createSync(recursive: true);
-
-    final env = <String, String>{
-      ...Platform.environment,
-      'GOOS': 'android',
-      'GOARCH': arch.goArch,
-      'CGO_ENABLED': '1',
-      'CC': _join(ndkBin.path, arch.toolchain),
-      'CFLAGS': '-O3 -Werror',
-    };
-    if (arch.goArm != null) {
-      env['GOARM'] = arch.goArm!;
-    }
-
-    final concordOutFile = _join(abiDir.path, 'libconcord.so');
+    final outFile = _join(abiDir.path, 'libflclashm.so');
     await _exec(
       [
         'bash',
-        _projectPath('tool', 'build_concord.sh'),
+        _projectPath('tool', 'build_flclashm.sh'),
         '--arch',
         arch.cliName,
-        '--ndk',
-        ndkRoot,
         '--release',
         '--out',
-        concordOutFile,
-      ],
-      workingDirectory: _projectRoot,
-      name: 'build concord engine ${arch.abi}',
-    );
-
-    final outFile = _join(abiDir.path, 'libclash.so');
-    final stormDnsSha256 = stormDnsReleaseAssets[arch.abi]!.sha256;
-    final linkerFlags = [
-      '-w -s',
-      '-X main.coreVersion=$coreVersion',
-      '-X core/backend/compile.stormDNSBinarySHA256=$stormDnsSha256',
-    ].join(' ');
-    await _withAndroidGoOverlay((overlay, extraEnv) => _exec(
-      [
-        'go',
-        'build',
-        '-overlay=$overlay',
-        '-mod=vendor',
-        '-ldflags=$linkerFlags',
-        '-buildmode=c-shared',
-        '-o',
         outFile,
       ],
-      environment: {...env, ...extraEnv},
-      workingDirectory: _projectPath(_coreDir),
-      name: 'build android core ${arch.abi}',
-    ));
-
-    _collectHeaders(
-      abiDir: abiDir,
-      includeDir: includeDir,
+      workingDirectory: _projectRoot,
+      name: 'build android Rust core ${arch.abi}',
     );
   }
 }
@@ -591,28 +471,6 @@ Directory _findNdkBinDir(String ndkRoot) {
   }
 
   return Directory(_join(hostDirs.first.path, 'bin'));
-}
-
-void _collectHeaders({
-  required Directory abiDir,
-  required Directory includeDir,
-}) {
-  final headerCandidates = [
-    ...abiDir.listSync(),
-    ...Directory(_projectPath(_coreDir)).listSync(),
-  ];
-
-  for (final entity in headerCandidates) {
-    if (entity is! File || !entity.path.endsWith('.h')) {
-      continue;
-    }
-    final target = File(_join(includeDir.path, _basename(entity.path)));
-    target.parent.createSync(recursive: true);
-    entity.copySync(target.path);
-    if (entity.path.startsWith(abiDir.path)) {
-      entity.deleteSync();
-    }
-  }
 }
 
 Future<String> _extractCoreVersion() async {

@@ -14,9 +14,27 @@ name = "flclashm"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+async-trait = { workspace = true }
+base64 = "0.23"
+chrono = "0.4"
+fancy-regex = "0.20"
 flclashm-api = { workspace = true }
 flclashm-compiler = { workspace = true }
 flclashm-coordinator = { workspace = true }
-flclashm-engine = { workspace = true }
+flclashm-engine = { workspace = true, features = ["concord-native"] }
 flclashm-platform = { workspace = true }
 flclashm-service = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7.20"
+tracing = { workspace = true }
+url = "2.5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+
+[dev-dependencies]
+tempfile = "3"

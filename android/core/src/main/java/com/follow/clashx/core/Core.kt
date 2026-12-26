@@ -94,8 +94,7 @@ data object Core {
 
     init {
         try {
-            System.loadLibrary("concord")
-            System.loadLibrary("core")
+            System.loadLibrary("flclashm")
             nativeLoaded = true
         } catch (e: UnsatisfiedLinkError) {
             android.util.Log.e("Core", "Failed to load native library: ${e.message}")
