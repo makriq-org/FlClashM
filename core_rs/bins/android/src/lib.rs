@@ -12,7 +12,6 @@ pub mod runtime;
 
 use std::sync::Arc;
 
-use flclashm_api::API_VERSION;
 use flclashm_compiler::DefaultProfileCompiler;
 use flclashm_coordinator::{
     CoordinatorDeps, NoopTransportSupervisor, RuntimeCoordinator, RuntimeCoordinatorHandle,
@@ -31,13 +30,6 @@ pub use runtime::{
 
 /// Crate version of the Android Rust core wrapper.
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// C ABI entrypoint returning the supported backend API version (`1`).
-#[allow(unsafe_code, reason = "C ABI version symbol for Android cdylib")]
-#[unsafe(no_mangle)]
-pub extern "C" fn flclashm_core_api_version() -> u32 {
-    API_VERSION
-}
 
 /// Constructs an Android [`BackendService`] instance backed by [`AndroidPlatformHost`].
 pub fn create_android_service(

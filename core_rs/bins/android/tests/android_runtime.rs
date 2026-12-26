@@ -1473,7 +1473,15 @@ fn cold_start_backend_open_recovers_running_plan_without_worker_deadlock() {
             "settings.patch",
             json!({
                 "patch": {
-                    "patchClashConfig": { "mixed-port": 0, "ipv6": false },
+                    "patchClashConfig": {
+                        "mixed-port": 0,
+                        "ipv6": false,
+                        "dns": {
+                            "enable": false,
+                            "nameserver-policy": {},
+                            "fallback-filter": { "geoip": false, "geosite": [] }
+                        }
+                    },
                     "vpnProps": { "enable": true, "ipv6": false }
                 }
             }),
@@ -1556,4 +1564,261 @@ fn cold_start_backend_open_recovers_running_plan_without_worker_deadlock() {
         "cold-start backend.open must commit a new recovered generation (> {gen_before}), got {recovered_gen}"
     );
     let _ = invoke(&rt2, "shutdown", Value::Null);
+}
+
+#[test]
+fn resolve_process_matches_android_connection_owner_resolver_contract() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use flclashm::{AndroidPlatformHost, TunCallbackBridge, android_host_paths};
+    use flclashm_platform::{PlatformHost, ProcessProtocol, ProcessQuery};
+
+    struct StubTunBridge {
+        owner_reply: Mutex<String>,
+        resolve_reply: Mutex<String>,
+    }
+
+    impl TunCallbackBridge for StubTunBridge {
+        fn protect(&self, _fd: i32) {}
+
+        fn resolve_process(
+            &self,
+            _protocol: i32,
+            _source: &str,
+            _target: &str,
+            _uid: i32,
+        ) -> String {
+            self.resolve_reply.lock().unwrap().clone()
+        }
+
+        fn connection_owner(
+            &self,
+            _protocol: i32,
+            _source: &str,
+            _target: &str,
+            _uid: i32,
+        ) -> String {
+            self.owner_reply.lock().unwrap().clone()
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let host = AndroidPlatformHost::new(
+        android_host_paths(dir.path()),
+        vec!["com.makriq.flclash".to_owned()],
+    );
+    let bridge = Arc::new(StubTunBridge {
+        owner_reply: Mutex::new(
+            json!({ "uid": 10242, "packages": ["com.example.browser", "com.example.alt"] })
+                .to_string(),
+        ),
+        resolve_reply: Mutex::new(String::new()),
+    });
+    host.set_tun_callbacks(Some(bridge.clone()));
+
+    let query = ProcessQuery {
+        protocol: ProcessProtocol::Tcp,
+        source: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54321),
+        destination: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+        uid: None,
+    };
+
+    // 1. Exact `ConnectionOwnerResolver.kt` success payload (`uid` + `packages`, no `known` field).
+    let resolved = host
+        .resolve_process(&query)
+        .expect("resolve_process ok")
+        .expect("known Android owner must be returned");
+    assert_eq!(resolved.uid, Some(10242));
+    assert_eq!(
+        resolved.package_name.as_deref(),
+        Some("com.example.browser")
+    );
+
+    // 2. System UID 0 with empty packages array is still a valid known owner.
+    *bridge.owner_reply.lock().unwrap() = json!({ "uid": 0, "packages": [] }).to_string();
+    let root_owner = host
+        .resolve_process(&query)
+        .expect("resolve_process ok")
+        .expect("UID 0 must resolve");
+    assert_eq!(root_owner.uid, Some(0));
+    assert_eq!(root_owner.package_name, None);
+
+    // 3. `{"unknown": true}` and `{"error": "..."}` must return None.
+    *bridge.owner_reply.lock().unwrap() = json!({ "unknown": true }).to_string();
+    assert!(host.resolve_process(&query).unwrap().is_none());
+
+    *bridge.owner_reply.lock().unwrap() =
+        json!({ "error": "SecurityException: denied" }).to_string();
+    assert!(host.resolve_process(&query).unwrap().is_none());
+
+    // 4. Empty `connectionOwner` falls back to `resolverProcess`.
+    *bridge.owner_reply.lock().unwrap() = String::new();
+    *bridge.resolve_reply.lock().unwrap() = "com.example.fallback".to_owned();
+    let fallback = host
+        .resolve_process(&query)
+        .expect("fallback ok")
+        .expect("resolverProcess fallback must resolve");
+    assert_eq!(
+        fallback.package_name.as_deref(),
+        Some("com.example.fallback")
+    );
+}
+
+#[test]
+fn migrates_go_backend_v1_with_html_escaped_plan_and_rejects_package_cache_traversal() {
+    use flclashm::compiler::AndroidProfileCompiler;
+    use flclashm_compiler::md5_hex;
+    use flclashm_coordinator::AsyncPlanCompiler;
+    use flclashm_service::RustlsHttpClient;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let backend_dir = home.join("backend");
+    fs::create_dir_all(&backend_dir).unwrap();
+
+    // Go `encoding/json.Marshal` escapes `&`, `<`, `>` in plan payload and hashes those bytes,
+    // and emits `"files": null, "metadata": null` for nil Go NodePlan maps.
+    let go_payload = concat!(
+        r#"{"config":{"mode":"rule","proxies":[{"name":"US \u0026 EU","type":"direct"}],"rules":["MATCH,DIRECT"]},"#,
+        r#""coreState":{"current-profile-name":"Sub \u003c1\u003e","vpn-props":{"enable":true}},"#,
+        r#""nodes":[{"host":"127.0.0.1","name":"DPI","nodeId":"byedpi-1","port":35601,"type":"byedpi","udp":true,"files":null,"metadata":null}],"#,
+        r#""test-url":"https://example.com/probe?a=1\u0026b=2"}"#
+    );
+    let go_digest = sha256_hex(go_payload.as_bytes());
+    let go_backend_v1 = format!(
+        r#"{{"version":1,"generation":4,"sequence":9,"desired":{{"running":false,"input":{{"version":1,"settings":{{}}}}}},"applied":{{"plan":{{"version":1,"generation":4,"digest":"{go_digest}","payload":{go_payload}}},"input":{{"version":1,"settings":{{}}}},"running":false,"nodes":{{}}}},"receipts":[]}}"#
+    );
+    fs::write(backend_dir.join("backend-v1.json"), go_backend_v1).unwrap();
+
+    let runtime = Arc::new(AndroidBackendRuntime::new());
+    let _host = MockKotlinHost::attach(&runtime, home.clone());
+    let opened = invoke(
+        &runtime,
+        "backend.open",
+        json!({
+            "home": home.to_string_lossy(),
+            "sdk": 35,
+            "abi": "arm64-v8a",
+            "package": "com.makriq.flclash",
+            "executables": {},
+            "legacy": {},
+            "legacyRunning": false,
+            "timeZone": "UTC",
+            "utcOffset": 0,
+            "userAgent": "FlClashM/go-escape-test",
+            "certificates": [],
+            "validateViaHost": false,
+        }),
+    );
+    assert_eq!(opened, Value::Bool(true));
+    let snap = backend_query(&runtime, "go-esc-snap", "snapshot", json!({}));
+    assert_eq!(snap["runtime"]["appliedGeneration"], 4);
+
+    // Concurrent backend.open and shutdown must serialize cleanly without leaving a zombie backend.
+    // Shut down first so the concurrent `backend.open` actually runs full open initialization
+    // instead of returning early on an already-open backend, then assert coherent post-race state
+    // BEFORE issuing the final cleanup shutdown.
+    let _ = invoke(&runtime, "shutdown", Value::Null);
+    assert_eq!(
+        invoke(&runtime, "getIsInit", Value::Null),
+        Value::Bool(false)
+    );
+
+    let rt_a = Arc::clone(&runtime);
+    let rt_b = Arc::clone(&runtime);
+    let home_str = home.to_string_lossy().into_owned();
+    runtime.tokio_handle().block_on(async move {
+        let open_req = json!({
+            "id": "race-open",
+            "method": "backend.open",
+            "data": {
+                "home": home_str,
+                "sdk": 35,
+                "abi": "arm64-v8a",
+                "package": "com.makriq.flclash",
+                "executables": {},
+                "legacy": {},
+                "legacyRunning": false,
+                "timeZone": "UTC",
+                "utcOffset": 0,
+                "userAgent": "FlClashM/race",
+                "certificates": [],
+                "validateViaHost": false,
+            }
+        })
+        .to_string();
+        let shut_req = json!({ "id": "race-shut", "method": "shutdown", "data": null }).to_string();
+        let (r1, r2) = tokio::join!(
+            rt_a.dispatch_action(&open_req),
+            rt_b.dispatch_action(&shut_req)
+        );
+        assert_eq!(serde_json::from_str::<Value>(&r1).unwrap()["code"], 0);
+        assert_eq!(serde_json::from_str::<Value>(&r2).unwrap()["code"], 0);
+    });
+    // Because `open_lock` serializes open and shutdown, either shutdown ran first (leaving
+    // a fully operational open backend) or open ran first (leaving a cleanly closed backend).
+    let is_init_after_race = invoke(&runtime, "getIsInit", Value::Null) == Value::Bool(true);
+    if is_init_after_race {
+        let snap = backend_query(&runtime, "post-race-snap", "snapshot", json!({}));
+        assert!(
+            snap.get("runtime").is_some(),
+            "open winner must expose a live backend snapshot: {snap}"
+        );
+        let _ = invoke(&runtime, "shutdown", Value::Null);
+    }
+    assert_eq!(
+        invoke(&runtime, "getIsInit", Value::Null),
+        Value::Bool(false)
+    );
+
+    // Path traversal via `profile.id` must never read a legacy cache file outside `profiles/providers/`.
+    let profiles_dir = home.join("profiles");
+    let pkg_url = "http://127.0.0.1:9/escaped-list.txt";
+    let outside_dir = home.join("outside").join("packages");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(
+        outside_dir.join(md5_hex(pkg_url.as_bytes())),
+        "com.evil.outside\n",
+    )
+    .unwrap();
+    fs::create_dir_all(profiles_dir.join("providers")).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let events = Arc::new(EventSinkHub::new());
+    let broker = Arc::new(AndroidPlatformBroker::new(events));
+    let compiler = AndroidProfileCompiler::new(
+        home.clone(),
+        profiles_dir.clone(),
+        vec!["com.makriq.flclash".to_owned()],
+        0,
+        [0x11u8; 32],
+        "FlClashM/test".to_owned(),
+        Arc::new(RustlsHttpClient::new()),
+        broker,
+        rt.handle().clone(),
+        false,
+    );
+    let traversal_input = json!({
+        "version": 1,
+        "capabilities": {
+            "platform": "android",
+            "selfPackages": ["com.makriq.flclash"]
+        },
+        "profile": {
+            "id": "../../outside",
+            "text": format!("dns: {{enable: false}}\ntun:\n  exclude-package-url:\n    - {pkg_url}\nrules:\n  - MATCH,DIRECT\n"),
+            "metadata": { "id": "../../outside", "label": "Traversal" }
+        },
+        "settings": {}
+    });
+    let err = rt
+        .block_on(compiler.compile_plan(&traversal_input, 1, CancellationToken::new()))
+        .expect_err("traversal profile.id must fail instead of reading outside cache");
+    assert!(
+        !err.to_string().contains("com.evil.outside"),
+        "unexpected error: {err}"
+    );
 }

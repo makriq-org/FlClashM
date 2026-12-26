@@ -237,28 +237,40 @@ impl PlatformHost for AndroidPlatformHost {
         let owner_raw = tun.connection_owner(protocol, &src, &dst, hint_uid);
         if !owner_raw.is_empty()
             && let Ok(parsed) = serde_json::from_str::<Value>(&owner_raw)
-            && parsed.get("known").and_then(Value::as_bool) == Some(true)
         {
+            let has_error = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let is_unknown = parsed
+                .get("unknown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let explicitly_known = parsed.get("known").and_then(Value::as_bool) == Some(true);
             let uid = parsed
                 .get("uid")
                 .and_then(Value::as_i64)
                 .and_then(|u| u32::try_from(u).ok());
-            let package_name = parsed
-                .get("packages")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if let (Some(u), Some(pkg)) = (uid, package_name.clone()) {
-                self.cache_uid_package(u, pkg);
+            let packages = parsed.get("packages").and_then(Value::as_array);
+            if !has_error
+                && !is_unknown
+                && (explicitly_known || (uid.is_some() && packages.is_some()))
+            {
+                let package_name = packages
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let (Some(u), Some(pkg)) = (uid, package_name.clone()) {
+                    self.cache_uid_package(u, pkg);
+                }
+                return Ok(Some(ProcessInfo {
+                    uid,
+                    pid: None,
+                    package_name,
+                    executable: None,
+                }));
             }
-            return Ok(Some(ProcessInfo {
-                uid,
-                pid: None,
-                package_name,
-                executable: None,
-            }));
         }
 
         if let Some(uid) = query.uid {
@@ -281,6 +293,16 @@ impl PlatformHost for AndroidPlatformHost {
                 self.cache_uid_package(uid, pkg.clone());
                 return Ok(Some(ProcessInfo {
                     uid: Some(uid),
+                    pid: None,
+                    package_name: Some(pkg),
+                    executable: None,
+                }));
+            }
+        } else if owner_raw.is_empty() {
+            let pkg = tun.resolve_process(protocol, &src, &dst, -1);
+            if !pkg.is_empty() {
+                return Ok(Some(ProcessInfo {
+                    uid: None,
                     pid: None,
                     package_name: Some(pkg),
                     executable: None,
@@ -646,6 +668,7 @@ struct OpenBackend {
     service: Arc<BackendService>,
     compiler: Arc<AndroidProfileCompiler>,
     tunnel_http_client: RustlsHttpClient,
+    shutdown_token: CancellationToken,
     log_task: tokio::task::JoinHandle<()>,
 }
 
@@ -654,7 +677,7 @@ pub struct AndroidBackendRuntime {
     rt: tokio::runtime::Runtime,
     events: Arc<EventSinkHub>,
     broker: Arc<AndroidPlatformBroker>,
-    open_lock: Mutex<()>,
+    open_lock: tokio::sync::Mutex<()>,
     open: RwLock<Option<Arc<OpenBackend>>>,
     ui_active: AtomicBool,
     screen_active: Arc<AtomicBool>,
@@ -687,7 +710,7 @@ impl AndroidBackendRuntime {
             rt,
             events,
             broker,
-            open_lock: Mutex::new(()),
+            open_lock: tokio::sync::Mutex::new(()),
             open: RwLock::new(None),
             ui_active: AtomicBool::new(false),
             screen_active: Arc::new(AtomicBool::new(true)),
@@ -1303,14 +1326,9 @@ impl AndroidBackendRuntime {
     }
 
     async fn open_backend(&self, options: BackendOpenOptions) -> Result<(), String> {
-        {
-            let _guard = self
-                .open_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.current_backend().is_some() {
-                return Ok(());
-            }
+        let _open_guard = self.open_lock.lock().await;
+        if self.current_backend().is_some() {
+            return Ok(());
         }
         if !valid_backend_host(&options.home, &options.package) {
             return Err("invalid backend host".to_owned());
@@ -1655,55 +1673,56 @@ impl AndroidBackendRuntime {
             service,
             compiler,
             tunnel_http_client,
+            shutdown_token: CancellationToken::new(),
             log_task,
         });
 
-        let published = {
-            let _guard = self
-                .open_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
             let mut slot = self
                 .open
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if slot.is_none() {
-                *slot = Some(Arc::clone(&open_backend));
-                true
-            } else {
-                false
-            }
-        };
+            *slot = Some(Arc::clone(&open_backend));
+        }
 
-        if published {
-            // `start_boot_resume` invokes `RuntimeDelegate::submit_runtime` synchronously;
-            // run it on Tokio's blocking pool so a single-core runtime can never starve.
-            let service_for_resume = Arc::clone(&open_backend.service);
-            let resume_res =
-                tokio::task::spawn_blocking(move || service_for_resume.start_boot_resume())
-                    .await
-                    .map_err(|err| format!("open backend boot resume task: {err}"))?;
-            if let Err(err) = resume_res {
-                self.shutdown_backend().await;
-                return Err(format!("open backend boot resume: {err}"));
-            }
+        // `start_boot_resume` invokes `RuntimeDelegate::submit_runtime` synchronously;
+        // run it on Tokio's blocking pool so a single-core runtime can never starve.
+        let service_for_resume = Arc::clone(&open_backend.service);
+        let resume_res =
+            tokio::task::spawn_blocking(move || service_for_resume.start_boot_resume())
+                .await
+                .map_err(|err| format!("open backend boot resume task: {err}"))?;
+        if let Err(err) = resume_res {
+            self.shutdown_backend_locked().await;
+            return Err(format!("open backend boot resume: {err}"));
         }
         Ok(())
     }
 
     async fn shutdown_backend(&self) {
+        let _open_guard = self.open_lock.lock().await;
+        self.shutdown_backend_locked().await;
+    }
+
+    async fn shutdown_backend_locked(&self) {
         self.broker.fail_all("backend shutting down");
-        let existing = {
-            let _guard = self
-                .open_lock
+        let active_tunnels: Vec<CancellationToken> = {
+            let mut guard = self
+                .tunnel_cancels
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.open
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
+            guard.drain().map(|(_, tok)| tok).collect()
         };
+        for tok in active_tunnels {
+            tok.cancel();
+        }
+        let existing = self
+            .open
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(backend) = existing {
+            backend.shutdown_token.cancel();
             backend.log_task.abort();
             backend.service.close();
             let _ = backend.coordinator.shutdown().await;
@@ -2286,13 +2305,19 @@ impl AndroidBackendRuntime {
             (params.max_response_len as usize).min(MAX_TUNNEL_HTTP_MAX_LEN)
         };
 
-        let cancel = CancellationToken::new();
+        let cancel = backend.shutdown_token.child_token();
+        if cancel.is_cancelled() {
+            return Ok(json!({ "error": "request cancelled" }));
+        }
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if !params.request_id.is_empty() {
             self.tunnel_cancels
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(params.request_id.clone(), cancel.clone());
+            if backend.shutdown_token.is_cancelled() {
+                cancel.cancel();
+            }
         }
         let cancel_watcher = {
             let token = cancel.clone();
@@ -2323,21 +2348,11 @@ impl AndroidBackendRuntime {
             written_len: u64,
         }
 
-        let part_path = if !target_path.is_empty() {
-            let seq = TUNNEL_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-            let req_tag: String = req_id
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(48)
-                .collect();
-            if req_tag.is_empty() {
-                format!("{target_path}.part.{}.{seq}", std::process::id())
-            } else {
-                format!("{target_path}.part.{req_tag}.{seq}")
-            }
-        } else {
-            String::new()
-        };
+        let req_tag: String = req_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(48)
+            .collect();
 
         let has_target_path = !target_path.is_empty();
         let publish_guard = Arc::new(Mutex::new(false));
@@ -2356,8 +2371,46 @@ impl AndroidBackendRuntime {
                     cancel: Some(Arc::clone(&cancel_flag_blocking)),
                 };
                 if !target_path.is_empty() {
-                    let mut file = fs::File::create(&part_path)
-                        .map_err(|err| format!("create response file: {err}"))?;
+                    let mut opts = fs::OpenOptions::new();
+                    opts.create_new(true).write(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let (part_path, mut file) = {
+                        let mut created = None;
+                        let mut last_err = None;
+                        for _ in 0..64 {
+                            let seq = TUNNEL_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                            let candidate = if req_tag.is_empty() {
+                                format!("{target_path}.part.{}.{seq}", std::process::id())
+                            } else {
+                                format!("{target_path}.part.{req_tag}.{seq}")
+                            };
+                            match opts.open(&candidate) {
+                                Ok(f) => {
+                                    created = Some((candidate, f));
+                                    break;
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    last_err = Some(err);
+                                }
+                                Err(err) => return Err(format!("create response file: {err}")),
+                            }
+                        }
+                        match created {
+                            Some(pair) => pair,
+                            None => {
+                                return Err(format!(
+                                    "create response file: {}",
+                                    last_err.map(|e| e.to_string()).unwrap_or_else(|| {
+                                        "exhausted temporary file names".to_owned()
+                                    })
+                                ));
+                            }
+                        }
+                    };
                     let stream_res = client.execute_streaming(&req, |chunk| {
                         file.write_all(chunk)
                             .map_err(|err| format!("write response file: {err}"))
