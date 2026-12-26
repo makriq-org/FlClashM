@@ -5,13 +5,11 @@ import 'package:flclashx/product/backend/backend.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  final contract =
-      jsonDecode(
-            File('core/backend/service/api_v1_contract.json').readAsStringSync(),
-          )
-          as Map<String, dynamic>;
+  final contract = jsonDecode(
+    File('spec/api_v1_contract.json').readAsStringSync(),
+  ) as Map<String, dynamic>;
 
-  test('Dart BackendApiMethod matches Go api_v1_contract.json 1:1', () {
+  test('Dart BackendApiMethod matches api_v1_contract.json 1:1', () {
     expect(contract['apiVersion'], BackendApiMethod.apiVersion);
     expect(
       BackendApiMethod.queries,
@@ -27,7 +25,7 @@ void main() {
     );
   });
 
-  test('Dart DTOs decode all Go golden payloads faithfully', () {
+  test('Dart DTOs decode all golden payloads faithfully', () {
     final golden = contract['goldenPayloads'] as Map<String, dynamic>;
 
     final capabilities = BackendCapabilities.fromJson(
@@ -88,7 +86,7 @@ void main() {
     expect(quality.checkedAt.isUtc, isTrue);
   });
 
-  test('typed BackendClient extension methods invoke canonical Go methods', () async {
+  test('typed BackendClient calls canonical API methods', () async {
     final golden = contract['goldenPayloads'] as Map<String, dynamic>;
     final methods = <String>[];
     final client = BackendClient(

@@ -20,11 +20,11 @@
 
 ## Контракты
 
-Go API v1 и текущие команды `profile.*`, `settings.*`, `subscription.*`,
+API v1 и текущие команды `profile.*`, `settings.*`, `subscription.*`,
 `runtime.*`, `proxy.select`, `backup.*`, `blob.*`, `ui.attach` сохраняются.
-`BackendClient` остаётся транспортом Flutter. Снимки Go — источник истины.
+`BackendClient` остаётся транспортом Flutter. Снимки backend — источник истины.
 Существующие ID профилей остаются строками без потери/хеширования.
-Новые authoring-объекты и настройки сохраняются в Go; SQL/SharedPreferences
+Новые authoring-объекты и настройки сохраняются в backend; SQL/SharedPreferences
 Flutter не могут быть авторитетным постоянным хранилищем.
 
 Расширение конструктора:
@@ -38,14 +38,14 @@ Flutter не могут быть авторитетным постоянным �
   содержит общую revision. Snapshot также захватывает profiles под тем же mutex.
 - Строки scripts содержат `content`; локальные rule providers содержат
   `contentBase64`. `authoring.resource.read/update` адресуют только разрешённую
-  коллекцию и ID; загрузки и материализация файлов принадлежат Go.
+  коллекцию и ID; загрузки и материализация файлов принадлежат backend.
 - `profile.inspect` возвращает исходный config, сведения base и outbounds;
   `profile.render/export` передают большой результат через blob;
-  `profile.validate` принимает blob token. `authoring.evaluate` использует Goja
+  `profile.validate` принимает blob token. `authoring.evaluate` использует QuickJS
   для предварительного просмотра без изменения runtime.
-- Custom-профили собирает Go из сохранённых деклараций; UI не отправляет
+- Custom-профили собирает backend из сохранённых деклараций; UI не отправляет
   исполняемый RuntimePlan и не применяет конфигурацию самостоятельно.
-- Операции парсинга ссылок/конфига доступны через прикладной Go API; платформенные
+- Операции парсинга ссылок/конфига доступны через прикладной API; платформенные
   пути к произвольным файлам интерфейс не передаёт. Большие данные — blob API.
 
 Диагностические engine helpers подключает интегратор; изменения runtime идут
@@ -57,23 +57,23 @@ Flutter не могут быть авторитетным постоянным �
 
 Rust-компонент апстрима размещается в UI-слое как реализация текстового редактора.
 Он не получает владение профилями, подписками или runtime. Выполнение скриптов
-предварительного просмотра также направляется в Go API. Версия Rust 1.99.0 и
+предварительного просмотра также направляется в API. Версия Rust 1.100.0 и
 зависимости закреплены; Nix предоставляет Android std декларативно, CI использует
 ту же версию. Обновление: исходники plugin, Cargo.lock и toolchain меняются вместе.
-Формат хранения остаётся Go-каталогом, без Flutter SQLite. Старый бинарник со
+Формат хранения совместим с прежним каталогом, без Flutter SQLite. Старый бинарник со
 строгим decoder не понимает поле authoring: перед откатом нужно сохранить каталог
 и восстановить совместимый backup. Полные контракты — в
-`core/backend/authoring/CONTRACT.md` и `lib/product/backend/upstream_contract.md`.
+`spec/api_v1_contract.json` и `lib/product/backend/upstream_contract.md`.
 
 ## Владение файлами при параллельной работе
 
 - UI: `lib/**`, Flutter-тесты нового интерфейса, визуальные локальные plugins,
   assets/arb новых экранов; существующий `lib/product/**` сохранять/адаптировать.
   `pubspec.yaml` — только нужные изменения зависимостей, согласовать интегратору.
-- Go domain: `core/backend/**` и его тесты, включая authoring и компиляцию.
+- Rust domain: `core_rs/crates/**` и его тесты, включая authoring и компиляцию.
   Engine helpers вне этого каталога только по согласованию с интегратором.
 - Android: `android/**`, Kotlin/instrumentation-тесты, Android transport.
-- Интегратор: `core/*.go`, engine adapters/diagnostic helpers, зависимости Go,
+- Интегратор: `core_rs/bins/android/**`, engine adapters/diagnostic helpers, зависимости Rust,
   `pubspec.lock`, setup/Nix/CI/guards, документация, CHANGELOG и объединение.
 
 Каждый исполнитель работает в собственном worktree, делает русские тематические

@@ -37,7 +37,7 @@ struct GoldenPayloads {
 
 fn load_contract() -> ContractFile {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let contract_path = manifest_dir.join("../../../core/backend/service/api_v1_contract.json");
+    let contract_path = manifest_dir.join("../../../spec/api_v1_contract.json");
     let raw = fs::read_to_string(&contract_path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", contract_path.display()));
     serde_json::from_str(&raw).expect("valid api_v1_contract.json")

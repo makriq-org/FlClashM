@@ -120,12 +120,6 @@
       dependencyDashboardApproval: true,
     },
     {
-      description: 'Обновления mihomo требуют ручной проверки патчей из tool/patches',
-      matchManagers: ['gomod'],
-      matchPackageNames: ['github.com/metacubex/mihomo'],
-      dependencyDashboardApproval: true,
-    },
-    {
       description: 'Встроенные runtime-компоненты требуют ручного подтверждения и пересборки всех Android ABI',
       matchManagers: ['custom.regex'],
       matchPackageNames: ['!https://github.com/romanvht/ByeByeDPI'],
@@ -136,12 +130,12 @@
       ],
     },
     {
-      description: 'Список стратегий ByeByeDPI требует ручной проверки изменений proxytest_strategies.list и синхронизации Go-ресурса',
+      description: 'Список стратегий ByeByeDPI требует ручной проверки изменений proxytest_strategies.list и синхронизации ресурсов Rust',
       matchPackageNames: ['https://github.com/romanvht/ByeByeDPI'],
       dependencyDashboardApproval: true,
       minimumReleaseAge: '0 days',
       prBodyNotes: [
-        '> [!IMPORTANT]\n> Проверьте, изменились ли `app/src/main/assets/proxytest_strategies.list` и `proxytest_*.sites` в этом коммите. Если да — обновите `core/backend/compile/byebyeedpi-strategies.list` и `core/backend/compile/byebyeedpi-sites/*.sites` (убрав префикс `proxytest_` у файлов `.sites`), затем выполните `go test ./backend/compile` из `core`.',
+        '> [!IMPORTANT]\n> Проверьте, изменились ли `app/src/main/assets/proxytest_strategies.list` и `proxytest_*.sites` в этом коммите. Если да — обновите `core_rs/crates/flclashm-compiler/data/byebyeedpi-strategies.list` и `core_rs/crates/flclashm-compiler/data/byebyeedpi-sites/*.sites` (убрав префикс `proxytest_` у файлов `.sites`), затем выполните `nix develop -c make go-check rust-check`.',
       ],
     },
   ],

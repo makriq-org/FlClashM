@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::CompilerError;
 use crate::defaults::{exact_integer, number_f64};
 
-const NODE_SCHEMA_JSON: &str = include_str!("../data/node_schema.json");
+const NODE_SCHEMA_JSON: &str = include_str!("../../../../spec/node_schema.json");
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -3,9 +3,10 @@ name: go-backend-verification
 on:
   pull_request:
     paths:
-      - 'core/**'
-      - 'tool/prepare_core.sh'
       - 'tool/check_byedpi.sh'
+      - 'test/tool/byedpi_runtime_test.go'
+      - 'core_rs/crates/flclashm-compiler/data/by*'
+      - 'core_rs/crates/flclashm-compiler/data/cli_schema.json'
       - 'tool/soar_client/**'
       - 'test/tool/byedpi_android_compat_test.c'
       - 'lib/product/runtime/byedpi_release.dart'
@@ -16,10 +17,12 @@ on:
     branches:
       - main
       - dev
+      - rust
     paths:
-      - 'core/**'
-      - 'tool/prepare_core.sh'
       - 'tool/check_byedpi.sh'
+      - 'test/tool/byedpi_runtime_test.go'
+      - 'core_rs/crates/flclashm-compiler/data/by*'
+      - 'core_rs/crates/flclashm-compiler/data/cli_schema.json'
       - 'tool/soar_client/**'
       - 'test/tool/byedpi_android_compat_test.c'
       - 'lib/product/runtime/byedpi_release.dart'
@@ -52,6 +55,6 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
-          cache-dependency-path: core/go.sum
-      - name: Run Go verification suite
+          cache-dependency-path: tool/soar_client/go.sum
+      - name: Verify ByeDPI and soar_client
         run: make go-check

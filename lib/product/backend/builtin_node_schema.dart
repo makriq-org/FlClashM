@@ -1,6 +1,6 @@
 /// Schema-driven metadata for FlClashM's built-in external transport nodes.
 ///
-/// Verified 1:1 against `core/backend/compile/node_schema.json` by
+/// Verified 1:1 against `spec/node_schema.json` by
 /// `test/product/builtin_node_schema_test.dart`.
 library;
 

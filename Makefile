@@ -68,19 +68,12 @@ release-contract:
 check: deps boundaries actions-pinning release-contract test analyze-app analyze
 
 go-check:
-	bash tool/prepare_core.sh
-	GOFLAGS=-mod=vendor bash tool/check_byedpi.sh
-	cd core && test -z "$$(gofmt -l backend)"
-	cd core && GOFLAGS=-mod=vendor go vet ./...
-	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=0 go build ./...
-	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=0 go test .
-	cd core && GOFLAGS=-mod=vendor CGO_ENABLED=1 go test -race ./...
+	bash tool/check_byedpi.sh
 	cd tool/soar_client && test -z "$$(gofmt -l .)"
 	cd tool/soar_client && go vet ./...
 	cd tool/soar_client && go test -race ./...
 
 rust-check:
-	bash -n tool/build_concord.sh
 	bash -n tool/build_flclashm.sh
 	cd core_rs && cargo-fmt --all -- --check
 	cd core_rs && cargo-clippy --locked --workspace --all-targets -- -D warnings

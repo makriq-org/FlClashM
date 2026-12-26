@@ -84,7 +84,7 @@ jobs:
           else
             changed_files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
 
-            if grep -Eq '^(\.github/(workflows/|actions/)|analysis_options\.yaml$|android/|assets/|plugins/|core/|core_rs/|third_party/concord$|lib/|pubspec\.(yaml|lock)$|setup\.dart$|test/(product|tool|upstream_ui)/|tool/|Makefile$|CHANGELOG\.md$|\.github/(pre_)?release_template\.md$)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/(workflows/|actions/)|analysis_options\.yaml$|android/|assets/|plugins/|spec/|core_rs/|third_party/concord$|lib/|pubspec\.(yaml|lock)$|setup\.dart$|test/(product|tool|upstream_ui)/|tool/|Makefile$|CHANGELOG\.md$|\.github/(pre_)?release_template\.md$)' <<< "$changed_files"; then
               verification=true
             fi
 
@@ -92,15 +92,15 @@ jobs:
               codegen=true
             fi
 
-            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|assets/|plugins/|core/|core_rs/|third_party/concord$|lib/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|build_concord\.sh$|build_flclashm\.sh$|patches/|runtime_go_modules/|soar_client/))' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|assets/|plugins/|spec/|core_rs/|third_party/concord$|lib/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(build_flclashm\.sh$|patches/|runtime_go_modules/|soar_client/))' <<< "$changed_files"; then
               android=true
             fi
 
-            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|plugins/|core/|core_rs/|third_party/concord$|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|build_concord\.sh$|build_flclashm\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/runtime/)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|android/|plugins/|spec/|core_rs/|third_party/concord$|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(build_flclashm\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/runtime/)' <<< "$changed_files"; then
               full_matrix=true
             fi
 
-            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|\.github/scripts/run-android-emulator-e2e\.sh$|android/|plugins/|core/|core_rs/|third_party/concord$|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(prepare_core\.sh$|build_concord\.sh$|build_flclashm\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/(android|backend|bootstrap|runtime)/|lib/clash/|lib/(application|controller|main|state)\.dart$)' <<< "$changed_files"; then
+            if grep -Eq '^(\.github/actions/(build-arm64-smoke|setup-flutter|setup-android-sdk|setup-android-go)/|\.github/workflows/android-base-verification\.yaml$|\.github/scripts/run-android-emulator-e2e\.sh$|android/|plugins/|spec/|core_rs/|third_party/concord$|assets/runtimes/|pubspec\.(yaml|lock)$|setup\.dart$|tool/(build_flclashm\.sh$|patches/|runtime_go_modules/|soar_client/)|lib/product/(android|backend|bootstrap|runtime)/|lib/clash/|lib/(application|controller|main|state)\.dart$)' <<< "$changed_files"; then
               e2e=true
             fi
           fi

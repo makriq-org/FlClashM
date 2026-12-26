@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 /// Настройки приложения, которые способен переписать провайдер подписки.
 ///
 /// Список должен совпадать с полями, которые действительно проставляет
-/// Go policy в `core/backend/service/customization.go`.
+/// бекенд в `core_rs/crates/flclashm-service/src/customization.rs`.
 /// Всё, чего здесь нет, провайдер не трогает — и запирать это в интерфейсе
 /// незачем.
 enum ProductManagedAppSetting {

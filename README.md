@@ -12,7 +12,7 @@
 
 </div>
 
-Клиент mihomo на базе [FlClashX](https://github.com/pluralplay/FlClashX). Запускает ByeDPI, OlcRTC, StormDNS, Soar, qWDTT и NaiveProxy прямо из профиля; поддерживает подписки, раздельное туннелирование, плитку VPN и проверяемые обновления APK.
+Клиент на базе Concord и [FlClashX](https://github.com/pluralplay/FlClashX). Запускает ByeDPI, OlcRTC, StormDNS, Soar, qWDTT и NaiveProxy прямо из профиля; поддерживает подписки, раздельное туннелирование, плитку VPN и проверяемые обновления APK.
 
 > [!NOTE]
 > Проект активно развивается; некоторые функции ещё дорабатываются.
