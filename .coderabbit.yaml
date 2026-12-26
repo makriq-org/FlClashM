@@ -22,10 +22,10 @@ reviews:
     - "!pubspec.lock"
     - "!flake.lock"
   path_instructions:
-    - path: "core/backend/**"
+    - path: "core_rs/**"
       instructions: >-
         Проверяй потокобезопасность, атомарность записи состояния, отмену
-        контекстов, границы SecurityPolicy и отсутствие утечек горутин/процессов.
+        контекстов, границы SecurityPolicy и отсутствие утечек задач/процессов.
     - path: "android/**"
       instructions: >-
         Проверяй жизненный цикл :remote и VPN/TUN, изоляцию процессов,

@@ -1,9 +1,8 @@
 # FlClashM Golden Contract Suite (`spec/golden/`)
 
-Язык-независимый набор эталонных контрактов и сценариев для дифференциальной проверки паритета между эталонным Go-бекендом (`core/backend/**`) и новой Rust-реализацией (`core_rs/**`).
+Набор эталонных сценариев фиксирует поведение API, компилятора и координатора при переходе с Go на Rust.
 
 Все фикстуры в этом каталоге проверяются автоматически:
-- **Go-эталон:** `core/backend/compile/golden_compile_test.go`, `core/backend/service/golden_service_test.go`, `core/backend/golden_coordinator_test.go` (`nix develop -c make go-check`)
 - **Rust-раннер:** `core_rs/crates/flclashm-golden` и `core_rs/crates/flclashm-api/tests/golden_api_v1.rs` (`nix develop -c make rust-check`)
 
 ## Структура каталогов
@@ -60,19 +59,12 @@ spec/golden/
 - `kind: "state_machine"`: последовательные и конкурентные шаги (`submit`, `await`, `cancel`, `blockStep`, `releaseBlock`, `failNextStep`, `reopen`, `notifyPlatform`, `platformTick`, `platformLost`, `advanceSeconds`, `setPlatformState`, `assertSnapshot`, `assertReceipt`, `assertAppliedPayload`, `assertCalls`).
 - `kind: "node_demand"`: чистые вектора для `ComputeNodeDemand` (граф маршрутизации `RoutingGraph`, `selectedMap`, `heavy` состояния узлов → ожидаемый map `NodeDemand` с `needed`, `explicit`, `probes`, `pins`) + интеграционный сценарий `ReconcileNodes` (каскад fallback и backoff).
 
-## Инструкция для агентов Волны 2
+## Проверка фикстур
 
-1. Все фикстуры уже загружаются и валидируются крейтом `core_rs/crates/flclashm-golden`.
-2. Для запуска актуальных (неигнорируемых) golden-тестов Rust:
-   ```bash
-   nix develop -c bash -c 'cd core_rs && cargo test --locked -p flclashm-api -p flclashm-golden'
-   ```
-3. Тесты паритета модулей Волны 2 в `core_rs/crates/flclashm-golden/tests/suite.rs` помечены явными атрибутами:
-   - `#[ignore = "Wave 2: flclashm-compiler full parity (YAML, chains, JS, 6 transports)"]`
-   - `#[ignore = "Wave 2: flclashm-service full parity (CRUD, authoring, backup, ipQuality, notices)"]`
-   - `#[ignore = "Wave 2: flclashm-coordinator full parity (rollback, node-demand, platform-policy)"]`
-4. При реализации соответствующего крейта в Волне 2 подключите его в `flclashm-golden/tests/suite.rs`, снимите соответствующий `#[ignore]` и проверьте 100% совпадение:
-   ```bash
-   nix develop -c bash -c 'cd core_rs && cargo test --locked -p flclashm-golden'
-   ```
-5. Не изменяйте существующие golden-фикстуры для «подгонки» под Rust-реализацию: расхождение с фикстурой означает расхождение с Go-эталоном и должно устраняться в Rust (либо осознанно согласовываться и обновляться одновременно в Go и `spec/golden/`).
+Из корня репозитория запустите обе группы тестов.
+
+```bash
+nix develop -c bash -c 'cd core_rs && cargo test --locked -p flclashm-golden -p flclashm-api'
+```
+
+При расхождении сначала проверьте реализацию. Если контракт изменился намеренно, обновите его и соответствующие фикстуры вместе.

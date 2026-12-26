@@ -51,7 +51,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
-          cache-dependency-path: core/go.sum
+          cache-dependency-path: tool/soar_client/go.sum
 
       - name: Check GitHub Actions policy
         run: make actions-pinning
@@ -65,7 +65,7 @@ jobs:
             --github-repository "${GITHUB_REPOSITORY}" \
             --github-ref-name "${{ github.ref_name }}"
 
-      - name: Run Go verification suite
+      - name: Verify ByeDPI and soar_client
         run: make go-check
 
       - name: Run product and tool tests

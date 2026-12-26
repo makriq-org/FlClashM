@@ -4,7 +4,7 @@ const pubspecPath = 'pubspec.yaml';
 const libRootPath = 'lib';
 
 /// Only updater-local Android UI journals may access SharedPreferences directly.
-/// Runtime, profile, and application settings live in the Go backend.
+/// Runtime, profile, and application settings live in the Rust backend.
 const allowedSharedPreferencesFiles = <String>{
   'lib/product/services/app_update_install_journal.dart',
   'lib/product/services/app_update_manifest_rollback.dart',
@@ -139,7 +139,7 @@ BoundaryScanResult scanArchitecturalBoundaries({
         if (!allowedSharedPreferences.contains(relativePath)) {
           failures.add(
             'Direct `shared_preferences` import in `$relativePath` is '
-            'forbidden; persist application/runtime state through Go API v1.',
+            'forbidden; persist application/runtime state through backend API v1.',
           );
         }
       }
@@ -154,7 +154,7 @@ BoundaryScanResult scanArchitecturalBoundaries({
     if (_processSpawnPattern.hasMatch(content)) {
       failures.add(
         'Direct `Process.run`/`Process.start` in `$relativePath` is '
-        'forbidden; external processes belong to the Go backend.',
+        'forbidden; external processes belong to the Rust backend.',
       );
     }
   }

@@ -5,7 +5,7 @@
 
 ## Контекст
 
-- **Проект:** `FlClashM` — самостоятельный Android-only клиент для `mihomo` (исторически форк `FlClashX`).
+- **Проект:** `FlClashM` — самостоятельный Android-only клиент для `Concord` (исторически форк `FlClashX`).
 - **Приоритет:** самостоятельная архитектура, чистота и надёжность без привязки к апстриму FlClashX;
   полезные идеи и фиксы переносятся вручную.
 - **`applicationId`:** `com.makriq.flclash` — не менять (⚙️ CI).
@@ -24,7 +24,8 @@
 
 ```bash
 nix develop -c make check       # границы, CI-гард, релизный контракт, Dart-тесты, analyze
-nix develop -c make go-check    # vendor/патчи, ByeDPI, gofmt, go vet, build и !cgo-тесты, race-тесты, soar_client
+nix develop -c make go-check    # ByeDPI и soar_client (gofmt, vet, race-тесты)
+nix develop -c make rust-check  # форматирование, Clippy, тесты и проверка трёх Android ABI
 nix develop -c make generate    # перегенерация freezed / json_serializable / riverpod
 nix develop -c make dev         # сборка arm64 core + debug APK
 ```
@@ -35,7 +36,7 @@ nix develop -c make dev         # сборка arm64 core + debug APK
 nix develop -c make dev-emu-bg  # один раз запустить flutter run на x86_64-эмуляторе в фоне
 nix develop -c make dev-reload  # Hot Reload правок Dart/UI (~1–2 с, USR1)
 nix develop -c make dev-restart # Hot Restart Dart-изолята (~2–3 с, USR2)
-nix develop -c make dev-core    # инкрементальная пересборка только x86_64 Go-ядра (ARCH=arm64 для телефона)
+nix develop -c make dev-core    # инкрементальная пересборка только x86_64 Rust-ядра (ARCH=arm64 для телефона)
 nix develop -c make dev-stop    # остановить фоновый flutter run
 ```
 
@@ -50,19 +51,19 @@ nix develop -c bash -c 'cd android && ./gradlew --no-daemon -Ptarget-platform=an
 Главная цепочка:
 
 ```
-RawProfile + настройки + capabilities → Go Compiler + SecurityPolicy
+RawProfile + настройки + capabilities → Rust Compiler + SecurityPolicy
 → неизменяемый RuntimePlan → внутренний RuntimeCoordinator → EngineAdapter
 ```
 
 Слои:
 
-1. **Flutter** (`lib/**`) — интерфейс, навигация, пользовательские действия, проекции снимков и событий Go API v1.
-2. **Go backend** (`core/backend/**`) — единственный владелец профилей, подписок, настроек, компиляции,
+1. **Flutter** (`lib/**`) — интерфейс, навигация, пользовательские действия, проекции снимков и событий API v1.
+2. **Rust backend** (`core_rs/crates/**`) — единственный владелец профилей, подписок, настроек, компиляции,
    SecurityPolicy, исполнения и восстановления (`RuntimeCoordinator`). Проверяется host-тестами без Android.
-3. **Engine/Transport adapters** — `mihomo` и отдельные внешние процессы
-   `naiveproxy`, `olcrtc`, `byedpi`, `stormdns`, `qwdtt`, `soar`; транспорты не встраиваются в `mihomo`.
+3. **Engine/Transport adapters** — `Concord` и отдельные внешние процессы
+   `naiveproxy`, `olcrtc`, `byedpi`, `stormdns`, `qwdtt`, `soar`; транспорты не встраиваются в `Concord`.
 4. **Android host** (`:remote`, `:validator`) — независимый от Flutter процесс backend, разрешения,
-   foreground service, VPN/TUN, события ОС и изолированный разбор `mihomo`.
+   foreground service, VPN/TUN, события ОС и изолированная проверка конфигурации.
 5. **Product UI** (`lib/product/**`) — тонкий клиент backend, обновления APK, диагностика и fork-only экраны.
 
 Подробные контракты и миграция: `i18n/ru/docs/maintenance.md`.
@@ -75,14 +76,14 @@ RawProfile + настройки + capabilities → Go Compiler + SecurityPolicy
 
 **Контролируется на ревью:**
 
-- `GlobalState` и Android `StateHub` остаются проекциями Go-снимков и командами UI;
+- `GlobalState` и Android `StateHub` остаются проекциями снимков Rust и командами UI;
   бизнес-координацию, cold-start параметры, автоматику узлов и legacy `SharedPreferences` в них не возвращать.
-- Внешние транспорты хранятся и собираются единообразно, без встраивания в `mihomo`.
+- Внешние транспорты хранятся и собираются единообразно, без встраивания в `Concord`.
 - Cold-start и runtime-node path проверять на реальных Android ABI после каждой новой встроенной ноды.
 
 ## Тестирование
 
-- Писать тесты на **поведение, инварианты и контракты** (Go↔Dart, парсинг, компиляция, state machine, апдейтер, безопасность).
+- Писать тесты на **поведение, инварианты и контракты** (Rust↔Dart, парсинг, компиляция, state machine, апдейтер, безопасность).
 - **Не писать** хрупкие греп-тесты исходного кода (чтение `.kt`/`.dart` как текста с поиском подстрок или отступов),
   тривиальные тесты на константы/геттеры и дубли существующих CI-гардов.
 - Новые проверки политики репозитория и CI добавлять в существующие скрипты (`tool/check_product_boundaries.dart`,
@@ -177,7 +178,7 @@ build: обновлён Go до 1.27 и зависимости ядра
 
 1. Перенести пункты из `## Unreleased` в секцию с заголовком, равным будущему тегу (`## v1.0.0-pre4`).
 2. Поднять версию в `pubspec.yaml` (`versionName` + новый `versionCode`).
-3. Прогнать `nix develop -c make check go-check`.
+3. Прогнать `nix develop -c make check go-check rust-check`.
 4. Открыть PR (`release: v…`, тег `1 · Сборка`) → влить в `dev` (или `main` для стабильного).
 5. Поставить тег `v…` **на влитый коммит** и запушить. `build.yaml` проверит контракт, ветку, соберёт и подпишет APK/AAB и опубликует релиз на SourceForge и GitHub.
 

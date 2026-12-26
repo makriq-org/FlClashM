@@ -1,9 +1,9 @@
 import 'backend_client.dart';
 
-/// Canonical Go backend API v1 method names.
+/// Canonical backend API v1 method names.
 ///
-/// Verified against `core/backend/service/api_v1_contract.json` by both Go
-/// (`api_contract_test.go`) and Dart (`backend_api_contract_test.dart`) tests.
+/// Verified against `spec/api_v1_contract.json` by Rust
+/// (`contract_parity.rs`) and Dart (`backend_api_contract_test.dart`) tests.
 abstract final class BackendApiMethod {
   static const int apiVersion = 1;
 
@@ -483,7 +483,7 @@ final class BackendIpQualityResult {
   final DateTime checkedAt;
 }
 
-/// Typed Go API v1 helpers layered over [BackendClient].
+/// Typed API v1 helpers layered over [BackendClient].
 extension BackendClientTypedApi on BackendClient {
   BackendSnapshot get typedSnapshot => BackendSnapshot.fromJson(snapshot);
 

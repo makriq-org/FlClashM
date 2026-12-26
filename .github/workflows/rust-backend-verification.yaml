@@ -5,9 +5,8 @@ on:
     paths:
       - 'core_rs/**'
       - 'third_party/concord'
-      - 'tool/build_concord.sh'
       - 'tool/build_flclashm.sh'
-      - 'core/backend/service/api_v1_contract.json'
+      - 'spec/**'
       - 'Makefile'
       - '.github/workflows/rust-backend-verification.yaml'
   push:
@@ -16,9 +15,8 @@ on:
     paths:
       - 'core_rs/**'
       - 'third_party/concord'
-      - 'tool/build_concord.sh'
       - 'tool/build_flclashm.sh'
-      - 'core/backend/service/api_v1_contract.json'
+      - 'spec/**'
       - 'Makefile'
       - '.github/workflows/rust-backend-verification.yaml'
   workflow_dispatch:

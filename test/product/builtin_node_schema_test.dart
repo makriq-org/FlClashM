@@ -5,8 +5,8 @@ import 'package:flclashx/product/backend/builtin_node_schema.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('Dart builtinNodeSchema matches Go node_schema.json 1:1', () {
-    final file = File('core/backend/compile/node_schema.json');
+  test('Dart builtinNodeSchema matches node_schema.json 1:1', () {
+    final file = File('spec/node_schema.json');
     expect(file.existsSync(), isTrue);
     final raw = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
 

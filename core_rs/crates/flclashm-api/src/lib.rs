@@ -1,7 +1,7 @@
 //! Strict `serde` contract for FlClashM backend API v1.
 //!
 //! Wire names, envelopes, error codes, receipts, snapshots, and events mirror
-//! `core/backend/service/api_v1_contract.json` and the Go API v1 definitions.
+//! `spec/api_v1_contract.json`.
 
 use std::collections::BTreeMap;
 use std::fmt;

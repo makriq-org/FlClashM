@@ -36,7 +36,7 @@ const SITE_TELEGRAM: &str = include_str!("../data/byebyeedpi-sites/telegram.site
 const SITE_CLOUDFLARE: &str = include_str!("../data/byebyeedpi-sites/cloudflare.sites");
 const SITE_GENERAL: &str = include_str!("../data/byebyeedpi-sites/general.sites");
 
-const BYEDPI_FALLBACK: &str = "-n google.com -Qr -f-204 -s1:5+sm -a1 -As -d1 -s3+s -s5+s -q7 -a1 -As -o2 -f-43 -a1 -As -r5 -Mh -s1:5+s -s3:7+sm -a1";
+const BYEDPI_FALLBACK: &str = include_str!("../data/byedpi-fallback.txt");
 const DEFAULT_BYEDPI_DOH_RESOLVERS: &[&str] = &[
     "https://9.9.9.9/dns-query",
     "https://1.1.1.1/dns-query",
@@ -804,7 +804,7 @@ fn build_byedpi(
 
     let resolvers = parse_byedpi_test_dns(raw, profile_doh)?;
     let fallback = if used_builtin {
-        BYEDPI_FALLBACK.to_owned()
+        BYEDPI_FALLBACK.trim().to_owned()
     } else {
         strategies[0].clone()
     };
@@ -1671,4 +1671,43 @@ fn build_soar(
         },
     });
     write_artifact(node, "config.template.json", &native)
+}
+
+#[cfg(test)]
+mod byedpi_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_strategies_pass_cli_policy() {
+        for line in BUNDLED_STRATEGIES.lines().chain([BYEDPI_FALLBACK]) {
+            let strategy = line.trim().replace("{sni}", "example.com");
+            if strategy.is_empty() || strategy.starts_with('#') {
+                continue;
+            }
+            for context in ["args", "strategy", "fallbackArgs"] {
+                let args = cli_arguments(&strategy, context).unwrap();
+                // The host runtime test launches these presets with strings.Fields.
+                assert!(args.iter().eq(strategy.split_whitespace()));
+            }
+        }
+    }
+
+    #[test]
+    fn control_options_are_rejected() {
+        for arg in [
+            "--tcp-timeout 1:2",
+            "-T1",
+            "--tls-timeout 1:2:3",
+            "-W1",
+            "--await-int 10",
+            "-z10",
+            "--rst",
+            "-0",
+            "--timeout 1",
+        ] {
+            for context in ["args", "strategy", "fallbackArgs"] {
+                assert!(cli_arguments(arg, context).is_err(), "{arg} in {context}");
+            }
+        }
+    }
 }

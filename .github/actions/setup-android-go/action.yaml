@@ -18,6 +18,6 @@ runs:
         path: |
           ~/go/pkg/mod
           ~/.cache/go-build
-        key: go-android-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-1.27.4-ndk${{ env.NDK_VERSION || '28.0.13004108' }}-${{ hashFiles('core/go.mod', 'core/go.sum', 'tool/runtime_go_modules/*.mod', 'tool/runtime_go_modules/*.sum') }}-${{ hashFiles('core/**/*.go', 'core/**/*.c', 'core/**/*.h', 'tool/patches/**', 'tool/prepare_core.sh', 'setup.dart', 'lib/product/runtime/*_release.dart') }}
+        key: go-android-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-1.27.5-ndk${{ env.NDK_VERSION || '28.0.13004108' }}-${{ hashFiles('tool/soar_client/go.mod', 'tool/soar_client/go.sum', 'tool/runtime_go_modules/*.mod', 'tool/runtime_go_modules/*.sum') }}-${{ hashFiles('tool/soar_client/**/*.go', 'tool/patches/**', 'setup.dart', 'lib/product/runtime/*_release.dart') }}
         restore-keys: |
-          go-android-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-1.27.4-ndk${{ env.NDK_VERSION || '28.0.13004108' }}-${{ hashFiles('core/go.mod', 'core/go.sum', 'tool/runtime_go_modules/*.mod', 'tool/runtime_go_modules/*.sum') }}-
+          go-android-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-1.27.5-ndk${{ env.NDK_VERSION || '28.0.13004108' }}-${{ hashFiles('tool/soar_client/go.mod', 'tool/soar_client/go.sum', 'tool/runtime_go_modules/*.mod', 'tool/runtime_go_modules/*.sum') }}-

@@ -16,9 +16,9 @@ fi
 patch --batch --fuzz=0 -d "$byedpi_tmp" -p1 < "$byedpi_root/tool/patches/byedpi-android-ifaddrs.patch"
 patch --batch --fuzz=0 -d "$byedpi_tmp" -p1 < "$byedpi_root/tool/patches/byedpi-socks-auth.patch"
 make -C "$byedpi_tmp"
-cd "$byedpi_root/core"
+cd "$byedpi_root"
 BYEDPI_TEST_SOURCE="$byedpi_tmp" BYEDPI_TEST_BINARY="$byedpi_tmp/ciadpi" \
-  go test ./backend/compile -run ByeDPI -count=1
+  go test -count=1 test/tool/byedpi_runtime_test.go
 
 # The host supplies libc interface enumeration; mask each API-24 symbol in turn
 # to verify old Android fails only for interface names, without load-time imports.

@@ -1,4 +1,4 @@
-package compile
+package byedpi_test
 
 import (
 	"bytes"
@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -19,8 +20,18 @@ import (
 	"time"
 )
 
-func byeDPITestStrategies() []string {
-	strategies := []string{ByeDPIFallback}
+func compilerData(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("../../core_rs/crates/flclashm-compiler/data", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func byeDPITestStrategies(t *testing.T) []string {
+	strategies := []string{strings.TrimSpace(string(compilerData(t, "byedpi-fallback.txt")))}
+	bundledStrategies := string(compilerData(t, "byebyeedpi-strategies.list"))
 	for _, line := range strings.Split(bundledStrategies, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" && !strings.HasPrefix(line, "#") {
@@ -28,29 +39,6 @@ func byeDPITestStrategies() []string {
 		}
 	}
 	return strategies
-}
-
-func TestByeDPIBundledStrategies(t *testing.T) {
-	for i, strategy := range byeDPITestStrategies() {
-		for _, context := range []string{"args", "strategy", "fallbackArgs"} {
-			if _, err := CLIArguments(strategy, context); err != nil {
-				t.Errorf("strategy %d (%s): %v", i, context, err)
-			}
-		}
-	}
-}
-
-func TestByeDPIUpdatedControlOptionsRemainForbidden(t *testing.T) {
-	for _, arg := range []string{"--tcp-timeout 1:2", "-T1", "--tls-timeout 1:2:3", "-W1", "--await-int 10", "-z10", "--rst", "-0"} {
-		for _, context := range []string{"args", "strategy", "fallbackArgs"} {
-			if _, err := CLIArguments(arg, context); err == nil || !strings.Contains(err.Error(), "forbidden") {
-				t.Errorf("%s (%s): expected policy rejection, got %v", arg, context, err)
-			}
-		}
-	}
-	if _, err := CLIArguments("--timeout 1", "args"); err == nil {
-		t.Fatal("removed timeout alias accepted")
-	}
 }
 
 // tool/check_byedpi.sh supplies the exact pinned upstream source and host binary.
@@ -68,6 +56,11 @@ func TestByeDPIPinnedOptionContract(t *testing.T) {
 		t.Fatal("upstream option table not found")
 	}
 	entries := regexp.MustCompile(`\{"([a-z0-9-]+)",\s*([01]),\s*0,\s*'(.)'\}`).FindAllSubmatch(table[1], -1)
+	type cliOption struct{ Short, Long, Kind string }
+	var cliOptions []cliOption
+	if err := json.Unmarshal(compilerData(t, "cli_schema.json"), &cliOptions); err != nil {
+		t.Fatal(err)
+	}
 	options := map[string]cliOption{}
 	for _, option := range cliOptions {
 		options[option.Long] = option
@@ -94,11 +87,8 @@ func TestByeDPIPinnedRuntimeStrategies(t *testing.T) {
 	if binary == "" {
 		t.Skip("run tool/check_byedpi.sh for real runtime strategy checks")
 	}
-	for i, strategy := range byeDPITestStrategies() {
-		args, err := CLIArguments(strategy, "strategy")
-		if err != nil {
-			t.Fatal(err)
-		}
+	for i, strategy := range byeDPITestStrategies(t) {
+		args := strings.Fields(strategy)
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)

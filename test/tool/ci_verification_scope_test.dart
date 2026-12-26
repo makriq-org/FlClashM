@@ -90,16 +90,15 @@ $script''',
 
   for (final path in [
     'android/app/build.gradle.kts',
-    'core/backend/coordinator.go',
+    'spec/api_v1_contract.json',
     'core_rs/bins/android/src/jni_bridge.rs',
     'assets/runtimes/byedpi/android/release.txt',
     'plugins/wifi_ssid/android/build.gradle',
     'setup.dart',
-    'tool/prepare_core.sh',
-    'tool/build_concord.sh',
+    'spec/node_schema.json',
     'tool/build_flclashm.sh',
     'third_party/concord',
-    'tool/patches/byedpi-udp-token.patch',
+    'tool/patches/byedpi-socks-auth.patch',
     'tool/runtime_go_modules/olcrtc.mod',
     'tool/soar_client/main.go',
     'lib/product/runtime/olcrtc_release.dart',
@@ -156,7 +155,7 @@ $script''',
 
   test('mixed changes preserve the widest required scope', () async {
     await expectScope(
-      ['test/tool/release_contract_test.dart', 'core/backend/coordinator.go'],
+      ['test/tool/release_contract_test.dart', 'spec/api_v1_contract.json'],
       [true, false, true, true, true],
     );
   });
@@ -195,7 +194,7 @@ $script''',
 
   test('ARM64-only input cannot reduce automatic verification', () async {
     await expectScope(
-      ['core/backend/coordinator.go'],
+      ['spec/api_v1_contract.json'],
       [true, false, true, true, true],
       arm64Only: true,
     );
@@ -212,7 +211,7 @@ $script''',
 
   test('E2E-only input cannot reduce automatic verification', () async {
     await expectScope(
-      ['core/backend/coordinator.go'],
+      ['spec/api_v1_contract.json'],
       [true, false, true, true, true],
       e2eOnly: true,
     );
