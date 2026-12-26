@@ -868,23 +868,48 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".backend-{}.{}.{seq}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("artifact"),
-        std::process::id()
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let (tmp, mut file) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..64 {
+            let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                parent.join(format!(".backend-{stem}.{}.{seq}.tmp", std::process::id()));
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let mut file = opts.open(&tmp)?;
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "exhausted temporary artifact file names",
+                    )
+                }));
+            }
+        }
+    };
+    let write_res = (|| -> std::io::Result<()> {
         std::io::Write::write_all(&mut file, data)?;
         file.sync_all()?;
         drop(file);

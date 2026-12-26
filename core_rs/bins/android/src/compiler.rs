@@ -416,24 +416,48 @@ impl AndroidProfileCompiler {
             let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
         }
 
-        let seq = VALIDATION_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!("config-{}-{seq}.json", std::process::id()));
         let encoded =
             serde_json::to_vec(config).map_err(|err| format!("encode validation config: {err}"))?;
 
-        let write_res = (|| -> Result<(), String> {
-            let mut opts = fs::OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let (path, mut file) = {
+            let mut created = None;
+            let mut last_err = None;
+            for _ in 0..64 {
+                let seq = VALIDATION_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = root.join(format!("config-{}-{seq}.json", std::process::id()));
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((candidate, f));
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
             }
-            let mut file = opts.open(&path).map_err(|err| err.to_string())?;
+            match created {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err
+                        .map(|err| err.to_string())
+                        .unwrap_or_else(|| "exhausted validation file names".to_owned()));
+                }
+            }
+        };
+        let write_res = (|| -> Result<(), String> {
             file.write_all(&encoded).map_err(|err| err.to_string())?;
             file.sync_all().map_err(|err| err.to_string())?;
             Ok(())
         })();
+        drop(file);
         if let Err(err) = write_res {
             let _ = fs::remove_file(&path);
             return Err(err);
@@ -499,11 +523,6 @@ fn write_cached_list_atomic(path: &Path, body: &str) {
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("list");
-    let tmp = dir.join(format!(
-        ".{stem}.{}.{}.tmp",
-        std::process::id(),
-        VALIDATION_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
     let mut opts = fs::OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -511,14 +530,31 @@ fn write_cached_list_atomic(path: &Path, body: &str) {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut file) = opts.open(&tmp) {
-        if file.write_all(body.as_bytes()).is_ok() && file.sync_all().is_ok() {
-            drop(file);
-            let _ = fs::rename(&tmp, path);
-        } else {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
+    let mut created = None;
+    for _ in 0..64 {
+        let candidate = dir.join(format!(
+            ".{stem}.{}.{}.tmp",
+            std::process::id(),
+            VALIDATION_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match opts.open(&candidate) {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
         }
+    }
+    let Some((tmp, mut file)) = created else {
+        return;
+    };
+    if file.write_all(body.as_bytes()).is_ok() && file.sync_all().is_ok() {
+        drop(file);
+        let _ = fs::rename(&tmp, path);
+    } else {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
     }
 }
 

@@ -1473,7 +1473,15 @@ fn cold_start_backend_open_recovers_running_plan_without_worker_deadlock() {
             "settings.patch",
             json!({
                 "patch": {
-                    "patchClashConfig": { "mixed-port": 0, "ipv6": false },
+                    "patchClashConfig": {
+                        "mixed-port": 0,
+                        "ipv6": false,
+                        "dns": {
+                            "enable": false,
+                            "nameserver-policy": {},
+                            "fallback-filter": { "geoip": false, "geosite": [] }
+                        }
+                    },
                     "vpnProps": { "enable": true, "ipv6": false }
                 }
             }),
@@ -1707,6 +1715,15 @@ fn migrates_go_backend_v1_with_html_escaped_plan_and_rejects_package_cache_trave
     assert_eq!(snap["runtime"]["appliedGeneration"], 4);
 
     // Concurrent backend.open and shutdown must serialize cleanly without leaving a zombie backend.
+    // Shut down first so the concurrent `backend.open` actually runs full open initialization
+    // instead of returning early on an already-open backend, then assert coherent post-race state
+    // BEFORE issuing the final cleanup shutdown.
+    let _ = invoke(&runtime, "shutdown", Value::Null);
+    assert_eq!(
+        invoke(&runtime, "getIsInit", Value::Null),
+        Value::Bool(false)
+    );
+
     let rt_a = Arc::clone(&runtime);
     let rt_b = Arc::clone(&runtime);
     let home_str = home.to_string_lossy().into_owned();
@@ -1735,10 +1752,20 @@ fn migrates_go_backend_v1_with_html_escaped_plan_and_rejects_package_cache_trave
             rt_a.dispatch_action(&open_req),
             rt_b.dispatch_action(&shut_req)
         );
-        assert!(serde_json::from_str::<Value>(&r1).unwrap()["code"] == 0);
-        assert!(serde_json::from_str::<Value>(&r2).unwrap()["code"] == 0);
+        assert_eq!(serde_json::from_str::<Value>(&r1).unwrap()["code"], 0);
+        assert_eq!(serde_json::from_str::<Value>(&r2).unwrap()["code"], 0);
     });
-    let _ = invoke(&runtime, "shutdown", Value::Null);
+    // Because `open_lock` serializes open and shutdown, either shutdown ran first (leaving
+    // a fully operational open backend) or open ran first (leaving a cleanly closed backend).
+    let is_init_after_race = invoke(&runtime, "getIsInit", Value::Null) == Value::Bool(true);
+    if is_init_after_race {
+        let snap = backend_query(&runtime, "post-race-snap", "snapshot", json!({}));
+        assert!(
+            snap.get("runtime").is_some(),
+            "open winner must expose a live backend snapshot: {snap}"
+        );
+        let _ = invoke(&runtime, "shutdown", Value::Null);
+    }
     assert_eq!(
         invoke(&runtime, "getIsInit", Value::Null),
         Value::Bool(false)

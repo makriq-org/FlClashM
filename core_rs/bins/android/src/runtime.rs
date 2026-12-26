@@ -668,6 +668,7 @@ struct OpenBackend {
     service: Arc<BackendService>,
     compiler: Arc<AndroidProfileCompiler>,
     tunnel_http_client: RustlsHttpClient,
+    shutdown_token: CancellationToken,
     log_task: tokio::task::JoinHandle<()>,
 }
 
@@ -1672,6 +1673,7 @@ impl AndroidBackendRuntime {
             service,
             compiler,
             tunnel_http_client,
+            shutdown_token: CancellationToken::new(),
             log_task,
         });
 
@@ -1720,6 +1722,7 @@ impl AndroidBackendRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(backend) = existing {
+            backend.shutdown_token.cancel();
             backend.log_task.abort();
             backend.service.close();
             let _ = backend.coordinator.shutdown().await;
@@ -2302,13 +2305,19 @@ impl AndroidBackendRuntime {
             (params.max_response_len as usize).min(MAX_TUNNEL_HTTP_MAX_LEN)
         };
 
-        let cancel = CancellationToken::new();
+        let cancel = backend.shutdown_token.child_token();
+        if cancel.is_cancelled() {
+            return Ok(json!({ "error": "request cancelled" }));
+        }
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if !params.request_id.is_empty() {
             self.tunnel_cancels
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(params.request_id.clone(), cancel.clone());
+            if backend.shutdown_token.is_cancelled() {
+                cancel.cancel();
+            }
         }
         let cancel_watcher = {
             let token = cancel.clone();
@@ -2339,21 +2348,11 @@ impl AndroidBackendRuntime {
             written_len: u64,
         }
 
-        let part_path = if !target_path.is_empty() {
-            let seq = TUNNEL_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-            let req_tag: String = req_id
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(48)
-                .collect();
-            if req_tag.is_empty() {
-                format!("{target_path}.part.{}.{seq}", std::process::id())
-            } else {
-                format!("{target_path}.part.{req_tag}.{seq}")
-            }
-        } else {
-            String::new()
-        };
+        let req_tag: String = req_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(48)
+            .collect();
 
         let has_target_path = !target_path.is_empty();
         let publish_guard = Arc::new(Mutex::new(false));
@@ -2379,9 +2378,39 @@ impl AndroidBackendRuntime {
                         use std::os::unix::fs::OpenOptionsExt;
                         opts.mode(0o600);
                     }
-                    let mut file = opts
-                        .open(&part_path)
-                        .map_err(|err| format!("create response file: {err}"))?;
+                    let (part_path, mut file) = {
+                        let mut created = None;
+                        let mut last_err = None;
+                        for _ in 0..64 {
+                            let seq = TUNNEL_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                            let candidate = if req_tag.is_empty() {
+                                format!("{target_path}.part.{}.{seq}", std::process::id())
+                            } else {
+                                format!("{target_path}.part.{req_tag}.{seq}")
+                            };
+                            match opts.open(&candidate) {
+                                Ok(f) => {
+                                    created = Some((candidate, f));
+                                    break;
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    last_err = Some(err);
+                                }
+                                Err(err) => return Err(format!("create response file: {err}")),
+                            }
+                        }
+                        match created {
+                            Some(pair) => pair,
+                            None => {
+                                return Err(format!(
+                                    "create response file: {}",
+                                    last_err.map(|e| e.to_string()).unwrap_or_else(|| {
+                                        "exhausted temporary file names".to_owned()
+                                    })
+                                ));
+                            }
+                        }
+                    };
                     let stream_res = client.execute_streaming(&req, |chunk| {
                         file.write_all(chunk)
                             .map_err(|err| format!("write response file: {err}"))

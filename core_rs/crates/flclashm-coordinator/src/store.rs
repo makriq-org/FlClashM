@@ -382,19 +382,47 @@ impl CoordinatorStore for FileCoordinatorStore {
                 "coordinator document exceeds size limit".to_owned(),
             ));
         }
-        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-        let write_result = (|| -> Result<(), StoreError> {
-            let mut opts = fs::OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let (tmp, mut file) = {
+            let mut created = None;
+            let mut last_err = None;
+            for _ in 0..64 {
+                let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = self
+                    .path
+                    .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((candidate, f));
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
-            let mut file = opts.open(&tmp)?;
+            match created {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err
+                        .unwrap_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "exhausted temporary file names",
+                            )
+                        })
+                        .into());
+                }
+            }
+        };
+        let write_result = (|| -> Result<(), StoreError> {
             file.write_all(&encoded)?;
             file.sync_all()?;
             drop(file);
