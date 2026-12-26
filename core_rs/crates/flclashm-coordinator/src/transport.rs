@@ -863,6 +863,11 @@ fn validate_node_spec(spec: &TransportSpec) -> Result<(), SupervisorError> {
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
     let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
         ".backend-{}.{}.{seq}.tmp",
@@ -872,12 +877,14 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         std::process::id()
     ));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&tmp)?;
         std::io::Write::write_all(&mut file, data)?;
         file.sync_all()?;
         drop(file);

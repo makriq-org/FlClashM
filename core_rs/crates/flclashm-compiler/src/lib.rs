@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use flclashm_api::{ErrorCode, PLAN_VERSION};
 use flclashm_platform::PlatformHost;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -109,14 +109,22 @@ pub struct TransportSpec {
     pub udp: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub always_on: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub files: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub metadata: BTreeMap<String, String>,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Uncompiled profile source and metadata passed into [`ProfileCompiler`].
@@ -479,6 +487,10 @@ impl RuntimePlan {
     }
 
     /// Verifies version, canonical JSON shape, and SHA-256 digest before restoring a plan.
+    ///
+    /// Accepts digests computed by either Rust `serde_json` or legacy Go `encoding/json`
+    /// (which HTML-escapes `<`, `>`, `&`, U+2028, U+2029 and compacts raw JSON members verbatim)
+    /// so `StorageVersion = 1` plans written by the Go backend restore losslessly on upgrade.
     pub fn restore(data: PlanData) -> Result<Arc<Self>, CompilerError> {
         if data.version != PLAN_VERSION {
             return Err(CompilerError::UnsupportedPlanVersion(data.version));
@@ -490,12 +502,23 @@ impl RuntimePlan {
             .map_err(|err| CompilerError::InvalidJson(err.to_string()))?;
         let canonical = canonical_top_level_json(&parsed)?;
         let actual = sha256_hex(canonical.as_bytes());
-        if actual != data.digest {
-            return Err(CompilerError::DigestMismatch {
-                expected: data.digest,
-                actual,
-            });
-        }
+        let verified_payload = if actual == data.digest {
+            canonical
+        } else {
+            let go_escaped = go_escape_json_string(&canonical);
+            if sha256_hex(go_escaped.as_bytes()) == data.digest {
+                go_escaped
+            } else if let Ok(raw_canonical) = compact_top_level_raw_json(&data.payload)
+                && sha256_hex(raw_canonical.as_bytes()) == data.digest
+            {
+                raw_canonical
+            } else {
+                return Err(CompilerError::DigestMismatch {
+                    expected: data.digest,
+                    actual,
+                });
+            }
+        };
         let transports = match parsed.get("nodes") {
             None | Some(Value::Null) => Vec::new(),
             Some(nodes) => serde_json::from_value::<Vec<TransportSpec>>(nodes.clone())
@@ -504,8 +527,8 @@ impl RuntimePlan {
         Ok(Arc::new(Self {
             version: data.version,
             generation: data.generation,
-            digest: actual,
-            payload: canonical,
+            digest: data.digest,
+            payload: verified_payload,
             transports,
         }))
     }
@@ -568,6 +591,68 @@ fn canonical_top_level_json(value: &Value) -> Result<String, CompilerError> {
     }
     out.push('}');
     Ok(out)
+}
+
+/// Applies Go `encoding/json.Marshal` HTML escaping (`<`, `>`, `&`, U+2028, U+2029)
+/// so `RuntimePlan::restore` verifies legacy Go-sealed `backend-v1.json` digests.
+fn go_escape_json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str(r"\u003c"),
+            '>' => out.push_str(r"\u003e"),
+            '&' => out.push_str(r"\u0026"),
+            '\u{2028}' => out.push_str(r"\u2028"),
+            '\u{2029}' => out.push_str(r"\u2029"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Canonicalizes top-level JSON object keys while preserving exact raw member bytes
+/// (matching Go `canonicalJSON`'s `json.Compact` over `map[string]json.RawMessage`).
+fn compact_top_level_raw_json(raw: &str) -> Result<String, CompilerError> {
+    use serde_json::value::RawValue;
+
+    let members: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(raw).map_err(|err| CompilerError::InvalidJson(err.to_string()))?;
+    let mut out = String::with_capacity(raw.len());
+    out.push('{');
+    for (idx, (key, val)) in members.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let encoded_key = serde_json::to_string(&key)
+            .map_err(|err| CompilerError::InvalidJson(err.to_string()))?;
+        out.push_str(&go_escape_json_string(&encoded_key));
+        out.push(':');
+        compact_json_raw_slice(val.get(), &mut out);
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn compact_json_raw_slice(input: &str, out: &mut String) {
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if !matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
 }
 
 /// Pure compiler contract transforming [`CompileInput`] into an immutable [`RuntimePlan`].
@@ -1357,8 +1442,9 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{
-        CompileCapabilities, CompileInput, CompilerError, DefaultProfileCompiler, ProfileCompiler,
-        RawProfile, RuntimePlan, SecurityPolicy, TransportKind, TransportSpec,
+        CompileCapabilities, CompileInput, CompilerError, DefaultProfileCompiler, PLAN_VERSION,
+        PlanData, ProfileCompiler, RawProfile, RuntimePlan, SecurityPolicy, TransportKind,
+        TransportSpec, sha256_hex,
     };
 
     #[test]
@@ -1680,5 +1766,40 @@ mod tests {
             .compile(&input, 1)
             .expect_err("Unicode whitespace in ByeDPI sni must be rejected");
         assert_eq!(err.error_code(), flclashm_api::ErrorCode::ProfileInvalid);
+    }
+
+    #[test]
+    fn restore_accepts_go_html_escaped_plan_digest_and_null_transport_maps() {
+        // Simulate a Go-persisted `PlanData` whose payload contains `<`, `>`, `&`, U+2028
+        // (escaped by Go `encoding/json.Marshal`) and a `NodePlan` with null `files`/`metadata`.
+        let go_canonical = concat!(
+            r#"{"config":{"mode":"rule","proxies":[{"name":"US \u0026 EU \u003c1\u003e","type":"direct"}],"#,
+            r#""test-url":"https://example.com/check?a=1\u0026b=2"},"#,
+            r#""nodes":[{"nodeId":"byedpi-abc","type":"byedpi","name":"DPI","host":"127.0.0.1","#,
+            r#""port":35601,"udp":true,"files":null,"metadata":null}]}"#
+        );
+        let go_digest = sha256_hex(go_canonical.as_bytes());
+        let restored = RuntimePlan::restore(PlanData {
+            version: PLAN_VERSION,
+            generation: 3,
+            digest: go_digest.clone(),
+            payload: go_canonical.to_owned(),
+        })
+        .expect("Go HTML-escaped plan with null NodePlan maps must restore cleanly");
+        assert_eq!(restored.digest(), go_digest);
+        assert_eq!(restored.transports().len(), 1);
+        assert!(restored.transports()[0].files.is_empty());
+        assert!(restored.transports()[0].metadata.is_empty());
+
+        // Round-tripping through `to_plan_data()` -> `restore()` must stay valid.
+        let roundtripped = RuntimePlan::restore(restored.to_plan_data())
+            .expect("round-tripped Go plan must preserve digest validity");
+        assert_eq!(roundtripped.digest(), go_digest);
+
+        // Tampering with a single byte must still be rejected with DigestMismatch.
+        let mut tampered = restored.to_plan_data();
+        tampered.payload = tampered.payload.replace("rule", "global");
+        let err = RuntimePlan::restore(tampered).expect_err("tampered payload must fail");
+        assert!(matches!(err, CompilerError::DigestMismatch { .. }));
     }
 }

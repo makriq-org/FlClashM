@@ -21,6 +21,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
+use flclashm_api::API_VERSION;
 use jni::objects::{JByteArray, JClass, JMethodID, JObject, JString};
 use jni::refs::Global;
 use jni::signature::{Primitive, ReturnType};
@@ -57,6 +58,12 @@ fn cache() -> Option<&'static CachedJni> {
     JNI_CACHE.get()
 }
 
+/// C ABI entrypoint returning the supported backend API version (`1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn flclashm_core_api_version() -> u32 {
+    API_VERSION
+}
+
 /// Clears any pending Java exception after a JNI call. Returns `true` if one was present.
 fn clear_pending_exception(env: &Env<'_>) -> bool {
     if env.exception_check() {
@@ -72,7 +79,13 @@ fn clear_pending_exception(env: &Env<'_>) -> bool {
 /// `new String(bytes, StandardCharsets.UTF_8)` (never `NewStringUTF`).
 fn new_utf8_jstring<'local>(env: &mut Env<'local>, text: &str) -> Option<JString<'local>> {
     let cached = cache()?;
-    let bytes_obj = env.byte_array_from_slice(text.as_bytes()).ok()?;
+    let bytes_obj = match env.byte_array_from_slice(text.as_bytes()) {
+        Ok(arr) => arr,
+        Err(_) => {
+            clear_pending_exception(env);
+            return None;
+        }
+    };
     let args = [
         jvalue {
             l: bytes_obj.as_raw(),
@@ -125,7 +138,13 @@ fn read_utf8_jstring(env: &mut Env<'_>, jstr: &JString<'_>) -> String {
         }
         // SAFETY: `getBytes(Charset)` returns a `byte[]` (`jbyteArray`).
         let byte_array = unsafe { JByteArray::from_raw(env, obj.into_raw()) };
-        let bytes = env.convert_byte_array(&byte_array).unwrap_or_default();
+        let bytes = match env.convert_byte_array(&byte_array) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                clear_pending_exception(env);
+                return Ok(String::new());
+            }
+        };
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     })
     .unwrap_or_default()
@@ -350,10 +369,8 @@ pub extern "system" fn JNI_OnLoad(vm_ptr: *mut jni::sys::JavaVM, _reserved: *mut
                 jni_sig!("(Ljava/lang/String;)V"),
             )?;
 
-            // SAFETY: `vm_ptr` remains valid for the process lifetime.
-            let vm_owned = unsafe { JavaVM::from_raw(vm_ptr) };
             Ok(CachedJni {
-                vm: vm_owned,
+                vm: vm.clone(),
                 c_string,
                 utf8_charset,
                 m_string_init_bytes,
@@ -388,6 +405,15 @@ pub extern "system" fn Java_com_follow_clashx_core_Core_nativeStartTun<'local>(
     cb: JObject<'local>,
 ) -> jboolean {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // Adopt the detached TUN descriptor immediately so any subsequent JNI failure or
+        // panic still closes it deterministically (FlVpnService.kt transferred ownership).
+        let owned_fd = if fd > 0 {
+            // SAFETY: FlVpnService.kt transfers exclusive ownership of the detached TUN fd to nativeStartTun.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        } else {
+            None
+        };
+
         let global_cb = outcome_ok(
             unowned_env
                 .with_env(
@@ -395,19 +421,21 @@ pub extern "system" fn Java_com_follow_clashx_core_Core_nativeStartTun<'local>(
                         if cb.is_null() {
                             Ok(None)
                         } else {
-                            Ok(Some(env.new_global_ref(&cb)?))
+                            match env.new_global_ref(&cb) {
+                                Ok(global) => Ok(Some(global)),
+                                Err(err) => {
+                                    clear_pending_exception(env);
+                                    Err(err)
+                                }
+                            }
                         }
                     },
                 )
                 .into_outcome(),
-        )
-        .flatten();
-
-        let owned_fd = if fd > 0 {
-            // SAFETY: FlVpnService.kt transfers exclusive ownership of the detached TUN fd to nativeStartTun.
-            Some(unsafe { OwnedFd::from_raw_fd(fd) })
-        } else {
-            None
+        );
+        // Never start TUN without a valid TunInterface bridge when Java supplied one.
+        let Some(global_cb) = global_cb else {
+            return JNI_FALSE;
         };
 
         let bridge: Option<Arc<dyn TunCallbackBridge>> = global_cb.map(|target| {
@@ -451,7 +479,13 @@ pub extern "system" fn Java_com_follow_clashx_core_Core_invokeAction<'local>(
                             let global = if cb.is_null() {
                                 None
                             } else {
-                                Some(env.new_global_ref(&cb)?)
+                                match env.new_global_ref(&cb) {
+                                    Ok(global) => Some(global),
+                                    Err(err) => {
+                                        clear_pending_exception(env);
+                                        return Err(err);
+                                    }
+                                }
                             };
                             Ok((text, global))
                         },
@@ -486,7 +520,13 @@ pub extern "system" fn Java_com_follow_clashx_core_Core_setEventListener<'local>
             unowned_env
                 .with_env(
                     |env| -> Result<Global<JObject<'static>>, jni::errors::Error> {
-                        env.new_global_ref(&cb)
+                        match env.new_global_ref(&cb) {
+                            Ok(global) => Ok(global),
+                            Err(err) => {
+                                clear_pending_exception(env);
+                                Err(err)
+                            }
+                        }
                     },
                 )
                 .into_outcome(),

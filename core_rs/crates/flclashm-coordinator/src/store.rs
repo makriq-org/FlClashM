@@ -328,6 +328,11 @@ impl FileCoordinatorStore {
     pub fn new(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         Ok(Self {
             path: dir.join("backend-v1.json"),
             mu: Mutex::new(()),
@@ -382,12 +387,14 @@ impl CoordinatorStore for FileCoordinatorStore {
             .path
             .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let write_result = (|| -> Result<(), StoreError> {
-            let mut file = fs::File::create(&tmp)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
+            let mut file = opts.open(&tmp)?;
             file.write_all(&encoded)?;
             file.sync_all()?;
             drop(file);
