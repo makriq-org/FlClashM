@@ -212,8 +212,14 @@ impl AndroidPlatformBroker {
             let outcome = broker.call(&method_owned, input, timeout, cancel).await;
             let _ = tx.send(outcome);
         });
-        rx.recv()
-            .unwrap_or_else(|_| Err("platform call worker terminated".to_owned()))
+        let recv_res = if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| rx.recv())
+        } else {
+            rx.recv()
+        };
+        recv_res.unwrap_or_else(|_| Err("platform call worker terminated".to_owned()))
     }
 
     /// Delivers a `backend.platform.complete` response from Kotlin to the waiting caller.

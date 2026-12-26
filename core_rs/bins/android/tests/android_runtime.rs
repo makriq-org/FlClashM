@@ -1435,3 +1435,125 @@ fn package_list_http_cancellation_background_refresh_and_broker_drop_cleanup() {
         "validation followed by profile compile must not download the package list twice"
     );
 }
+
+#[test]
+fn cold_start_backend_open_recovers_running_plan_without_worker_deadlock() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+
+    let open_opts = json!({
+        "home": home.to_string_lossy(),
+        "sdk": 35,
+        "abi": "x86_64",
+        "package": "com.makriq.flclash.rust.dev",
+        "executables": {},
+        "legacy": {},
+        "legacyRunning": false,
+        "timeZone": "UTC",
+        "utcOffset": 0,
+        "userAgent": "FlClashM/test",
+        "certificates": [],
+        "validateViaHost": false
+    });
+
+    // 1. First session: open backend, import profile, start runtime (commit applied running plan).
+    let gen_before = {
+        let rt1 = Arc::new(AndroidBackendRuntime::new());
+        let _host1 = MockKotlinHost::attach(&rt1, home.clone());
+        let opened = invoke(&rt1, "backend.open", open_opts.clone());
+        assert_eq!(
+            opened,
+            Value::Bool(true),
+            "first backend.open failed: {opened}"
+        );
+
+        let patch = backend_command_settled(
+            &rt1,
+            "cs-patch-1",
+            "settings.patch",
+            json!({
+                "patch": {
+                    "patchClashConfig": { "mixed-port": 0, "ipv6": false },
+                    "vpnProps": { "enable": true, "ipv6": false }
+                }
+            }),
+        );
+        assert_eq!(
+            patch["status"], "succeeded",
+            "settings.patch failed: {patch}"
+        );
+
+        let profile_yaml = "ipv6: false\ndns: {enable: false}\nrules:\n  - MATCH,REJECT\n";
+        let token = backend_query(&rt1, "cs-blob-1", "blob.create", json!({}))["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = backend_query(
+            &rt1,
+            "cs-blob-2",
+            "blob.append",
+            json!({
+                "token": token,
+                "offset": 0,
+                "data": BASE64_STANDARD.encode(profile_yaml.as_bytes()),
+            }),
+        );
+        let imp = backend_command_settled(
+            &rt1,
+            "cs-imp-1",
+            "profile.import.file",
+            json!({
+                "token": token,
+                "metadata": { "id": "fixture", "label": "Local fixture" },
+                "select": true
+            }),
+        );
+        assert_eq!(
+            imp["status"], "succeeded",
+            "profile.import.file failed: {imp}"
+        );
+
+        let started = backend_command_settled(&rt1, "cs-start-1", "runtime.start", json!({}));
+        assert_eq!(
+            started["status"], "succeeded",
+            "runtime.start failed: {started}"
+        );
+
+        let snap = backend_query(&rt1, "cs-snap-1", "snapshot", json!({}));
+        assert_eq!(snap["runtime"]["observed"]["state"], "running");
+        assert_eq!(snap["runtime"]["desiredRunning"], true);
+        let gen_val = snap["runtime"]["appliedGeneration"].as_u64().unwrap();
+        assert!(gen_val > 0);
+        // Drop `rt1` without `runtime.stop` to simulate SIGKILL of `:remote`.
+        gen_val
+    };
+
+    // 2. Cold-start session: `backend.open` must trigger boot recovery without blocking Tokio
+    // and advance `appliedGeneration` past `gen_before`.
+    let rt2 = Arc::new(AndroidBackendRuntime::new());
+    let _host2 = MockKotlinHost::attach(&rt2, home.clone());
+    let opened2 = invoke(&rt2, "backend.open", open_opts);
+    assert_eq!(
+        opened2,
+        Value::Bool(true),
+        "cold-start backend.open failed: {opened2}"
+    );
+
+    let mut recovered_gen = 0u64;
+    for i in 0..100 {
+        let snap = backend_query(&rt2, &format!("cs-snap-2-{i}"), "snapshot", json!({}));
+        let rt_snap = &snap["runtime"];
+        let applied_gen = rt_snap["appliedGeneration"].as_u64().unwrap_or(0);
+        let state = rt_snap["observed"]["state"].as_str().unwrap_or("");
+        if applied_gen > gen_before && state == "running" {
+            recovered_gen = applied_gen;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        recovered_gen > gen_before,
+        "cold-start backend.open must commit a new recovered generation (> {gen_before}), got {recovered_gen}"
+    );
+    let _ = invoke(&rt2, "shutdown", Value::Null);
+}

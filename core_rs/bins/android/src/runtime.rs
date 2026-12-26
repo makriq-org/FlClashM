@@ -312,6 +312,17 @@ impl PlatformHost for AndroidPlatformHost {
     }
 }
 
+/// Receives from a one-shot `mpsc` channel without starving a Tokio multi-thread worker.
+fn recv_blocking<T>(rx: std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| rx.recv())
+    } else {
+        rx.recv()
+    }
+}
+
 /// Bridges [`flclashm_service::RuntimeDelegate`] to the async [`RuntimeCoordinatorHandle`].
 pub struct CoordinatorRuntimeDelegate {
     coordinator: RuntimeCoordinatorHandle,
@@ -333,7 +344,7 @@ impl CoordinatorRuntimeDelegate {
             let res = fut.await;
             let _ = tx.send(res);
         });
-        rx.recv().expect("coordinator runtime task dropped")
+        recv_blocking(rx).expect("coordinator runtime task dropped")
     }
 }
 
@@ -661,7 +672,11 @@ impl Default for AndroidBackendRuntime {
 impl AndroidBackendRuntime {
     /// Creates a new Android backend runtime with a multi-threaded Tokio worker pool.
     pub fn new() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().max(2))
+            .unwrap_or(2);
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
             .enable_all()
             .thread_name("flclashm-rt")
             .build()
@@ -948,7 +963,7 @@ impl AndroidBackendRuntime {
             let value = fut.await;
             let _ = tx.send(value);
         });
-        rx.recv().expect("runtime worker dropped")
+        recv_blocking(rx).expect("runtime worker dropped")
     }
 
     async fn handle_action(&self, method: &str, data: Value) -> Result<Value, String> {
@@ -1567,8 +1582,7 @@ impl AndroidBackendRuntime {
                 let res = eng.proxy_definition(&target).await;
                 let _ = tx.send(res);
             });
-            let def = rx
-                .recv()
+            let def = recv_blocking(rx)
                 .ok()
                 .flatten()
                 .and_then(|v| v.as_object().cloned())
@@ -1661,9 +1675,18 @@ impl AndroidBackendRuntime {
             }
         };
 
-        if published && let Err(err) = open_backend.service.start_boot_resume() {
-            self.shutdown_backend().await;
-            return Err(format!("open backend boot resume: {err}"));
+        if published {
+            // `start_boot_resume` invokes `RuntimeDelegate::submit_runtime` synchronously;
+            // run it on Tokio's blocking pool so a single-core runtime can never starve.
+            let service_for_resume = Arc::clone(&open_backend.service);
+            let resume_res =
+                tokio::task::spawn_blocking(move || service_for_resume.start_boot_resume())
+                    .await
+                    .map_err(|err| format!("open backend boot resume task: {err}"))?;
+            if let Err(err) = resume_res {
+                self.shutdown_backend().await;
+                return Err(format!("open backend boot resume: {err}"));
+            }
         }
         Ok(())
     }
