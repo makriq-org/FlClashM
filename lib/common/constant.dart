@@ -22,8 +22,6 @@ const packageName = 'com.makriq.flclash';
 const selfPackageNames = {
   packageName,
   '$packageName.dev',
-  '$packageName.backendtest',
-  '$packageName.backendcheck',
 };
 final unixSocketPath = '/tmp/FlClashSocket_${Random().nextInt(10000)}.sock';
 final windowsPipeName = '\\\\.\\pipe\\FlClashCore_${_randomPipeId()}';

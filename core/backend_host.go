@@ -173,7 +173,7 @@ func handleBackendAction(action *Action, result ActionResult) bool {
 }
 
 func validBackendHost(home, packageName string) bool {
-	return filepath.IsAbs(home) && (packageName == "com.makriq.flclash" || packageName == "com.makriq.flclash.dev" || packageName == "com.makriq.flclash.backendtest" || packageName == "com.makriq.flclash.backendcheck")
+	return filepath.IsAbs(home) && (packageName == "com.makriq.flclash" || packageName == "com.makriq.flclash.dev")
 }
 
 func openApplicationBackend(options backendHostOptions) error {
@@ -985,17 +985,13 @@ func (backendPlatform) NotifySubscription(ctx context.Context, notice applicatio
 }
 
 func backendSelfPackages(packageName string) []string {
-	return []string{"com.makriq.flclash", "com.makriq.flclash.dev", "com.makriq.flclash.backendtest", "com.makriq.flclash.backendcheck"}
+	return []string{"com.makriq.flclash", "com.makriq.flclash.dev"}
 }
 
 func backendNodePortOffset(packageName string) int {
 	switch packageName {
 	case "com.makriq.flclash.dev":
 		return 4096
-	case "com.makriq.flclash.backendtest":
-		return 8192
-	case "com.makriq.flclash.backendcheck":
-		return 12288
 	default:
 		return 0
 	}

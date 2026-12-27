@@ -31,10 +31,6 @@ dart setup.dart android --arch arm64 --out core
 flutter build apk --debug --target-platform android-arm64
 ```
 
-独立诊断安装：在 `flutter build apk --debug --target-platform android-arm64` 前设置 `ORG_GRADLE_PROJECT_backendDiagnostic=true`。包名为 `com.makriq.flclash.backendcheck`；手动 CI 的 `backend_test` 使用 `.backendtest`。保留数据更新：`adb install -r -t`。
-
-简化的本地测试变体构建：准备内核和资源后运行 `ORG_GRADLE_PROJECT_backendTest=true flutter build apk --release --target-platform android-arm64`；包名为 `com.makriq.flclash.backendtest`。CI 还传入 `--dart-define=APP_ENV=pre` 和 `--dart-define=CORE_VERSION`，后者的值来自 `lib/core_version.dart`。
-
 </details>
 
 CI 覆盖 Go 主机/竞态、Dart/Flutter、Kotlin 单元测试、ARM64/armeabi-v7a 构建和 x86_64 E2E，使用真实 mihomo、validator、ByeDPI 和 TUN。纯文档修改跳过重任务。UI/backend Dart 桥接修改会触发使用真实 Flutter activity 的 E2E；instrumentation 错误和未处理的 Flutter 异常会导致检查失败。模拟器不能替代 ARM 真机：发布前检查模式、节点、订阅、UI/`:remote` 进程死亡、恢复时保留 Stop、网络切换及耗电。未解决问题见 [#132](https://github.com/makriq-org/FlClashM/issues/132)。`secret-scan` 工作流使用 Gitleaks 检查 PR 和推送提交。

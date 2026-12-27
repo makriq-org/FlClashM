@@ -23,10 +23,6 @@ val isRelease = mStoreFile.exists()
         && !mKeyAlias.isNullOrBlank()
         && !mKeyPassword.isNullOrBlank()
         && mStoreType != null
-val isBackendDiagnostic = providers.gradleProperty("backendDiagnostic").orNull == "true"
-val isBackendTest = providers.gradleProperty("backendTest").orNull == "true" || isBackendDiagnostic
-val backendTestSuffix = if (isBackendDiagnostic) ".backendcheck" else ".backendtest"
-val backendTestLabel = if (isBackendDiagnostic) "FlClashM Backend Check" else "FlClashM Backend Test"
 val isSplitPerAbi = providers.gradleProperty("split-per-abi").orNull == "true"
 val targetPlatformToAbi = mapOf(
     "android-arm" to "armeabi-v7a",
@@ -58,8 +54,8 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        manifestPlaceholders["appLabel"] = if (isBackendTest) backendTestLabel else "FlClashM"
-        manifestPlaceholders["debugAppLabel"] = if (isBackendTest) backendTestLabel else "FlClashM Debug"
+        manifestPlaceholders["appLabel"] = "FlClashM"
+        manifestPlaceholders["debugAppLabel"] = "FlClashM Debug"
         if (!isSplitPerAbi && requestedNativeAbis.isNotEmpty()) {
             ndk {
                 abiFilters += requestedNativeAbis
@@ -95,7 +91,7 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
-            applicationIdSuffix = if (isBackendTest) backendTestSuffix else ".dev"
+            applicationIdSuffix = ".dev"
         }
 
         release {
@@ -103,10 +99,7 @@ android {
             isShrinkResources = true
             isDebuggable = false
 
-            if (isBackendTest) {
-                signingConfig = signingConfigs.getByName("debug")
-                applicationIdSuffix = backendTestSuffix
-            } else if (isRelease) {
+            if (isRelease) {
                 signingConfig = signingConfigs.getByName("release")
             } else {
                 signingConfig = signingConfigs.getByName("debug")
