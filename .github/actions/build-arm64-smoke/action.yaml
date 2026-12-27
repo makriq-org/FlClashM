@@ -1,9 +1,5 @@
 name: Build ARM64 smoke APK
 description: Build and verify the ARM64 core and release smoke APK
-inputs:
-  backend-test:
-    description: Build the separate backend test package
-    default: 'false'
 runs:
   using: composite
   steps:
@@ -32,8 +28,6 @@ runs:
       run: dart setup.dart android --arch arm64 --out core
 
     - name: Build Android arm64 release smoke APK
-      env:
-        ORG_GRADLE_PROJECT_backendTest: ${{ inputs.backend-test }}
       shell: bash
       run: |
         core_version=$(sed -n "s/^const String kCoreVersionFromSource = '\\(.*\\)';$/\\1/p" lib/core_version.dart)
@@ -56,9 +50,6 @@ runs:
         destination="$RUNNER_TEMP/android-arm64-apk"
         mkdir -p "$destination"
         expected_package=com.makriq.flclash.dev
-        if [ "${{ inputs.backend-test }}" = true ]; then
-          expected_package=com.makriq.flclash.backendtest
-        fi
         "$ANDROID_SDK_ROOT/build-tools/37.0.0/aapt2" dump badging "$apk" > "$destination/package.txt"
         grep -F "package: name='$expected_package' " "$destination/package.txt"
         "$ANDROID_SDK_ROOT/build-tools/37.0.0/apksigner" verify --print-certs "$apk" > "$destination/signature.txt"

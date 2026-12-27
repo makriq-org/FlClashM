@@ -12,10 +12,6 @@ on:
         description: Run only the ARM64 build
         type: boolean
         default: false
-      backend_test:
-        description: "Собрать ARM64 APK в отдельном пакете .backendtest"
-        type: boolean
-        default: false
       e2e_only:
         description: "Запустить только E2E"
         type: boolean
@@ -207,8 +203,6 @@ jobs:
 
       - name: Build ARM64 APK
         uses: ./.github/actions/build-arm64-smoke
-        with:
-          backend-test: ${{ inputs.backend_test && 'true' || 'false' }}
 
   android-extra-abi-smoke:
     needs: detect-changes
