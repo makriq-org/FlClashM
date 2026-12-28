@@ -1306,6 +1306,61 @@ mod tests {
         assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn provider_host_change_pauses_scheduled_requests_until_reenabled() {
+        use crate::Clock;
+        struct MoveHost;
+        impl HttpClient for MoveHost {
+            fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
+                Ok(crate::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([("flclashm-newdomain".into(), "NEW.example".into())]),
+                    body: b"rules: ['MATCH,DIRECT']".to_vec(),
+                })
+            }
+        }
+        let repo = Arc::new(
+            crate::ProfileRepository::open(Arc::new(InMemoryStore::new()), Arc::new(|_| Ok(())))
+                .unwrap(),
+        );
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let subs = crate::Subscriptions::new(
+            repo.clone(),
+            Arc::new(MoveHost),
+            clock.clone(),
+            "FlClashM",
+            None,
+        );
+        let profile = subs
+            .import(
+                json!({
+                    "id": "test", "url": "https://old.example:444/sub?key=abc", "autoUpdate":true
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            profile.metadata["url"],
+            "https://new.example:444/sub?key=abc"
+        );
+        clock.advance_seconds(86401);
+        assert!(subs.due(clock.now()).is_empty());
+        repo.update_metadata(
+            "test",
+            json!({"autoUpdate":true}).as_object().unwrap().clone(),
+            profile.revision,
+        )
+        .unwrap();
+        assert_eq!(subs.due(clock.now()), ["test"]);
+        // Canonical casing of the same host is not another migration.
+        subs.update("test", true).unwrap();
+        clock.advance_seconds(86401);
+        assert_eq!(subs.due(clock.now()), ["test"]);
+    }
+
     struct PausedRefresh {
         pause_at: usize,
         requests: std::sync::atomic::AtomicUsize,

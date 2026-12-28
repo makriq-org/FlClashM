@@ -377,10 +377,16 @@ impl Subscriptions {
             } else {
                 domain.to_owned()
             };
+            let previous_host = parsed.host_str().map(str::to_owned);
             parsed
                 .set_host(Some(&normalized))
                 .map_err(|_| SubscriptionError::failed("invalid subscription replacement host"))?;
-            metadata.insert("url".to_owned(), Value::String(parsed.to_string()));
+            // The provider may migrate the URL, but it cannot authorize
+            // scheduled disclosure of the path, query and device headers to a new host.
+            if parsed.host_str() != previous_host.as_deref() {
+                metadata.insert("autoUpdate".to_owned(), Value::Bool(false));
+                metadata.insert("url".to_owned(), Value::String(parsed.to_string()));
+            }
         }
 
         let missing_label = metadata.get("label").is_none_or(Value::is_null);
