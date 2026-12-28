@@ -111,6 +111,40 @@ pub struct ConnectionCloseFilter {
     pub proxy_group: Option<String>,
 }
 
+/// Snapshot of a single proxy group in the engine's live routing graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingGroup {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub now: String,
+    #[serde(default)]
+    pub fixed: String,
+    #[serde(default)]
+    pub test_url: String,
+    #[serde(default)]
+    pub expected_status: String,
+    #[serde(default)]
+    pub alive: BTreeMap<String, bool>,
+}
+
+/// Snapshot of the engine's live routing graph used for pure demand evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingGraph {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, RoutingGroup>,
+    #[serde(default)]
+    pub dialer_proxies: BTreeMap<String, String>,
+}
+
 /// Point-in-time traffic counters reported by the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,6 +275,16 @@ pub trait EngineAdapter: Send + Sync {
     /// when supported and initialized.
     async fn live_selections(&self) -> Option<BTreeMap<String, String>> {
         None
+    }
+
+    /// Routing and active connection chains, only requested for demand-managed nodes.
+    fn routing_snapshot(&self) -> (RoutingGraph, Vec<Vec<String>>) {
+        Default::default()
+    }
+
+    /// Refresh a group member's health after its listener becomes ready.
+    async fn probe_member(&self, _proxy: &str, _url: &str, _status: &str) -> bool {
+        false
     }
 
     /// Verifies that the applied configuration exposes at least one usable ingress

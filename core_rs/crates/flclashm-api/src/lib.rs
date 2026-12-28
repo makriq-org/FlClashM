@@ -758,6 +758,8 @@ impl Receipt {
 pub enum RuntimeState {
     #[default]
     Stopped,
+    Sleeping,
+    Starting,
     Running,
     Unknown,
     Degraded,
