@@ -1260,6 +1260,53 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_refreshes_due_profiles_without_ui_and_stops_on_close() {
+        #[derive(Default)]
+        struct Counter(std::sync::atomic::AtomicUsize);
+        impl HttpClient for Counter {
+            fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"rules: ['MATCH,REJECT']".to_vec(),
+                })
+            }
+        }
+        let http = Arc::new(Counter::default());
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let mut opts = ServiceOptions::new(
+            "maintenance",
+            Arc::new(MockPlatformHost::new("/tmp/service-maintenance")),
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::new(InMemoryStore::new()),
+        );
+        opts.http_client = Some(http.clone());
+        opts.clock = Some(clock.clone());
+        let service = BackendService::open_with_options(opts).unwrap();
+        let response = service.handle_raw(
+            &serde_json::to_vec(&json!({
+                "apiVersion": 1, "operationId": "initial", "method": "profile.import.url",
+                "params": {"metadata": {"id": "test", "url": "https://example.invalid/sub",
+                    "autoUpdate": true, "autoUpdateDuration": 3600000000_i64}}
+            }))
+            .unwrap(),
+        );
+        let receipt: ResponseEnvelope<Receipt> = serde_json::from_slice(&response).unwrap();
+        assert_eq!(receipt.result.unwrap().status, ReceiptStatus::Succeeded);
+        service.maintenance_tick();
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        clock.advance_seconds(86401);
+        service.maintenance_tick();
+        service.maintenance_tick();
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        service.close();
+        clock.advance_seconds(86401);
+        service.maintenance_tick();
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn await_operation_waits_for_completion_and_cancel_prevents_stale_import_commit() {
         struct BlockingHttp {
             started: (Mutex<bool>, std::sync::Condvar),

@@ -439,6 +439,7 @@ impl BackendService {
                 known_runtime_op_order: VecDeque::new(),
             }),
         };
+        service.runtime.publish_catalog(service.profiles.revision());
         if !options.defer_boot_resume {
             service.run_boot_resume()?;
         }
@@ -581,9 +582,10 @@ impl BackendService {
 
     /// Returns a point-in-time API v1 [`Snapshot`].
     pub fn snapshot(&self) -> Result<Snapshot, ServiceError> {
-        let catalog = self.profiles.snapshot();
+        let event_seq = self.event_sequence.load(Ordering::SeqCst);
         let runtime = self.runtime.snapshot();
-        let seq = self.event_sequence.load(Ordering::SeqCst).max(runtime.seq);
+        let catalog = self.profiles.snapshot();
+        let seq = event_seq.max(runtime.seq);
         Ok(Snapshot {
             api_version: API_VERSION,
             seq,
@@ -853,6 +855,25 @@ impl BackendService {
             },
         )?;
         Ok(())
+    }
+
+    /// Run one maintenance pass on the service worker, even with no attached UI.
+    pub fn maintenance_tick(&self) {
+        if lock_unpoisoned(&self.state).closed || self.resetting.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = self.clock.now();
+        let _ = self.check_notices(now);
+        for id in self.subscriptions.due(now) {
+            if lock_unpoisoned(&self.state).closed {
+                break;
+            }
+            self.dispatch_application_command(
+                new_id("refresh"),
+                ApplicationCommandMethod::SubscriptionRefresh,
+                Some(json!({"profileId": id, "deviceHeaders": true})),
+            );
+        }
     }
 
     /// Processes a host platform event (including network scenario rules).
@@ -1458,29 +1479,19 @@ impl BackendService {
         }
 
         let rt_snap = self.runtime.snapshot();
-        let mapped_method = match command {
-            RuntimeCommandMethod::Toggle => {
-                if rt_snap.desired_running {
-                    "stop"
-                } else {
-                    "connect"
-                }
-            }
-            RuntimeCommandMethod::Start => "connect",
-            RuntimeCommandMethod::Apply => "apply",
-            RuntimeCommandMethod::Restart => "restart",
-            RuntimeCommandMethod::Stop => "stop",
-            RuntimeCommandMethod::Recover => "recover",
-        };
+        let canonical = crate::runtime_delegate::canonical_runtime_method;
+        let mapped_method = canonical(command.as_str(), rt_snap.desired_running);
 
         if let Some(existing) = self.runtime.operation(&op_id) {
             reservation.mark_committed();
-            if command != RuntimeCommandMethod::Toggle
-                && existing
-                    .method
-                    .as_deref()
-                    .is_some_and(|m| m != mapped_method && m != command.as_str())
-            {
+            if existing.method.as_deref().is_none_or(|method| {
+                let prior = canonical(method, rt_snap.desired_running);
+                if command == RuntimeCommandMethod::Toggle {
+                    !matches!(prior, "connect" | "stop")
+                } else {
+                    prior != mapped_method
+                }
+            }) {
                 return rejected(
                     op_id,
                     ErrorCode::Failed,
@@ -1522,7 +1533,7 @@ impl BackendService {
 
         match self
             .runtime
-            .submit_runtime(&op_id, command.as_str(), input, expected_gen)
+            .submit_runtime(&op_id, mapped_method, input, expected_gen)
         {
             Ok(receipt) => {
                 reservation.mark_committed();
@@ -1640,6 +1651,9 @@ impl BackendService {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
             let mut guard = lock_unpoisoned(&self.state);
+            if guard.closed {
+                return rejected(op_id, ErrorCode::Closed, "backend closed");
+            }
             if self.resetting.load(Ordering::SeqCst)
                 || self.reset_generation.load(Ordering::SeqCst) != start_reset_gen
             {
@@ -3872,6 +3886,9 @@ impl BackendService {
     }
 
     fn publish_event(&self) {
+        if self.runtime.publish_catalog(self.profiles.revision()) {
+            return;
+        }
         let seq = self.event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let event = BackendEvent {
             api_version: API_VERSION,

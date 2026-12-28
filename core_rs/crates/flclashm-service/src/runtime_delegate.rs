@@ -40,6 +40,11 @@ impl RuntimeDelegateError {
 
 /// Abstraction for delegating runtime lifecycle and engine commands from `BackendService`.
 pub trait RuntimeDelegate: Send + Sync {
+    /// Returns true if this runtime owns the combined catalog/runtime event stream.
+    fn publish_catalog(&self, _revision: u64) -> bool {
+        false
+    }
+
     /// Returns the latest point-in-time [`RuntimeSnapshot`].
     fn snapshot(&self) -> RuntimeSnapshot;
 
@@ -73,17 +78,23 @@ pub trait RuntimeDelegate: Send + Sync {
 
     /// Restarts an external transport node by name (`node.restart`).
     fn restart_node(&self, _name: &str) -> Result<(), RuntimeDelegateError> {
-        Ok(())
+        Err(RuntimeDelegateError::failed(
+            "restart_node unsupported by runtime",
+        ))
     }
 
     /// Reselects strategy for an external transport node by name (`node.reselect`).
     fn reselect_node(&self, _name: &str) -> Result<(), RuntimeDelegateError> {
-        Ok(())
+        Err(RuntimeDelegateError::failed(
+            "reselect_node unsupported by runtime",
+        ))
     }
 
     /// Updates UI session attachment state (`ui.attach` / `ui.detach`).
     fn set_ui_session(&self, _attached: bool, _sequence: u64) -> Result<(), RuntimeDelegateError> {
-        Ok(())
+        Err(RuntimeDelegateError::failed(
+            "set_ui_session unsupported by runtime",
+        ))
     }
 
     /// Waits for `operation_id` to reach a terminal receipt state.
@@ -545,7 +556,7 @@ fn canonicalize_json(val: &Value) -> Value {
     }
 }
 
-fn canonical_runtime_method(method: &str, desired_running: bool) -> &str {
+pub(crate) fn canonical_runtime_method(method: &str, desired_running: bool) -> &str {
     match method {
         "runtime.toggle" => {
             if desired_running {
@@ -554,7 +565,7 @@ fn canonical_runtime_method(method: &str, desired_running: bool) -> &str {
                 "connect"
             }
         }
-        "runtime.start" | "connect" => "connect",
+        "runtime.start" | "start" | "connect" => "connect",
         "runtime.apply" | "apply" => "apply",
         "runtime.restart" | "restart" => "restart",
         "runtime.stop" | "stop" => "stop",
