@@ -17,6 +17,7 @@ struct Processes {
     starts: AtomicUsize,
     probes: AtomicUsize,
     alive: AtomicBool,
+    reject_replacement: AtomicBool,
 }
 
 #[async_trait]
@@ -37,6 +38,12 @@ impl TransportSupervisor for Processes {
     ) -> Result<(), SupervisorError> {
         if let Some(strategy) = strategy {
             assert!(matches!(strategy, "-s1" | "-s2"));
+            if strategy == "-s2" && self.reject_replacement.load(Ordering::SeqCst) {
+                return Err(SupervisorError::StartFailed {
+                    node_id: spec.node_id.clone(),
+                    message: "serving port unavailable".into(),
+                });
+            }
         }
         self.start(spec).await
     }
@@ -136,11 +143,8 @@ async fn no_ingress_keeps_light_nodes_available_until_ui_detaches() {
     h.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn ui_warm_detach_restart_and_automatic_strategy_have_observable_effects() {
-    let transports = Arc::new(Processes::default());
-    let h = coordinator(Arc::new(MockEngineAdapter::new()), &transports);
-    let profile = CompileInput {
+fn auto_profile() -> CompileInput {
+    CompileInput {
         profile: Some(RawProfile {
             id: "test".into(),
             text: r#"
@@ -152,7 +156,50 @@ rules: ['MATCH,light']
             ..Default::default()
         }),
         ..Default::default()
-    };
+    }
+}
+
+#[tokio::test]
+async fn failed_strategy_replacement_restores_the_serving_strategy() {
+    let transports = Arc::new(Processes::default());
+    transports.reject_replacement.store(true, Ordering::SeqCst);
+    let h = coordinator(Arc::new(MockEngineAdapter::new()), &transports);
+    h.platform_event(
+        &serde_json::from_value(json!({"seq":1,"kind":"network","available":true,"scope":"wifi"}))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    h.submit_raw(RawRuntimeCommand {
+        api_version: API_VERSION,
+        operation_id: "connect".into(),
+        method: "connect".into(),
+        input_raw: Some(serde_json::to_string(&auto_profile()).unwrap()),
+        expected_generation: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.await_operation("connect").await.unwrap().status,
+        ReceiptStatus::Succeeded
+    );
+    wait_for(&h, |n| {
+        n.state == RuntimeState::Running && transports.starts.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let node = h.inspect_node("light").unwrap();
+    assert_eq!(node.strategy, "-s1");
+    assert!(!node.selection_pending && !node.strategy_verified);
+    assert_eq!(transports.probes.load(Ordering::SeqCst), 2);
+    assert!(transports.alive.load(Ordering::SeqCst));
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ui_warm_detach_restart_and_automatic_strategy_have_observable_effects() {
+    let transports = Arc::new(Processes::default());
+    let h = coordinator(Arc::new(MockEngineAdapter::new()), &transports);
+    let profile = auto_profile();
     let command = |method: &str| RawRuntimeCommand {
         api_version: API_VERSION,
         operation_id: method.into(),

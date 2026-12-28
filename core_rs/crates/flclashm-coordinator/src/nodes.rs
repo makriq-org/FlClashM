@@ -50,7 +50,11 @@ impl RuntimeCoordinatorHandle {
         let _guard = self.env.command_lock.lock().await;
         let mut st = self.env.lock();
         let node = active_node(&st, name)?;
-        if node.selection.is_none() || !node.awake || !st.policy.network.available {
+        if node.selection.is_none()
+            || node.pending_strategy.is_some()
+            || !node.awake
+            || !st.policy.network.available
+        {
             return Err(CoordinatorError::InvalidRequest(
                 "automatic selection unavailable".into(),
             ));
@@ -105,7 +109,8 @@ async fn launch(
             .clock
             .now_ms()
             .saturating_add(heavy_startup_timeout(&node.spec).as_millis() as i64);
-        let args = (node.spec.clone(), node.strategy.clone());
+        let strategy = node.pending_strategy.as_ref().unwrap_or(&node.strategy);
+        let args = (node.spec.clone(), strategy.clone());
         st.publish_snapshot();
         args
     };
@@ -347,12 +352,13 @@ fn schedule_strategy(env: &Arc<RuntimeEnv>, token: &CancellationToken) {
                 return;
             };
             let now = env.clock.now_ms();
+            let restart = passed && node.strategy != candidate;
             if passed {
-                node.cache.verified = true;
+                node.cache.verified = !restart;
                 node.cache.failures = 0;
                 node.cache.checked_at_ms = now;
                 node.cache.strategy.clone_from(&candidate);
-                node.selection_pending = false;
+                node.selection_pending = restart;
             } else {
                 node.cache.verified = false;
                 node.cache.next_index += 1;
@@ -363,9 +369,8 @@ fn schedule_strategy(env: &Arc<RuntimeEnv>, token: &CancellationToken) {
                     node.selection_pending = false;
                 }
             }
-            let restart = passed && node.strategy != candidate;
             if restart {
-                node.strategy = candidate;
+                node.pending_strategy = Some(candidate);
                 node.starting = true;
             }
             st.publish_snapshot();
@@ -374,7 +379,9 @@ fn schedule_strategy(env: &Arc<RuntimeEnv>, token: &CancellationToken) {
         if restart {
             if let Err(err) = env.transports.stop(id).await {
                 warn!(%err, "could not replace node strategy");
-                env.lock().nodes.record_wake_failure(id, env.clock.now_ms());
+                let mut st = env.lock();
+                st.nodes.record_wake_failure(id, env.clock.now_ms());
+                st.publish_snapshot();
             } else if let Err(err) = launch(&env, id, &token).await {
                 warn!(%err, "strategy launch failed");
             }

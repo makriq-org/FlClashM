@@ -132,6 +132,8 @@ pub struct NodeRuntime {
     pub pending_pins: BTreeMap<String, String>,
     pub strategy: String,
     pub(crate) selection: Option<AutoStrategy>,
+    // Keep serving strategy unchanged until the replacement listener is ready.
+    pub(crate) pending_strategy: Option<String>,
     previous_networks: Vec<(String, StrategyCache)>,
     pub cache: StrategyCache,
     pub scope: String,
@@ -174,6 +176,7 @@ impl NodeRuntime {
                 .map(|s| s.fallback_args.clone())
                 .unwrap_or_default(),
             selection,
+            pending_strategy: None,
             previous_networks: Vec::new(),
             cache: StrategyCache::default(),
             scope: String::new(),
@@ -300,6 +303,7 @@ impl NodePolicyTable {
             node.awake = false;
             node.starting = false;
             node.observed = RuntimeState::Stopped;
+            node.pending_strategy = None;
             node.selection_pending = false;
             node.retry_until_ms = None;
             node.idle_since_ms = None;
@@ -320,7 +324,19 @@ impl NodePolicyTable {
             node.wake_failures = node.wake_failures.saturating_add(1);
             let backoff_ms =
                 i64::try_from(wake_backoff(node.wake_failures).as_millis()).unwrap_or(i64::MAX);
-            node.retry_until_ms = Some(now_ms.saturating_add(backoff_ms));
+            if node.pending_strategy.take().is_some() {
+                // Retry the last serving strategy immediately. A failure of that
+                // launch uses normal process backoff, preventing a restart loop.
+                node.cache = StrategyCache {
+                    failures: 1,
+                    last_failure_at_ms: now_ms,
+                    ..Default::default()
+                };
+                node.wake_failures = 0;
+                node.retry_until_ms = None;
+            } else {
+                node.retry_until_ms = Some(now_ms.saturating_add(backoff_ms));
+            }
             node.health_check = None;
             node.pending_probes.clear();
             node.pending_pins.clear();
@@ -334,6 +350,11 @@ impl NodePolicyTable {
             node.awake = true;
             node.starting = false;
             node.observed = RuntimeState::Running;
+            if let Some(strategy) = node.pending_strategy.take() {
+                node.strategy = strategy;
+                node.cache.verified = true;
+                node.selection_pending = false;
+            }
             node.health_check = None;
             node.pending_probes.clear();
             node.pending_pins.clear();
