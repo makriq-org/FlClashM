@@ -2042,6 +2042,7 @@ dependencies = [
  "flclashm-platform",
  "getrandom 0.3.4",
  "hex",
+ "hickory-proto",
  "regex",
  "rquickjs",
  "rustls",

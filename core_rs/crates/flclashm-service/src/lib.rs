@@ -15,6 +15,7 @@ pub mod profiles;
 pub mod runtime_delegate;
 pub mod service;
 pub mod store;
+mod strategy;
 pub mod subscriptions;
 
 pub use authoring::{

@@ -11,6 +11,7 @@ mod crypto;
 mod defaults;
 mod isolation;
 mod netpolicy;
+pub use netpolicy::{is_public_ip, validate_public_url};
 mod nodes;
 mod overrides;
 mod packages;
