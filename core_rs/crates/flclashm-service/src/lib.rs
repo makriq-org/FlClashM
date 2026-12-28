@@ -1937,22 +1937,89 @@ mod tests {
         assert!(runtime_conflict.is_err());
     }
 
+    struct FastHttp;
+    impl crate::http::HttpClient for FastHttp {
+        fn get(
+            &self,
+            _request: &crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+            Ok(crate::http::HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn closing_during_import_commit_preserves_selection_and_final_receipt_on_reopen() {
+        let store = Arc::new(InMemoryStore::new());
+        let options = |id: &str| {
+            ServiceOptions::new(
+                id,
+                Arc::new(MockPlatformHost::new("/tmp/service-close-commit")),
+                Arc::new(DefaultProfileCompiler::default()),
+                store.clone(),
+            )
+        };
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(paused);
+        let mut opts = options("first");
+        opts.http_client = Some(Arc::new(FastHttp));
+        opts.validate_source = Some(Arc::new(move |_| {
+            entered.send(()).unwrap();
+            paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(())
+        }));
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let request = br#"{"apiVersion":1,"operationId":"import","method":"profile.import.url","params":{"metadata":{"id":"p","url":"https://example.invalid/sub"},"select":true}}"#;
+        let worker = service.clone();
+        let import = thread::spawn(move || worker.handle_raw(request));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let worker = service.clone();
+        let closing = thread::spawn(move || worker.close());
+        // Observe the admission barrier without depending on the worker thread timing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let raw = service.handle_raw(br#"{"apiVersion":1,"operationId":"query","method":"operation.get","params":{"operationId":"import"}}"#);
+            let response: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+            if response
+                .error
+                .is_some_and(|err| err.code == TransportErrorCode::BackendClosed)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        resume.send(()).unwrap();
+        closing.join().unwrap();
+        let reopened = BackendService::open_with_options(options("second")).unwrap();
+        let receipt = reopened.await_operation("import").unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Succeeded);
+        assert_eq!(receipt.profile_id.as_deref(), Some("p"));
+        assert_eq!(
+            receipt.revision,
+            Some(reopened.profile_source("p").unwrap().revision)
+        );
+        assert_eq!(
+            reopened.snapshot().unwrap().catalog.settings["currentProfileId"],
+            "p"
+        );
+        assert!(receipt.runtime_operation_id.is_some());
+        for raw in [import.join().unwrap(), reopened.handle_raw(request)] {
+            let response: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(response.result.as_ref(), Some(&receipt));
+        }
+    }
+
     #[test]
     fn operation_cancel_during_irreversible_profile_commit_is_rejected_by_blocking_validator() {
-        struct FastHttp;
-        impl crate::http::HttpClient for FastHttp {
-            fn get(
-                &self,
-                _request: &crate::http::HttpRequest,
-            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
-                Ok(crate::http::HttpResponse {
-                    status: 200,
-                    headers: BTreeMap::new(),
-                    body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
-                })
-            }
-        }
-
         let in_validator = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let release_validator = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let iv = Arc::clone(&in_validator);

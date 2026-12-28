@@ -196,8 +196,31 @@ struct ActiveOpControl {
     committing: bool,
 }
 
+// A validator or host callback can unwind. Never leave close() waiting for
+// an operation that no longer has a worker.
+struct ActiveOperation<'a> {
+    service: &'a BackendService,
+    id: &'a str,
+}
+
+impl Drop for ActiveOperation<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.service.state)
+            .active_ops
+            .remove(self.id);
+        self.service.op_cv.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServicePhase {
+    Open,
+    Closing,
+    Closed,
+}
+
 struct ServiceState {
-    closed: bool,
+    phase: ServicePhase,
     journal: ApplicationJournal,
     app_receipts: BTreeMap<String, Receipt>,
     app_receipt_order: VecDeque<String>,
@@ -429,7 +452,7 @@ impl BackendService {
             notice_lock: Mutex::new(()),
             op_cv: Condvar::new(),
             state: Mutex::new(ServiceState {
-                closed: false,
+                phase: ServicePhase::Open,
                 journal,
                 app_receipts,
                 app_receipt_order,
@@ -841,7 +864,8 @@ impl BackendService {
             at,
             |key, expire| {
                 let guard = lock_unpoisoned(&self.state);
-                guard.closed || guard.journal.subscription_notices.get(key).copied() == Some(expire)
+                guard.phase != ServicePhase::Open
+                    || guard.journal.subscription_notices.get(key).copied() == Some(expire)
             },
             |key, expire, profile_count, profile_ids| {
                 let mut guard = lock_unpoisoned(&self.state);
@@ -859,13 +883,15 @@ impl BackendService {
 
     /// Run one maintenance pass on the service worker, even with no attached UI.
     pub fn maintenance_tick(&self) {
-        if lock_unpoisoned(&self.state).closed || self.resetting.load(Ordering::SeqCst) {
+        if lock_unpoisoned(&self.state).phase != ServicePhase::Open
+            || self.resetting.load(Ordering::SeqCst)
+        {
             return;
         }
         let now = self.clock.now();
         let _ = self.check_notices(now);
         for (id, revision) in self.subscriptions.due_revisions(now) {
-            if lock_unpoisoned(&self.state).closed {
+            if lock_unpoisoned(&self.state).phase != ServicePhase::Open {
                 break;
             }
             self.dispatch_application_command(
@@ -891,7 +917,7 @@ impl BackendService {
             let Some(receipt) = guard.app_receipts.get(operation_id) else {
                 return Err("unknown application operation".to_owned());
             };
-            if receipt.status != ReceiptStatus::Accepted || guard.closed {
+            if receipt.status != ReceiptStatus::Accepted || guard.phase == ServicePhase::Closed {
                 return Ok(receipt.clone());
             }
             guard = self
@@ -908,17 +934,27 @@ impl BackendService {
             .map_err(|err| err.message)
     }
 
-    /// Marks the service closed so further requests fail with `backend_closed`.
+    /// Stop admitting requests immediately. Downloads can finish after close,
+    /// but a profile commit owns the journal until its final receipt is recorded.
     pub fn close(&self) {
-        self.link_session.close();
-        {
-            let mut guard = lock_unpoisoned(&self.state);
-            guard.closed = true;
-            for op in guard.active_ops.values() {
-                op.cancelled.store(true, Ordering::SeqCst);
-            }
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.phase == ServicePhase::Closed {
+            return;
         }
+        guard.phase = ServicePhase::Closing;
+        for op in guard.active_ops.values().filter(|op| !op.committing) {
+            op.cancelled.store(true, Ordering::SeqCst);
+        }
+        guard = self
+            .op_cv
+            .wait_while(guard, |state| {
+                state.active_ops.values().any(|op| op.committing)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.phase = ServicePhase::Closed;
+        drop(guard);
         self.op_cv.notify_all();
+        self.link_session.close();
     }
 
     /// Transport-independent JSON boundary matching Go `service.App.Handle`.
@@ -987,7 +1023,7 @@ impl BackendService {
             ));
         }
 
-        if lock_unpoisoned(&self.state).closed {
+        if lock_unpoisoned(&self.state).phase != ServicePhase::Open {
             return serialize_response(&ResponseEnvelope::<Value>::err(
                 raw_req.operation_id,
                 ApiError {
@@ -1653,7 +1689,7 @@ impl BackendService {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
             let mut guard = lock_unpoisoned(&self.state);
-            if guard.closed {
+            if guard.phase != ServicePhase::Open {
                 return rejected(op_id, ErrorCode::Closed, "backend closed");
             }
             if self.resetting.load(Ordering::SeqCst)
@@ -1710,6 +1746,10 @@ impl BackendService {
             );
         }
 
+        let active = ActiveOperation {
+            service: self,
+            id: &op_id,
+        };
         let outcome = self.perform_application_command(
             command,
             params_obj,
@@ -1747,11 +1787,17 @@ impl BackendService {
 
         {
             let mut guard = lock_unpoisoned(&self.state);
-            guard.active_ops.remove(&op_id);
-            // A blocking request can finish after close and a subsequent open.
-            // Only the new service may finalize its inherited pending receipts.
-            if guard.closed {
-                return rejected(op_id, ErrorCode::Closed, "backend closed");
+            // Only irreversible commits can finalize during shutdown. A late
+            // download must never overwrite a reopened service's journal.
+            let may_finalize = match guard.phase {
+                ServicePhase::Open => true,
+                ServicePhase::Closing => {
+                    guard.active_ops.get(&op_id).is_some_and(|op| op.committing)
+                }
+                ServicePhase::Closed => false,
+            };
+            if !may_finalize {
+                return rejected(op_id.clone(), ErrorCode::Closed, "backend closed");
             }
             if let Some(existing) = guard.app_receipts.get(&op_id)
                 && existing.status == ReceiptStatus::Cancelled
@@ -1789,8 +1835,8 @@ impl BackendService {
                         .collect();
                 }
             }
-            self.op_cv.notify_all();
         }
+        drop(active);
         self.publish_event();
         ok_serialized(op_id, &final_receipt)
     }
@@ -2638,7 +2684,8 @@ impl BackendService {
         start_reset_gen: u64,
     ) -> Result<(), crate::subscriptions::SubscriptionError> {
         let mut guard = lock_unpoisoned(&self.state);
-        if cancel_flag.load(Ordering::SeqCst)
+        if guard.phase != ServicePhase::Open
+            || cancel_flag.load(Ordering::SeqCst)
             || guard
                 .app_receipts
                 .get(op_id)
@@ -3899,7 +3946,7 @@ impl BackendService {
     }
 
     fn persist_journal_locked(&self, guard: &mut ServiceState) -> Result<(), StorageError> {
-        if guard.closed {
+        if guard.phase == ServicePhase::Closed {
             return Err(StorageError::Backend("backend closed".to_owned()));
         }
         guard.journal.receipts = guard

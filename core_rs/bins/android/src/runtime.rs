@@ -1823,7 +1823,10 @@ impl AndroidBackendRuntime {
         if let Some(backend) = existing {
             backend.shutdown_token.cancel();
             backend.log_task.abort();
-            backend.service.close();
+            // A profile commit may need the coordinator to submit its final apply.
+            // Keep the async executor available until its receipt is durable.
+            let service = backend.service.clone();
+            let _ = tokio::task::spawn_blocking(move || service.close()).await;
             backend.maintenance_task.abort();
             let _ = backend.coordinator.shutdown().await;
             backend.engine.shutdown().await;
