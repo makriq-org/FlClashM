@@ -33,6 +33,7 @@ class ExternalNodeStatus {
     required this.starting,
     required this.degraded,
     required this.selectionPending,
+    required this.canReselect,
     required this.strategyVerified,
   });
   final String id;
@@ -44,6 +45,7 @@ class ExternalNodeStatus {
   final bool starting;
   final bool degraded;
   final bool selectionPending;
+  final bool canReselect;
   final bool strategyVerified;
 
   String get displayType => externalNodeDisplayType(type);
@@ -66,7 +68,7 @@ final externalNodesProvider =
       ExternalNodesProjection.new,
     );
 
-/// Read-only projection of Go state; never starts or stops a node.
+/// Read-only projection of backend state; never starts or stops a node.
 class ExternalNodesProjection extends Notifier<ExternalNodes> {
   @override
   ExternalNodes build() => const ExternalNodes();
@@ -102,6 +104,7 @@ class ExternalNodesProjection extends Notifier<ExternalNodes> {
         final sleeping = nodeState == 'sleeping' && raw['awake'] == false;
         final degraded = nodeState == 'degraded';
         final selectionPending = raw['selectionPending'] == true;
+        final canReselect = raw['canReselect'] == true;
         final strategyVerified = raw['strategyVerified'] == true;
         final old = state.scope == scope ? state.nodes[name] : null;
         final sameEpoch =
@@ -116,6 +119,7 @@ class ExternalNodesProjection extends Notifier<ExternalNodes> {
                 old.state == nodeState &&
                 old.degraded == degraded &&
                 old.selectionPending == selectionPending &&
+                old.canReselect == canReselect &&
                 old.strategyVerified == strategyVerified
             ? old
             : ExternalNodeStatus(
@@ -128,6 +132,7 @@ class ExternalNodesProjection extends Notifier<ExternalNodes> {
                 starting: starting,
                 degraded: degraded,
                 selectionPending: selectionPending,
+                canReselect: canReselect,
                 strategyVerified: strategyVerified,
               );
       }

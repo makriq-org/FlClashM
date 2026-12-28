@@ -212,6 +212,14 @@ impl NodeRuntime {
         };
     }
 
+    pub(crate) fn can_reselect(&self) -> bool {
+        self.selection.is_some()
+            && self.awake
+            && !self.starting
+            && !self.selection_pending
+            && self.pending_strategy.is_none()
+    }
+
     pub fn to_snapshot(&self) -> NodeSnapshot {
         NodeSnapshot {
             node_id: self.spec.node_id.clone(),
@@ -225,6 +233,7 @@ impl NodeRuntime {
             awake: self.awake,
             strategy_verified: self.cache.verified,
             selection_pending: self.selection_pending,
+            can_reselect: self.can_reselect(),
         }
     }
 
@@ -246,7 +255,7 @@ impl NodeRuntime {
             strategy_partial: self.cache.partial,
             selection_pending: self.selection_pending,
             network_scope: self.scope.clone(),
-            can_reselect: self.selection.is_some() && self.awake,
+            can_reselect: self.can_reselect(),
             metadata: safe_node_metadata(&self.spec.metadata),
         }
     }

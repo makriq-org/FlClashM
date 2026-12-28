@@ -812,6 +812,7 @@ impl TransportSupervisor for ProcessTransportSupervisor {
                 awake,
                 strategy_verified: false,
                 selection_pending: false,
+                can_reselect: false,
             });
         }
         out

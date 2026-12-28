@@ -18,6 +18,8 @@ struct Processes {
     probes: AtomicUsize,
     alive: AtomicBool,
     reject_replacement: AtomicBool,
+    hold_replacement: AtomicBool,
+    replacement_started: AtomicBool,
 }
 
 #[async_trait]
@@ -38,6 +40,8 @@ impl TransportSupervisor for Processes {
     ) -> Result<(), SupervisorError> {
         if let Some(strategy) = strategy {
             assert!(matches!(strategy, "-s1" | "-s2"));
+            self.replacement_started
+                .store(strategy == "-s2", Ordering::SeqCst);
             if strategy == "-s2" && self.reject_replacement.load(Ordering::SeqCst) {
                 return Err(SupervisorError::StartFailed {
                     node_id: spec.node_id.clone(),
@@ -46,6 +50,10 @@ impl TransportSupervisor for Processes {
             }
         }
         self.start(spec).await
+    }
+    async fn ready(&self, _: &TransportSpec) -> bool {
+        !self.hold_replacement.load(Ordering::SeqCst)
+            || !self.replacement_started.load(Ordering::SeqCst)
     }
     async fn probe_strategy(
         &self,
@@ -223,21 +231,33 @@ async fn ui_warm_detach_restart_and_automatic_strategy_have_observable_effects()
     )
     .await
     .unwrap();
+    transports.hold_replacement.store(true, Ordering::SeqCst);
     h.submit_raw(command("connect")).await.unwrap();
     assert_eq!(
         h.await_operation("connect").await.unwrap().status,
         ReceiptStatus::Succeeded
     );
     wait_for(&h, |n| {
+        n.state == RuntimeState::Starting && n.selection_pending
+    })
+    .await;
+    assert!(!h.snapshot().nodes[0].can_reselect);
+    assert!(!h.inspect_node("light").unwrap().can_reselect);
+    assert!(h.reselect_node("light").await.is_err());
+    transports.hold_replacement.store(false, Ordering::SeqCst);
+    wait_for(&h, |n| {
         n.strategy_verified
             && n.state == RuntimeState::Running
             && transports.starts.load(Ordering::SeqCst) >= 3
     })
     .await;
+    assert!(h.snapshot().nodes[0].can_reselect);
+    assert!(h.inspect_node("light").unwrap().can_reselect);
     assert_eq!(h.inspect_node("light").unwrap().strategy, "-s2");
     let starts = transports.starts.load(Ordering::SeqCst);
     h.restart_node("light").await.unwrap();
     assert_eq!(transports.starts.load(Ordering::SeqCst), starts + 1);
+    wait_for(&h, |n| n.can_reselect).await;
     h.reselect_node("light").await.unwrap();
     wait_for(&h, |n| n.strategy_verified && !n.selection_pending).await;
     assert_eq!(transports.probes.load(Ordering::SeqCst), 4);

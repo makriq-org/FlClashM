@@ -157,7 +157,7 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
             : null,
       ),
     );
-    // Go restarts and reselects built-in nodes only while the VPN is running.
+    // Node commands require a running VPN.
     final vpnRunning = ref.watch(
       externalNodesProvider.select(
         (nodes) =>
@@ -207,8 +207,8 @@ class _NodeDetailSheetState extends ConsumerState<NodeDetailSheet> {
         : node?['strategyVerified'] == true;
     final strategyPartial = node?['strategyPartial'] == true;
     final networkScope = node?['networkScope'] as String? ?? '';
-    final canReselect =
-        node?['canReselect'] == true && (nodeStatus?.awake ?? true);
+    // A one-shot inspection can predate a strategy change or its completion.
+    final canReselect = nodeStatus?.canReselect == true;
     final alwaysOn = node?['alwaysOn'] == true;
     final metadata = node?['metadata'] is Map
         ? Map<String, dynamic>.from(node!['metadata'] as Map)

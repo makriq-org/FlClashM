@@ -8,6 +8,7 @@ import 'package:flclashx/product/backend/external_nodes.dart';
 import 'package:flclashx/providers/providers.dart';
 import 'package:flclashx/state.dart';
 import 'package:flclashx/views/proxies/card.dart';
+import 'package:flclashx/views/proxies/node_detail.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -39,6 +40,8 @@ void _project(
   ProviderContainer container, {
   String state = 'sleeping',
   bool awake = false,
+  bool canReselect = false,
+  bool selectionPending = false,
   String profile = 'p',
   String applied = 'p',
   int generation = 1,
@@ -61,6 +64,8 @@ void _project(
               'name': _node.name,
               'state': state,
               'awake': awake,
+              'canReselect': canReselect,
+              'selectionPending': selectionPending,
             },
           ],
         },
@@ -298,6 +303,36 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('open node sheet follows live strategy availability', (
+    tester,
+  ) async {
+    final c = _container(_Core());
+    globalState.container = c;
+    _project(c, state: 'running', awake: true, canReselect: true);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: c,
+        child: const TestApp(
+          locale: Locale('ru'),
+          includeNavigatorKey: false,
+          child: NodeDetailSheet(proxy: _node, testUrl: _url),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final action = find.byTooltip('Переподобрать стратегию');
+    expect(action, findsOneWidget);
+    _project(c, state: 'starting', awake: true, selectionPending: true);
+    await tester.pumpAndSettle();
+    expect(action, findsNothing);
+    _project(c, state: 'running', awake: true);
+    await tester.pumpAndSettle();
+    expect(action, findsNothing);
+    _project(c, state: 'running', awake: true, canReselect: true);
+    await tester.pumpAndSettle();
+    expect(action, findsOneWidget);
+  });
 
   testWidgets(
     'card displays built-in protocol name instead of Socks5 and live selecting state',

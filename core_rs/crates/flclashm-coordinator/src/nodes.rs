@@ -50,11 +50,7 @@ impl RuntimeCoordinatorHandle {
         let _guard = self.env.command_lock.lock().await;
         let mut st = self.env.lock();
         let node = active_node(&st, name)?;
-        if node.selection.is_none()
-            || node.pending_strategy.is_some()
-            || !node.awake
-            || !st.policy.network.available
-        {
+        if !node.can_reselect() || !st.policy.network.available {
             return Err(CoordinatorError::InvalidRequest(
                 "automatic selection unavailable".into(),
             ));
@@ -75,10 +71,7 @@ fn active_node<'a>(st: &'a SharedState, name: &str) -> Result<&'a NodeRuntime, C
     if st.closed {
         return Err(CoordinatorError::Closed);
     }
-    if st.active_op_id.is_some()
-        || !st.document.desired.running
-        || st.observed.state != RuntimeState::Running
-    {
+    if !st.node_commands_available() {
         return Err(CoordinatorError::InvalidRequest(
             "runtime is not running".into(),
         ));
@@ -252,7 +245,7 @@ pub(super) async fn reconcile(env: &Arc<RuntimeEnv>, running: bool) -> Option<Du
                 node.observed = RuntimeState::Sleeping;
             }
         }
-        if !actions.sleep.is_empty() || st.nodes.snapshots() != st.snapshot_tx.borrow().nodes {
+        if !actions.sleep.is_empty() || st.node_snapshots() != st.snapshot_tx.borrow().nodes {
             st.publish_snapshot();
         }
         actions

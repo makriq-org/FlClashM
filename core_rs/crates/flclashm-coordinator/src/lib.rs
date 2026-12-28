@@ -380,6 +380,23 @@ impl SharedState {
         Ok(())
     }
 
+    fn node_commands_available(&self) -> bool {
+        !self.closed
+            && self.active_op_id.is_none()
+            && self.document.desired.running
+            && self.observed.state == RuntimeState::Running
+    }
+
+    fn node_snapshots(&self) -> Vec<flclashm_api::NodeSnapshot> {
+        let mut nodes = self.nodes.snapshots();
+        if !self.node_commands_available() || !self.policy.network.available {
+            for node in &mut nodes {
+                node.can_reselect = false;
+            }
+        }
+        nodes
+    }
+
     fn build_snapshot(&self) -> RuntimeSnapshot {
         let (applied_generation, applied_running) = match &self.document.applied {
             Some(applied) => (applied.plan.generation, applied.running),
@@ -389,7 +406,7 @@ impl SharedState {
             instance_id: self.instance_id.clone(),
             api_version: API_VERSION,
             seq: self.event_seq,
-            nodes: self.nodes.snapshots(),
+            nodes: self.node_snapshots(),
             nodes_generation: applied_generation,
             generation: self.document.generation,
             applied_generation,
@@ -680,12 +697,10 @@ impl RuntimeCoordinatorHandle {
 
     /// Inspects read-only runtime diagnostics for a single built-in node by name.
     pub fn inspect_node(&self, name: &str) -> Option<NodeDetails> {
-        self.env
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .nodes
-            .inspect_by_name(name)
+        let st = self.env.lock();
+        let mut details = st.nodes.inspect_by_name(name)?;
+        details.can_reselect &= st.node_commands_available() && st.policy.network.available;
+        Some(details)
     }
 
     /// Gracefully shuts down the coordinator actor, stopping platform, engine, and transports.
