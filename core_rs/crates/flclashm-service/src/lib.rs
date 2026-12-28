@@ -1307,6 +1307,76 @@ mod tests {
     }
 
     #[test]
+    fn closing_during_background_refresh_preserves_reopened_services_journal() {
+        struct Http {
+            requests: std::sync::atomic::AtomicUsize,
+            entered: std::sync::mpsc::Sender<()>,
+            resume: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl HttpClient for Http {
+            fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
+                if self
+                    .requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 1
+                {
+                    self.entered.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+                Ok(crate::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"rules: ['MATCH,REJECT']".to_vec(),
+                })
+            }
+        }
+
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let options = |id: &str| {
+            ServiceOptions::new(
+                id,
+                Arc::new(MockPlatformHost::new("/tmp/service-reopen")),
+                Arc::new(DefaultProfileCompiler::default()),
+                store.clone(),
+            )
+        };
+        let mut opts = options("first");
+        opts.clock = Some(clock.clone());
+        opts.http_client = Some(Arc::new(Http {
+            requests: Default::default(),
+            entered,
+            resume: Mutex::new(paused),
+        }));
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let imported = service.handle_raw(br#"{"apiVersion":1,"operationId":"import","method":"profile.import.url","params":{"metadata":{"id":"test","url":"https://example.invalid/sub","autoUpdate":true,"autoUpdateDuration":3600000000}}}"#);
+        let receipt: ResponseEnvelope<Receipt> = serde_json::from_slice(&imported).unwrap();
+        assert_eq!(receipt.result.unwrap().status, ReceiptStatus::Succeeded);
+        clock.advance_seconds(86401);
+        let worker = service.clone();
+        let task = thread::spawn(move || worker.maintenance_tick());
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.close();
+
+        let next = BackendService::open_with_options(options("second")).unwrap();
+        let raw = next.handle_raw(br#"{"apiVersion":1,"operationId":"after-reopen","method":"settings.patch","params":{"patch":{"themeProps":{"themeMode":"dark"}}}}"#);
+        let receipt: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+        let committed = receipt.result.unwrap();
+        assert_eq!(committed.status, ReceiptStatus::Succeeded);
+        resume.send(()).unwrap();
+        task.join().unwrap();
+        next.close();
+        let reopened = BackendService::open_with_options(options("third")).unwrap();
+        assert_eq!(reopened.await_operation("after-reopen").unwrap(), committed);
+    }
+
+    #[test]
     fn await_operation_waits_for_completion_and_cancel_prevents_stale_import_commit() {
         struct BlockingHttp {
             started: (Mutex<bool>, std::sync::Condvar),

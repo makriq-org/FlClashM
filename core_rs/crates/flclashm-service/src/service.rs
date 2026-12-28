@@ -841,7 +841,7 @@ impl BackendService {
             at,
             |key, expire| {
                 let guard = lock_unpoisoned(&self.state);
-                guard.journal.subscription_notices.get(key).copied() == Some(expire)
+                guard.closed || guard.journal.subscription_notices.get(key).copied() == Some(expire)
             },
             |key, expire, profile_count, profile_ids| {
                 let mut guard = lock_unpoisoned(&self.state);
@@ -1745,6 +1745,11 @@ impl BackendService {
         {
             let mut guard = lock_unpoisoned(&self.state);
             guard.active_ops.remove(&op_id);
+            // A blocking request can finish after close and a subsequent open.
+            // Only the new service may finalize its inherited pending receipts.
+            if guard.closed {
+                return rejected(op_id, ErrorCode::Closed, "backend closed");
+            }
             if let Some(existing) = guard.app_receipts.get(&op_id)
                 && existing.status == ReceiptStatus::Cancelled
             {
@@ -3877,6 +3882,9 @@ impl BackendService {
     }
 
     fn persist_journal_locked(&self, guard: &mut ServiceState) -> Result<(), StorageError> {
+        if guard.closed {
+            return Err(StorageError::Backend("backend closed".to_owned()));
+        }
         guard.journal.receipts = guard
             .app_receipt_order
             .iter()
