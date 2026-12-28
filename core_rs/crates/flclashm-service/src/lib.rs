@@ -1306,35 +1306,96 @@ mod tests {
         assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    struct PausedRefresh {
+        pause_at: usize,
+        requests: std::sync::atomic::AtomicUsize,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl HttpClient for PausedRefresh {
+        fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
+            if self
+                .requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == self.pause_at
+            {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            Ok(crate::HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: b"rules: ['MATCH,REJECT']".to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn maintenance_skips_a_subscription_disabled_while_another_is_downloading() {
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let mut opts = ServiceOptions::new(
+            "schedule",
+            Arc::new(MockPlatformHost::new("/tmp/service-schedule")),
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::new(InMemoryStore::new()),
+        );
+        let http = Arc::new(PausedRefresh {
+            pause_at: 0,
+            requests: Default::default(),
+            entered,
+            resume: Mutex::new(paused),
+        });
+        opts.http_client = Some(http.clone());
+        opts.clock = Some(clock.clone());
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let put = |op: &str, params: Value| {
+            let raw = service.handle_raw(
+                &serde_json::to_vec(&json!({
+                    "apiVersion":1, "operationId":op, "method":"profile.put", "params":params
+                }))
+                .unwrap(),
+            );
+            let receipt = serde_json::from_slice::<ResponseEnvelope<Receipt>>(&raw)
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Succeeded, "{receipt:?}");
+            receipt.revision.unwrap()
+        };
+        let create = |id: &str| {
+            put(
+                id,
+                json!({
+                    "metadata":{"id":id, "url":format!("https://example.invalid/{id}"),"autoUpdate":true},
+                    "source":"rules: ['MATCH,DIRECT']"
+                }),
+            )
+        };
+        create("first");
+        let revision = create("second");
+        clock.advance_seconds(86401);
+        let worker = service.clone();
+        let task = thread::spawn(move || worker.maintenance_tick());
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        put(
+            "disable",
+            json!({
+                "metadata":{"id":"second","autoUpdate":false}, "expectedRevision":revision
+            }),
+        );
+        resume.send(()).unwrap();
+        task.join().unwrap();
+        assert_eq!(http.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn closing_during_background_refresh_preserves_reopened_services_journal() {
-        struct Http {
-            requests: std::sync::atomic::AtomicUsize,
-            entered: std::sync::mpsc::Sender<()>,
-            resume: Mutex<std::sync::mpsc::Receiver<()>>,
-        }
-        impl HttpClient for Http {
-            fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
-                if self
-                    .requests
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    == 1
-                {
-                    self.entered.send(()).unwrap();
-                    self.resume
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap();
-                }
-                Ok(crate::HttpResponse {
-                    status: 200,
-                    headers: BTreeMap::new(),
-                    body: b"rules: ['MATCH,REJECT']".to_vec(),
-                })
-            }
-        }
-
         let (entered, waiting) = std::sync::mpsc::channel();
         let (resume, paused) = std::sync::mpsc::channel();
         let store = Arc::new(InMemoryStore::new());
@@ -1349,7 +1410,8 @@ mod tests {
         };
         let mut opts = options("first");
         opts.clock = Some(clock.clone());
-        opts.http_client = Some(Arc::new(Http {
+        opts.http_client = Some(Arc::new(PausedRefresh {
+            pause_at: 1,
             requests: Default::default(),
             entered,
             resume: Mutex::new(paused),

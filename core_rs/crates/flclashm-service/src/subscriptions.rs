@@ -429,6 +429,13 @@ impl Subscriptions {
 
     /// Returns IDs of auto-update-enabled URL profiles whose interval has elapsed at `now`.
     pub fn due(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.due_revisions(now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub(crate) fn due_revisions(&self, now: DateTime<Utc>) -> Vec<(String, u64)> {
         let state = self.repository.snapshot();
         let mut ids = Vec::new();
         for profile in state.profiles {
@@ -468,7 +475,7 @@ impl Subscriptions {
                 }
             }
             if let Some(id) = profile.metadata.get("id").and_then(Value::as_str) {
-                ids.push(id.to_owned());
+                ids.push((id.to_owned(), profile.revision));
             }
         }
         ids

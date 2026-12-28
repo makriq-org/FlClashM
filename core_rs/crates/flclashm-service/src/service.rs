@@ -864,7 +864,7 @@ impl BackendService {
         }
         let now = self.clock.now();
         let _ = self.check_notices(now);
-        for id in self.subscriptions.due(now) {
+        for (id, revision) in self.subscriptions.due_revisions(now) {
             if lock_unpoisoned(&self.state).closed {
                 break;
             }
@@ -872,6 +872,7 @@ impl BackendService {
                 new_id("refresh"),
                 ApplicationCommandMethod::SubscriptionRefresh,
                 Some(json!({"profileId": id, "deviceHeaders": true})),
+                Some(revision),
             );
         }
     }
@@ -1031,7 +1032,7 @@ impl BackendService {
                 self.dispatch_runtime_command(op_id, cmd, request.params)
             }
             ApiMethod::ApplicationCommand(cmd) => {
-                self.dispatch_application_command(op_id, cmd, request.params)
+                self.dispatch_application_command(op_id, cmd, request.params, None)
             }
         }
     }
@@ -1551,6 +1552,7 @@ impl BackendService {
         op_id: String,
         command: ApplicationCommandMethod,
         params: Option<Value>,
+        scheduled_revision: Option<u64>,
     ) -> ResponseEnvelope<Value> {
         // Capture `reset_generation` BEFORE checking `resetting` so a concurrent
         // `data.reset` that completes before we acquire `self.state` below is always
@@ -1714,6 +1716,7 @@ impl BackendService {
             &op_id,
             &cancel_flag,
             start_reset_gen,
+            scheduled_revision,
         );
         let mut final_receipt = match outcome {
             Ok(mut r) => {
@@ -1799,6 +1802,7 @@ impl BackendService {
         op_id: &str,
         cancel_flag: &Arc<AtomicBool>,
         start_reset_gen: u64,
+        scheduled_revision: Option<u64>,
     ) -> Result<Receipt, CommandFailure> {
         let mut result = Receipt::accepted(op_id, command.as_str());
         let mut should_apply = false;
@@ -2117,6 +2121,7 @@ impl BackendService {
                     op_id,
                     cancel_flag,
                     start_reset_gen,
+                    None,
                 );
             }
             ApplicationCommandMethod::ProfileImportUrl => {
@@ -2212,7 +2217,19 @@ impl BackendService {
                 let record = self.subscriptions.update_with_commit(
                     &p.profile_id,
                     send_headers,
-                    check_alive,
+                    || {
+                        check_alive()?;
+                        // Other downloads in this pass may have taken minutes. An edit
+                        // (including opt-out or a new URL) invalidates the scheduled fetch.
+                        if let Some(expected) = scheduled_revision
+                            && self.profiles.metadata(&p.profile_id)?.revision != expected
+                        {
+                            return Err(crate::subscriptions::SubscriptionError::conflict(
+                                "subscription changed since scheduling",
+                            ));
+                        }
+                        Ok(())
+                    },
                     |meta, src, expected_rev| {
                         let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
                         self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
