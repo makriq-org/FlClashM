@@ -2263,19 +2263,8 @@ impl BackendService {
                 let record = self.subscriptions.update_with_commit(
                     &p.profile_id,
                     send_headers,
-                    || {
-                        check_alive()?;
-                        // Other downloads in this pass may have taken minutes. An edit
-                        // (including opt-out or a new URL) invalidates the scheduled fetch.
-                        if let Some(expected) = scheduled_revision
-                            && self.profiles.metadata(&p.profile_id)?.revision != expected
-                        {
-                            return Err(crate::subscriptions::SubscriptionError::conflict(
-                                "subscription changed since scheduling",
-                            ));
-                        }
-                        Ok(())
-                    },
+                    scheduled_revision,
+                    check_alive,
                     |meta, src, expected_rev| {
                         let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
                         self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;

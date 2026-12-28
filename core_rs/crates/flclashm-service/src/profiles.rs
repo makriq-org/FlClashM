@@ -4,7 +4,8 @@
 //! Direct port of Go `core/backend/profiles/{repository,compatibility,authoring}.go`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use flclashm_api::{CatalogProfile, STORAGE_VERSION};
 use serde_json::{Map, Value, json};
@@ -54,7 +55,14 @@ pub struct ProfileRepository {
     state: Mutex<RepoState>,
 }
 
+struct DownloadWatch {
+    id: String,
+    revision: u64,
+    cancelled: Weak<AtomicBool>,
+}
+
 struct RepoState {
+    downloads: Vec<DownloadWatch>,
     doc: CatalogDocument,
     validated: BTreeMap<String, String>,
 }
@@ -70,6 +78,7 @@ impl ProfileRepository {
             store,
             validator,
             state: Mutex::new(RepoState {
+                downloads: Vec::new(),
                 doc,
                 validated: BTreeMap::new(),
             }),
@@ -93,6 +102,35 @@ impl ProfileRepository {
             project_legacy_profile_type(profile);
         }
         doc
+    }
+
+    /// Register under the catalog lock so an edit cannot fall between the
+    /// scheduler's revision check and cancellation becoming visible to HTTP.
+    pub(crate) fn watch_download(
+        &self,
+        id: &str,
+        expected: u64,
+    ) -> Result<Arc<AtomicBool>, StorageError> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let actual = guard
+            .doc
+            .profiles
+            .iter()
+            .find(|p| p.metadata.get("id").and_then(Value::as_str) == Some(id))
+            .map_or(0, |p| p.revision);
+        if actual != expected {
+            return Err(StorageError::Conflict { expected, actual });
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        guard
+            .downloads
+            .retain(|watch| watch.cancelled.strong_count() > 0);
+        guard.downloads.push(DownloadWatch {
+            id: id.to_owned(),
+            revision: expected,
+            cancelled: Arc::downgrade(&cancelled),
+        });
+        Ok(cancelled)
     }
 
     /// Returns metadata for `id` without reading its source file.
@@ -1005,6 +1043,22 @@ impl ProfileRepository {
         let digests_changed = !same_profile_digests(&guard.doc.profiles, &next.profiles);
         self.store
             .commit_catalog(&next, expected_base, new_sources, digests_changed)?;
+        let consent_changed =
+            guard.doc.settings.get("sendDeviceHeaders") != next.settings.get("sendDeviceHeaders");
+        guard.downloads.retain(|watch| {
+            let Some(cancelled) = watch.cancelled.upgrade() else {
+                return false;
+            };
+            let current = !consent_changed
+                && next.profiles.iter().any(|p| {
+                    p.revision == watch.revision
+                        && p.metadata.get("id").and_then(Value::as_str) == Some(watch.id.as_str())
+                });
+            if !current {
+                cancelled.store(true, Ordering::SeqCst);
+            }
+            current
+        });
         guard.doc = next;
         Ok(())
     }

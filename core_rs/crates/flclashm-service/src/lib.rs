@@ -1361,16 +1361,55 @@ mod tests {
         assert_eq!(subs.due(clock.now()), ["test"]);
     }
 
+    #[test]
+    fn download_cancellation_tracks_consent_but_ignores_unrelated_settings() {
+        use std::sync::atomic::Ordering;
+        let repo =
+            crate::ProfileRepository::open(Arc::new(InMemoryStore::new()), Arc::new(|_| Ok(())))
+                .unwrap();
+        let profile = repo
+            .put(
+                json!({"id":"p","url":"https://example.invalid/sub"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                "rules: ['MATCH,DIRECT']",
+                0,
+            )
+            .unwrap();
+        let cancel = repo.watch_download("p", profile.revision).unwrap();
+        let patch = |settings: Value| {
+            repo.update_settings(settings.as_object().unwrap(), repo.revision())
+                .unwrap();
+        };
+        patch(json!({"themeProps":{"themeMode":"dark"}}));
+        assert!(!cancel.load(Ordering::SeqCst));
+        patch(json!({"sendDeviceHeaders":false}));
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
     struct PausedRefresh {
         pause_at: usize,
+        attempts: std::sync::atomic::AtomicUsize,
         requests: std::sync::atomic::AtomicUsize,
         entered: std::sync::mpsc::Sender<()>,
         resume: Mutex<std::sync::mpsc::Receiver<()>>,
     }
     impl HttpClient for PausedRefresh {
-        fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
+        fn get(
+            &self,
+            request: &crate::HttpRequest,
+        ) -> Result<crate::HttpResponse, crate::HttpError> {
+            self.get_cancellable(request, None)
+        }
+
+        fn get_cancellable(
+            &self,
+            _: &crate::HttpRequest,
+            cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ) -> Result<crate::HttpResponse, crate::HttpError> {
             if self
-                .requests
+                .attempts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 == self.pause_at
             {
@@ -1381,6 +1420,11 @@ mod tests {
                     .recv_timeout(Duration::from_secs(10))
                     .unwrap();
             }
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+                return Err(crate::HttpError::Cancelled);
+            }
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::HttpResponse {
                 status: 200,
                 headers: BTreeMap::new(),
@@ -1390,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_skips_a_subscription_disabled_while_another_is_downloading() {
+    fn maintenance_cancels_disabled_subscriptions_in_transport_and_queue() {
         let (entered, waiting) = std::sync::mpsc::channel();
         let (resume, paused) = std::sync::mpsc::channel();
         let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
@@ -1402,6 +1446,7 @@ mod tests {
         );
         let http = Arc::new(PausedRefresh {
             pause_at: 0,
+            attempts: Default::default(),
             requests: Default::default(),
             entered,
             resume: Mutex::new(paused),
@@ -1432,21 +1477,24 @@ mod tests {
                 }),
             )
         };
-        create("first");
-        let revision = create("second");
+        let first = create("first");
+        let second = create("second");
         clock.advance_seconds(86401);
         let worker = service.clone();
         let task = thread::spawn(move || worker.maintenance_tick());
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        put(
-            "disable",
-            json!({
-                "metadata":{"id":"second","autoUpdate":false}, "expectedRevision":revision
-            }),
-        );
+        for (id, revision) in [("first", first), ("second", second)] {
+            put(
+                &format!("disable-{id}"),
+                json!({
+                    "metadata":{"id":id,"autoUpdate":false}, "expectedRevision":revision
+                }),
+            );
+        }
         resume.send(()).unwrap();
         task.join().unwrap();
-        assert_eq!(http.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(http.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(http.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1467,6 +1515,7 @@ mod tests {
         opts.clock = Some(clock.clone());
         opts.http_client = Some(Arc::new(PausedRefresh {
             pause_at: 1,
+            attempts: Default::default(),
             requests: Default::default(),
             entered,
             resume: Mutex::new(paused),

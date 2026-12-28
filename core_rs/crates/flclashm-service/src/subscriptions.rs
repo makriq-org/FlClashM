@@ -131,6 +131,7 @@ impl Subscriptions {
         &self,
         id: &str,
         send_device_headers: bool,
+        scheduled_revision: Option<u64>,
         before_fetch: F,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -138,7 +139,14 @@ impl Subscriptions {
         F: Fn() -> Result<(), SubscriptionError>,
         C: FnOnce(Map<String, Value>, &str, u64) -> Result<ProfileRecord, SubscriptionError>,
     {
-        self.run_update(id, None, send_device_headers, Some(&before_fetch), commit)
+        self.run_update(
+            id,
+            None,
+            send_device_headers,
+            scheduled_revision,
+            Some(&before_fetch),
+            commit,
+        )
     }
 
     /// Refreshes an existing subscription profile by ID.
@@ -147,9 +155,14 @@ impl Subscriptions {
         id: &str,
         send_device_headers: bool,
     ) -> Result<ProfileRecord, SubscriptionError> {
-        self.run_update(id, None, send_device_headers, None, |meta, src, rev| {
-            self.repository.put(meta, src, rev).map_err(Into::into)
-        })
+        self.run_update(
+            id,
+            None,
+            send_device_headers,
+            None,
+            None,
+            |meta, src, rev| self.repository.put(meta, src, rev).map_err(Into::into),
+        )
     }
 
     /// Imports a new subscription profile from `metadata` (must include `"url"`).
@@ -163,6 +176,7 @@ impl Subscriptions {
             &id,
             Some(metadata),
             send_device_headers,
+            None,
             None,
             |meta, src, rev| self.repository.put(meta, src, rev).map_err(Into::into),
         )
@@ -186,6 +200,7 @@ impl Subscriptions {
             &id,
             Some(metadata),
             send_device_headers,
+            None,
             Some(&before_fetch),
             commit,
         )
@@ -196,6 +211,7 @@ impl Subscriptions {
         id: &str,
         new_metadata: Option<Map<String, Value>>,
         send_device_headers: bool,
+        scheduled_revision: Option<u64>,
         before_fetch: Option<&dyn Fn() -> Result<(), SubscriptionError>>,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -215,6 +231,9 @@ impl Subscriptions {
             id: id.to_owned(),
         };
 
+        let cancel = scheduled_revision
+            .map(|revision| self.repository.watch_download(id, revision))
+            .transpose()?;
         let profile = match new_metadata {
             Some(meta) => match self.repository.metadata(id) {
                 Ok(_) => return Err(SubscriptionError::conflict("profile already exists")),
@@ -277,10 +296,6 @@ impl Subscriptions {
             }
         }
 
-        if let Some(check) = before_fetch {
-            check()?;
-        }
-
         let age_secret = profile
             .metadata
             .get("ageSecretKey")
@@ -290,15 +305,18 @@ impl Subscriptions {
             verify_age_secret_key(secret).map_err(SubscriptionError::failed)?;
         }
 
-        let request_url = parsed.to_string();
+        let request = HttpRequest {
+            url: parsed.to_string(),
+            headers: req_headers,
+            timeout: Duration::from_secs(120),
+            max_body_bytes: MAX_PROFILE_BYTES,
+        };
+        if let Some(check) = before_fetch {
+            check()?;
+        }
         let response = self
             .client
-            .get(&HttpRequest {
-                url: request_url,
-                headers: req_headers,
-                timeout: Duration::from_secs(120),
-                max_body_bytes: MAX_PROFILE_BYTES,
-            })
+            .get_cancellable(&request, cancel)
             .map_err(|err| match err {
                 HttpError::BodyTooLarge => {
                     SubscriptionError::failed("subscription exceeds size limit")
