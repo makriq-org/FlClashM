@@ -100,6 +100,20 @@ pub fn strategy_retry_backoff(failures: u32, base: Duration) -> Duration {
     delay.min(CAP)
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AutoStrategy {
+    mode: String,
+    fallback_args: String,
+    pub strategies: Vec<String>,
+    pub strategy_test: StrategyTest,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct StrategyTest {
+    pub urls: Vec<String>,
+}
+
 /// Live coordinator tracking entry for one compiled external transport node.
 #[derive(Clone, Debug)]
 pub struct NodeRuntime {
@@ -107,15 +121,18 @@ pub struct NodeRuntime {
     pub awake: bool,
     pub observed: RuntimeState,
     pub starting: bool,
+    pub ready_deadline_ms: i64,
     pub wake_failures: u32,
     pub restart_failures: u32,
     pub retry_until_ms: Option<i64>,
     pub idle_since_ms: Option<i64>,
     pub pending_explicit: bool,
     pub pending_probes: Vec<GroupProbe>,
+    pub(crate) health_check: Option<tokio::sync::watch::Receiver<bool>>,
     pub pending_pins: BTreeMap<String, String>,
     pub strategy: String,
-    pub auto_strategy: bool,
+    pub(crate) selection: Option<AutoStrategy>,
+    previous_networks: Vec<(String, StrategyCache)>,
     pub cache: StrategyCache,
     pub scope: String,
     pub selection_pending: bool,
@@ -124,28 +141,72 @@ pub struct NodeRuntime {
 impl NodeRuntime {
     pub fn from_spec(spec: TransportSpec) -> Self {
         let demand_managed = is_demand_managed(&spec);
-        let auto_strategy = spec.kind == TransportKind::Byedpi
-            && spec.files.values().any(|body| {
-                body.contains("\"mode\":\"auto\"") || body.contains("\"mode\": \"auto\"")
+        let selection = (spec.kind == TransportKind::Byedpi)
+            .then(|| {
+                spec.files
+                    .values()
+                    .find_map(|body| serde_json::from_str::<AutoStrategy>(body).ok())
+            })
+            .flatten()
+            .filter(|s| {
+                s.mode == "auto" && !s.strategies.is_empty() && !s.strategy_test.urls.is_empty()
             });
         Self {
             spec,
             awake: !demand_managed,
-            observed: RuntimeState::Stopped,
+            observed: if demand_managed {
+                RuntimeState::Sleeping
+            } else {
+                RuntimeState::Stopped
+            },
             starting: false,
+            ready_deadline_ms: 0,
             wake_failures: 0,
             restart_failures: 0,
             retry_until_ms: None,
             idle_since_ms: None,
             pending_explicit: false,
             pending_probes: Vec::new(),
+            health_check: None,
             pending_pins: BTreeMap::new(),
-            strategy: String::new(),
-            auto_strategy,
+            strategy: selection
+                .as_ref()
+                .map(|s| s.fallback_args.clone())
+                .unwrap_or_default(),
+            selection,
+            previous_networks: Vec::new(),
             cache: StrategyCache::default(),
             scope: String::new(),
             selection_pending: false,
         }
+    }
+
+    /// Keep the last successful candidate per physical network for this plan.
+    /// On return, retry it first before changing the serving process.
+    pub(crate) fn select_network(&mut self, scope: String, now_ms: i64) {
+        if scope == self.scope {
+            return;
+        }
+        let cached = self
+            .previous_networks
+            .iter()
+            .position(|(key, _)| *key == scope)
+            .map(|idx| self.previous_networks.remove(idx).1)
+            .filter(|c| now_ms.saturating_sub(c.checked_at_ms) < 7 * 86_400_000);
+        if !self.scope.is_empty() && self.cache.verified {
+            self.previous_networks.push((
+                std::mem::take(&mut self.scope),
+                std::mem::take(&mut self.cache),
+            ));
+            if self.previous_networks.len() > 15 {
+                self.previous_networks.remove(0);
+            }
+        }
+        self.scope = scope;
+        self.cache = StrategyCache {
+            next_index: cached.map_or(0, |c| c.next_index),
+            ..Default::default()
+        };
     }
 
     pub fn to_snapshot(&self) -> NodeSnapshot {
@@ -153,7 +214,11 @@ impl NodeRuntime {
             node_id: self.spec.node_id.clone(),
             name: self.spec.name.clone(),
             kind: Some(self.spec.kind.as_str().to_owned()),
-            state: self.observed,
+            state: if self.starting {
+                RuntimeState::Starting
+            } else {
+                self.observed
+            },
             awake: self.awake,
             strategy_verified: self.cache.verified,
             selection_pending: self.selection_pending,
@@ -166,7 +231,11 @@ impl NodeRuntime {
             name: self.spec.name.clone(),
             kind: self.spec.kind.as_str().to_owned(),
             display_type: self.spec.kind.display_name().to_owned(),
-            state: self.observed,
+            state: if self.starting {
+                RuntimeState::Starting
+            } else {
+                self.observed
+            },
             awake: self.awake,
             always_on: self.spec.always_on,
             strategy: self.strategy.clone(),
@@ -174,7 +243,7 @@ impl NodeRuntime {
             strategy_partial: self.cache.partial,
             selection_pending: self.selection_pending,
             network_scope: self.scope.clone(),
-            can_reselect: self.auto_strategy && self.awake,
+            can_reselect: self.selection.is_some() && self.awake,
             metadata: safe_node_metadata(&self.spec.metadata),
         }
     }
@@ -190,7 +259,7 @@ pub struct ReconcilePlan {
 /// Pure node reconciler tracking all compiled nodes for the active plan.
 #[derive(Clone, Debug, Default)]
 pub struct NodePolicyTable {
-    nodes: BTreeMap<String, NodeRuntime>,
+    pub(crate) nodes: BTreeMap<String, NodeRuntime>,
     order: Vec<String>,
     selected: BTreeMap<String, String>,
 }
@@ -231,7 +300,10 @@ impl NodePolicyTable {
             node.awake = false;
             node.starting = false;
             node.observed = RuntimeState::Stopped;
+            node.selection_pending = false;
+            node.retry_until_ms = None;
             node.idle_since_ms = None;
+            node.health_check = None;
             node.pending_probes.clear();
             node.pending_pins.clear();
             node.pending_explicit = false;
@@ -243,11 +315,13 @@ impl NodePolicyTable {
         if let Some(node) = self.nodes.get_mut(node_id) {
             node.awake = false;
             node.starting = false;
-            node.observed = RuntimeState::Stopped;
+            node.observed = RuntimeState::Degraded;
+            node.selection_pending = false;
             node.wake_failures = node.wake_failures.saturating_add(1);
             let backoff_ms =
                 i64::try_from(wake_backoff(node.wake_failures).as_millis()).unwrap_or(i64::MAX);
             node.retry_until_ms = Some(now_ms.saturating_add(backoff_ms));
+            node.health_check = None;
             node.pending_probes.clear();
             node.pending_pins.clear();
             node.pending_explicit = false;
@@ -260,6 +334,10 @@ impl NodePolicyTable {
             node.awake = true;
             node.starting = false;
             node.observed = RuntimeState::Running;
+            node.health_check = None;
+            node.pending_probes.clear();
+            node.pending_pins.clear();
+            node.pending_explicit = false;
             node.wake_failures = 0;
             node.restart_failures = 0;
             node.retry_until_ms = None;
@@ -351,7 +429,8 @@ impl NodePolicyTable {
                 if node.starting {
                     node.awake = false;
                     node.starting = false;
-                    node.observed = RuntimeState::Stopped;
+                    node.health_check = None;
+                    node.observed = RuntimeState::Sleeping;
                     plan.sleep.push(id.clone());
                     continue;
                 }
@@ -367,7 +446,7 @@ impl NodePolicyTable {
                     Some(since) if now_ms.saturating_sub(since) >= idle_timeout_ms => {
                         node.awake = false;
                         node.starting = false;
-                        node.observed = RuntimeState::Stopped;
+                        node.observed = RuntimeState::Sleeping;
                         node.idle_since_ms = None;
                         plan.sleep.push(id.clone());
                     }
