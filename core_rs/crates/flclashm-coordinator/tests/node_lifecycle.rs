@@ -85,17 +85,61 @@ async fn wait_for(handle: &RuntimeCoordinatorHandle, ready: impl Fn(&NodeSnapsho
     .unwrap();
 }
 
-#[tokio::test]
-async fn ui_warm_detach_restart_and_automatic_strategy_have_observable_effects() {
-    let transports = Arc::new(Processes::default());
-    let h = RuntimeCoordinator::spawn(CoordinatorDeps {
+fn coordinator(
+    engine: Arc<MockEngineAdapter>,
+    transports: &Arc<Processes>,
+) -> RuntimeCoordinatorHandle {
+    RuntimeCoordinator::spawn(CoordinatorDeps {
         instance_id: "node-cycle".into(),
         host: Arc::new(MockPlatformHost::new("/tmp/node-cycle")),
         compiler: Arc::new(DefaultProfileCompiler::default().with_service_key([7; 32])),
-        engine: Arc::new(MockEngineAdapter::new()),
+        engine,
         transports: transports.clone(),
         channel_capacity: 8,
-    });
+    })
+}
+
+#[tokio::test]
+async fn no_ingress_keeps_light_nodes_available_until_ui_detaches() {
+    let transports = Arc::new(Processes::default());
+    let engine = Arc::new(MockEngineAdapter::new());
+    let h = coordinator(engine.clone(), &transports);
+    h.set_ui_session(true, 1).await.unwrap();
+    for method in ["connect", "apply"] {
+        let mut input = CompileInput::default();
+        if method == "apply" {
+            engine.set_no_ingress(true);
+            input.profile = Some(RawProfile {
+                id: "light".into(),
+                text: "proxies: [{name: light, type: byedpi, strategy: '-s1'}]\nrules: ['MATCH,light']\n".into(),
+                ..Default::default()
+            });
+        }
+        h.submit_raw(RawRuntimeCommand {
+            api_version: API_VERSION,
+            operation_id: method.into(),
+            method: method.into(),
+            input_raw: Some(serde_json::to_string(&input).unwrap()),
+            expected_generation: None,
+        })
+        .await
+        .unwrap();
+        let receipt = h.await_operation(method).await.unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Succeeded, "{receipt:?}");
+    }
+    assert!(!h.snapshot().desired_running);
+    assert!(!engine.is_running());
+    wait_for(&h, |n| n.state == RuntimeState::Running).await;
+    assert!(transports.alive.load(Ordering::SeqCst));
+    h.set_ui_session(false, 2).await.unwrap();
+    assert!(!transports.alive.load(Ordering::SeqCst));
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ui_warm_detach_restart_and_automatic_strategy_have_observable_effects() {
+    let transports = Arc::new(Processes::default());
+    let h = coordinator(Arc::new(MockEngineAdapter::new()), &transports);
     let profile = CompileInput {
         profile: Some(RawProfile {
             id: "test".into(),

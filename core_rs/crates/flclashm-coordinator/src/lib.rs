@@ -1816,6 +1816,11 @@ async fn install_plan(
             {
                 cleanup_runtime(env).await?;
                 observe_runtime(env, false).await?;
+                // Stop leaves the applied configuration in the engine. As for
+                // warm, the attached UI can now prepare its light transports.
+                if let Some(plan) = plan {
+                    env.lock().resident_digest = Some(plan.digest().to_owned());
+                }
                 return Ok(false);
             }
             result => result.map_err(map_engine_error)?,

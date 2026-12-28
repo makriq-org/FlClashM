@@ -351,6 +351,7 @@ pub mod test_support {
         dns: Vec<String>,
         closed_calls: usize,
         fail_next_apply: Option<String>,
+        no_ingress: bool,
     }
 
     /// Deterministic mock [`EngineAdapter`] for unit tests.
@@ -369,6 +370,13 @@ pub mod test_support {
                 .lock()
                 .expect("mock engine lock poisoned")
                 .fail_next_apply = message;
+        }
+
+        pub fn set_no_ingress(&self, no_ingress: bool) {
+            self.state
+                .lock()
+                .expect("mock engine lock poisoned")
+                .no_ingress = no_ingress;
         }
 
         pub fn is_running(&self) -> bool {
@@ -390,6 +398,19 @@ pub mod test_support {
 
     #[async_trait]
     impl EngineAdapter for MockEngineAdapter {
+        async fn check_ingress(&self) -> Result<(), EngineError> {
+            if self
+                .state
+                .lock()
+                .expect("mock engine lock poisoned")
+                .no_ingress
+            {
+                Err(EngineError::NoIngress)
+            } else {
+                Ok(())
+            }
+        }
+
         async fn apply_config(&self, config: &EngineConfig) -> Result<(), EngineError> {
             let mut state = self.state.lock().expect("mock engine lock poisoned");
             if let Some(msg) = state.fail_next_apply.take() {
