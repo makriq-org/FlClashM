@@ -349,6 +349,9 @@ struct SharedState {
     event_seq: u64,
     document: CoordinatorDocument,
     resident_digest: Option<String>,
+    // Unknown can mean either a cold start or a failed cleanup of a live plan.
+    // Only this coordinator's observations can establish a prior connection.
+    has_observed_running: bool,
     observed: RuntimeObservation,
     started_at: Option<i64>,
     suspended: bool,
@@ -851,6 +854,7 @@ impl RuntimeCoordinator {
                 event_seq: doc.sequence,
                 document: doc,
                 resident_digest: None,
+                has_observed_running: false,
                 observed: RuntimeObservation {
                     state: initial_observed_state,
                     message: None,
@@ -1990,6 +1994,7 @@ async fn observe_runtime(
         message: None,
         reason: None,
     };
+    st.has_observed_running |= expected_running;
     if expected_running && st.started_at.is_none() {
         st.started_at = Some(now_ms.max(1));
     }
@@ -2011,9 +2016,8 @@ async fn preparation_failed(
         && previous.applied.as_ref().is_some_and(|applied| {
             let st = env.lock();
             let network = &st.policy.network;
-            // Unknown on cold start: no live plan has been displaced here.
             applied.running
-                && st.observed.state != RuntimeState::Unknown
+                && st.has_observed_running
                 && !st.suspended
                 && st.document.desired.running
                 && (st.resident_digest.as_deref() != Some(applied.plan.digest.as_str())
@@ -2841,6 +2845,7 @@ mod tests {
         entered: Arc<Notify>,
         release: Arc<Notify>,
         running: std::sync::atomic::AtomicBool,
+        stop_failures: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
@@ -2866,8 +2871,19 @@ mod tests {
         }
 
         async fn stop(&self) -> Result<(), EngineError> {
-            self.running
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            use std::sync::atomic::Ordering::SeqCst;
+            self.running.store(false, SeqCst);
+            if let Ok(remaining) = self
+                .stop_failures
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            {
+                if remaining == 2 {
+                    // Let the next command supersede this install during cleanup.
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                return Err(EngineError::StopFailed("injected cleanup failure".into()));
+            }
             Ok(())
         }
 
@@ -2948,16 +2964,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_profile_on_cold_start_does_not_launch_persisted_plan() {
+        let store = Arc::new(super::InMemoryCoordinatorStore::new());
+        let open = |engine: Arc<MockEngineAdapter>| {
+            RuntimeCoordinator::open(super::CoordinatorConfig {
+                instance_id: None,
+                host: Arc::new(MockPlatformHost::new("/tmp/coord-cold-invalid")),
+                store: store.clone(),
+                compiler: Arc::new(super::SyncCompilerAdapter {
+                    gate: Default::default(),
+                    inner: Arc::new(DefaultProfileCompiler::default()),
+                }),
+                engine,
+                transports: Arc::new(NoopTransportSupervisor),
+                platform: Arc::new(super::NoopPlatformLifecycle::default()),
+                effects: Arc::new(super::NoopPlatformEffects),
+                clock: Arc::new(super::SystemClock),
+                channel_capacity: 16,
+            })
+            .unwrap()
+        };
+        let first = open(Arc::new(MockEngineAdapter::new()));
+        first
+            .submit(RuntimeCommand {
+                operation_id: "start".into(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            first.await_operation("start").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        first.shutdown().await.unwrap();
+
+        let engine = Arc::new(MockEngineAdapter::new());
+        let reopened = open(engine.clone());
+        let snapshot = reopened.snapshot();
+        assert!(snapshot.desired_running && snapshot.applied_running);
+        assert_eq!(snapshot.observed.state, RuntimeState::Unknown);
+        reopened
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: "invalid".into(),
+                method: "apply".into(),
+                input_raw: Some(r#"{"version":1,"profile":{"id":"b","text":"rules: ["}}"#.into()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .await_operation("invalid")
+                .await
+                .unwrap()
+                .error_code,
+            Some(ErrorCode::ProfileInvalid)
+        );
+        assert_eq!(engine.applied_generation(), None);
+        assert!(!engine.is_running());
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn invalid_profile_after_superseded_install_restores_running_plan() {
-        superseded_install(false).await;
+        superseded_install(false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_after_two_cleanup_failures_restores_running_plan() {
+        superseded_install(false, 2).await;
     }
 
     #[tokio::test]
     async fn stop_supersedes_rollback_after_invalid_profile() {
-        superseded_install(true).await;
+        superseded_install(true, 0).await;
     }
 
-    async fn superseded_install(stop_during_rollback: bool) {
+    async fn superseded_install(stop_during_rollback: bool, cleanup_failures: usize) {
         let engine = Arc::new(BlockingEngine::default());
         let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
             instance_id: "inst-restore".to_owned(),
@@ -2987,6 +3072,9 @@ mod tests {
             ReceiptStatus::Succeeded
         );
         assert_eq!(handle.snapshot().observed.state, RuntimeState::Running);
+        engine
+            .stop_failures
+            .store(cleanup_failures, std::sync::atomic::Ordering::SeqCst);
         submit(
             "A",
             "apply",
@@ -3005,7 +3093,7 @@ mod tests {
         .await
         .unwrap();
         engine.release.notify_one();
-        // The failed second profile should cause a third install of the original plan.
+        // The invalid second profile must restore the original plan.
         tokio::time::timeout(Duration::from_secs(3), engine.entered.notified())
             .await
             .expect("rollback started");
@@ -3055,7 +3143,7 @@ mod tests {
         let engine = Arc::new(BlockingEngine {
             entered: entered.clone(),
             release: release.clone(),
-            running: std::sync::atomic::AtomicBool::new(false),
+            ..Default::default()
         });
         let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
             instance_id: "inst-sup".to_owned(),
@@ -3329,7 +3417,7 @@ mod tests {
         let engine = Arc::new(BlockingEngine {
             entered: entered.clone(),
             release: release.clone(),
-            running: std::sync::atomic::AtomicBool::new(false),
+            ..Default::default()
         });
         let store = Arc::new(super::FileCoordinatorStore::new(&dir).unwrap());
         let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
