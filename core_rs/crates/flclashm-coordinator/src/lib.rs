@@ -365,7 +365,7 @@ struct SharedState {
     executions: HashMap<String, ExecutionRecord>,
     waiters: HashMap<String, Vec<oneshot::Sender<Result<Receipt, CoordinatorError>>>>,
     snapshot_tx: watch::Sender<RuntimeSnapshot>,
-    events: broadcast::Sender<BackendEvent>,
+    events: Option<broadcast::Sender<BackendEvent>>,
     catalog_revision: u64,
     store: Arc<dyn CoordinatorStore>,
 }
@@ -450,7 +450,9 @@ impl SharedState {
             catalog_revision: self.catalog_revision,
             resync_required: false,
         };
-        let _ = self.events.send(event);
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
+        }
     }
 
     fn notify_waiters(&mut self, operation_id: &str, receipt: &Receipt) {
@@ -725,6 +727,7 @@ impl RuntimeCoordinatorHandle {
 pub struct RuntimeCoordinator {
     env: Arc<RuntimeEnv>,
     rx: mpsc::Receiver<ActorMessage>,
+    event_forwarder: tokio::task::JoinHandle<()>,
 }
 
 impl RuntimeCoordinator {
@@ -818,16 +821,10 @@ impl RuntimeCoordinator {
         let (events, mut rx_events) = broadcast::channel::<BackendEvent>(64);
         let host = config.host;
         let shutdown = CancellationToken::new();
-        let event_stop = shutdown.clone();
-        tokio::spawn(async move {
+        let event_forwarder = tokio::spawn(async move {
             let mut lost = false;
             loop {
-                let next = tokio::select! {
-                    biased;
-                    () = event_stop.cancelled() => return,
-                    event = rx_events.recv() => event,
-                };
-                match next {
+                match rx_events.recv().await {
                     Ok(mut event) => {
                         event.resync_required = std::mem::take(&mut lost);
                         if let Ok(encoded) = serde_json::to_vec(&event) {
@@ -875,7 +872,7 @@ impl RuntimeCoordinator {
                 executions: HashMap::new(),
                 waiters: HashMap::new(),
                 snapshot_tx,
-                events,
+                events: Some(events),
                 catalog_revision: 0,
                 store: config.store,
             }),
@@ -884,6 +881,7 @@ impl RuntimeCoordinator {
         let actor = Self {
             env: Arc::clone(&env),
             rx,
+            event_forwarder,
         };
         tokio::spawn(actor.run());
         tokio::spawn(maintenance(
@@ -962,6 +960,10 @@ impl RuntimeCoordinator {
             ActorMessage::Shutdown { reply } => {
                 debug!("shutting down runtime coordinator");
                 shutdown_coordinator(&self.env).await;
+                // Drain through the final Stopped event without holding either lock.
+                if let Err(err) = (&mut self.event_forwarder).await {
+                    warn!(%err, "runtime event forwarder failed");
+                }
                 let _ = reply.send(());
                 false
             }
@@ -2541,6 +2543,7 @@ async fn shutdown_coordinator(env: &Arc<RuntimeEnv>) {
         reason: None,
     };
     st.publish_snapshot();
+    st.events.take();
 }
 
 fn plan_requires_vpn(plan: &RuntimePlan) -> bool {
@@ -2760,7 +2763,24 @@ mod tests {
         let last = events.last().unwrap();
         assert_eq!(last.catalog_revision, 100);
         assert_eq!(last.runtime.seq, seq);
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "start".into(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("start").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Running);
         handle.shutdown().await.unwrap();
+        let final_event: super::BackendEvent =
+            serde_json::from_slice(host.emitted_events().last().unwrap()).unwrap();
+        assert_eq!(final_event.runtime, handle.snapshot());
+        assert_eq!(final_event.runtime.observed.state, RuntimeState::Stopped);
     }
 
     #[tokio::test]
