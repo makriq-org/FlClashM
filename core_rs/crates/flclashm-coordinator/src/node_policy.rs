@@ -132,7 +132,9 @@ pub struct NodeRuntime {
     pub pending_pins: BTreeMap<String, String>,
     pub strategy: String,
     pub(crate) selection: Option<AutoStrategy>,
-    // Keep serving strategy unchanged until the replacement listener is ready.
+    // Isolated probes leave the serving process up. Switching reuses its port,
+    // so we stop and relaunch it, retaining the old strategy for rollback
+    // until the replacement listener is ready.
     pub(crate) pending_strategy: Option<String>,
     pub(crate) probe_attempts: usize,
     previous_networks: Vec<(String, StrategyCache)>,
