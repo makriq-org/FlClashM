@@ -387,6 +387,15 @@ impl SharedState {
         Ok(())
     }
 
+    fn excluded_on_current_network(&self, applied: &AppliedDocument) -> bool {
+        let network = &self.policy.network;
+        plan_excluded_raw(
+            &applied.plan.payload,
+            network.ssid.as_deref(),
+            network.transport.as_deref(),
+        )
+    }
+
     fn node_commands_available(&self) -> bool {
         !self.closed
             && self.active_op_id.is_none()
@@ -2031,18 +2040,13 @@ async fn preparation_failed(
     let restore = previous.desired.running
         && previous.applied.as_ref().is_some_and(|applied| {
             let st = env.lock();
-            let network = &st.policy.network;
             applied.running
                 && st.has_observed_running
                 && !st.suspended
                 && st.document.desired.running
                 && (st.resident_digest.as_deref() != Some(applied.plan.digest.as_str())
                     || st.observed.state != RuntimeState::Running)
-                && !plan_excluded_raw(
-                    &applied.plan.payload,
-                    network.ssid.as_deref(),
-                    network.transport.as_deref(),
-                )
+                && !st.excluded_on_current_network(applied)
         });
     if restore {
         return rollback_and_fail(env, exec, previous, error).await;
@@ -2068,7 +2072,9 @@ async fn rollback_and_fail(
     if let Some(prev_applied) = &previous.applied
         && let Ok(restored_plan) = RuntimePlan::restore(prev_applied.plan.clone())
     {
-        let should_run = prev_applied.running && previous.desired.running;
+        let should_run = prev_applied.running
+            && previous.desired.running
+            && !env.lock().excluded_on_current_network(prev_applied);
         let rollback_exec = ExecutionRecord {
             operation_id: format!("rollback-{}", exec.operation_id),
             fingerprint: String::new(),
@@ -2312,13 +2318,18 @@ async fn maintenance(
             let needs_reconcile = st.network_pending
                 && st.document.desired.running
                 && st.document.applied.as_ref().is_some_and(|applied| {
-                    let network = &st.policy.network;
-                    st.suspended
-                        != plan_excluded_raw(
-                            &applied.plan.payload,
-                            network.ssid.as_deref(),
-                            network.transport.as_deref(),
-                        )
+                    // A failed suspension and rollback can leave the engine stopped
+                    // while the last committed policy still says "not suspended".
+                    if !(st.suspended || (st.has_observed_running && applied.running)) {
+                        return false;
+                    }
+                    let excluded = st.excluded_on_current_network(applied);
+                    let expected = if excluded {
+                        RuntimeState::Stopped
+                    } else {
+                        RuntimeState::Running
+                    };
+                    st.suspended != excluded || st.observed.state != expected
                 });
             if !needs_reconcile {
                 st.network_pending = false;
@@ -3998,6 +4009,86 @@ mod tests {
             &["connections.close".to_owned()]
         );
 
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn leaving_excluded_wifi_recovers_after_failed_suspend_and_rollback() {
+        failed_network_suspend(2).await;
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_restart_vpn_on_excluded_wifi() {
+        failed_network_suspend(1).await;
+    }
+
+    async fn failed_network_suspend(cleanup_failures: usize) {
+        let engine = Arc::new(BlockingEngine::default());
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "failed-suspend".into(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-failed-suspend")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let network = |seq: u64, ssid: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind":"network", "seq":seq, "available":true, "validated":true,
+                "transport":"wifi", "ssid":ssid, "scope":ssid,
+            }))
+            .unwrap()
+        };
+        engine.release.notify_one();
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: super::API_VERSION,
+                operation_id: "connect".into(),
+                method: "connect".into(),
+                input_raw: Some(r#"{"version":1,"settings":{"excludeSSIDs":["Office"]}}"#.into()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("connect").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        let mut updates = handle.subscribe();
+        engine
+            .stop_failures
+            .store(cleanup_failures, std::sync::atomic::Ordering::SeqCst);
+        engine.release.notify_one();
+        handle.platform_event(&network(1, "Office")).await.unwrap();
+        let failed = tokio::time::timeout(
+            Duration::from_secs(3),
+            updates.wait_for(|snap| snap.observed.state == RuntimeState::Stopped),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert!(!failed.suspended && failed.desired_running);
+        assert_eq!(
+            handle
+                .await_operation(failed.operation_id.unwrap())
+                .await
+                .unwrap()
+                .status,
+            ReceiptStatus::Failed
+        );
+
+        engine.release.notify_one();
+        handle.platform_event(&network(2, "Home")).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            updates.wait_for(|snap| {
+                snap.observed.state == RuntimeState::Running && snap.operation_id.is_none()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         handle.shutdown().await.unwrap();
     }
 
