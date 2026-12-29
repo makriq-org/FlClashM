@@ -376,8 +376,11 @@ impl SharedState {
             .executions
             .values()
             .filter(|e| e.receipt.status == ReceiptStatus::Accepted);
-        if pending.clone().count() >= MAX_ACCEPTED_OPERATIONS
-            && (!stop || pending.any(|e| e.method == "stop" && !e.cancel.is_cancelled()))
+        // Cancellation does not release a slot until the worker has finished.
+        let count = pending.clone().count();
+        if count > MAX_ACCEPTED_OPERATIONS
+            || (count == MAX_ACCEPTED_OPERATIONS
+                && (!stop || pending.any(|e| e.method == "stop" && !e.cancel.is_cancelled())))
         {
             return Err(CoordinatorError::QueueFull);
         }
@@ -3133,6 +3136,41 @@ mod tests {
             engine.running.load(std::sync::atomic::Ordering::SeqCst),
             !stop_during_rollback
         );
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_stops_still_count_towards_queue_capacity() {
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "stop-capacity".into(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-stop-capacity")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: Arc::new(MockEngineAdapter::new()),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let guard = handle.env.command_lock.lock().await;
+        for index in 0..=super::MAX_ACCEPTED_OPERATIONS {
+            let id = format!("stop-{index}");
+            handle
+                .submit(RuntimeCommand {
+                    operation_id: id.clone(),
+                    method: RuntimeCommandMethod::Stop,
+                    input: None,
+                })
+                .await
+                .unwrap();
+            assert!(handle.cancel(id).await.unwrap());
+        }
+        let overflow = handle
+            .submit(RuntimeCommand {
+                operation_id: "overflow".into(),
+                method: RuntimeCommandMethod::Stop,
+                input: None,
+            })
+            .await;
+        assert!(matches!(overflow, Err(CoordinatorError::QueueFull)));
+        drop(guard);
         handle.shutdown().await.unwrap();
     }
 
