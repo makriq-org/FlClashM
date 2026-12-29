@@ -111,6 +111,40 @@ pub struct ConnectionCloseFilter {
     pub proxy_group: Option<String>,
 }
 
+/// Snapshot of a single proxy group in the engine's live routing graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingGroup {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub now: String,
+    #[serde(default)]
+    pub fixed: String,
+    #[serde(default)]
+    pub test_url: String,
+    #[serde(default)]
+    pub expected_status: String,
+    #[serde(default)]
+    pub alive: BTreeMap<String, bool>,
+}
+
+/// Snapshot of the engine's live routing graph used for pure demand evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingGraph {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, RoutingGroup>,
+    #[serde(default)]
+    pub dialer_proxies: BTreeMap<String, String>,
+}
+
 /// Point-in-time traffic counters reported by the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,6 +277,16 @@ pub trait EngineAdapter: Send + Sync {
         None
     }
 
+    /// Routing and active connection chains, only requested for demand-managed nodes.
+    fn routing_snapshot(&self) -> (RoutingGraph, Vec<Vec<String>>) {
+        Default::default()
+    }
+
+    /// Refresh a group member's health after its listener becomes ready.
+    async fn probe_member(&self, _proxy: &str, _url: &str, _status: &str) -> bool {
+        false
+    }
+
     /// Verifies that the applied configuration exposes at least one usable ingress
     /// (VPN/TUN or proxy listener), returning [`EngineError::NoIngress`] if none is active.
     async fn check_ingress(&self) -> Result<(), EngineError> {
@@ -307,6 +351,7 @@ pub mod test_support {
         dns: Vec<String>,
         closed_calls: usize,
         fail_next_apply: Option<String>,
+        no_ingress: bool,
     }
 
     /// Deterministic mock [`EngineAdapter`] for unit tests.
@@ -325,6 +370,13 @@ pub mod test_support {
                 .lock()
                 .expect("mock engine lock poisoned")
                 .fail_next_apply = message;
+        }
+
+        pub fn set_no_ingress(&self, no_ingress: bool) {
+            self.state
+                .lock()
+                .expect("mock engine lock poisoned")
+                .no_ingress = no_ingress;
         }
 
         pub fn is_running(&self) -> bool {
@@ -346,6 +398,19 @@ pub mod test_support {
 
     #[async_trait]
     impl EngineAdapter for MockEngineAdapter {
+        async fn check_ingress(&self) -> Result<(), EngineError> {
+            if self
+                .state
+                .lock()
+                .expect("mock engine lock poisoned")
+                .no_ingress
+            {
+                Err(EngineError::NoIngress)
+            } else {
+                Ok(())
+            }
+        }
+
         async fn apply_config(&self, config: &EngineConfig) -> Result<(), EngineError> {
             let mut state = self.state.lock().expect("mock engine lock poisoned");
             if let Some(msg) = state.fail_next_apply.take() {

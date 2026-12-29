@@ -95,6 +95,11 @@ pub enum HttpRouteDecision {
     Direct,
     /// Route TCP through the given loopback SOCKS5 endpoint (resolving DNS remotely).
     Socks5(Socks5Endpoint),
+    /// Connect to a checked DNS answer while keeping the original HTTP and TLS host.
+    Pinned {
+        ip: IpAddr,
+        proxy: Option<Socks5Endpoint>,
+    },
     /// Refuse the request because the required tunnel listener is not available.
     Unavailable(String),
 }
@@ -257,7 +262,7 @@ impl RustlsHttpClient {
         }
     }
 
-    fn build_agent(
+    pub(crate) fn build_agent(
         &self,
         timeout: Duration,
         max_redirects: u32,
@@ -548,6 +553,12 @@ impl Resolver for FlClashmResolver {
             *guard = Some((uri.clone(), decision.clone()));
         }
         match decision {
+            HttpRouteDecision::Pinned { ip, .. } => {
+                let (_, port) = uri_host_and_port(uri)?;
+                let mut addrs = self.empty();
+                addrs.push(SocketAddr::new(ip, port));
+                Ok(addrs)
+            }
             HttpRouteDecision::Direct => DefaultResolver::default().resolve(uri, config, timeout),
             HttpRouteDecision::Socks5(ep) => {
                 // Return the loopback proxy address so host DNS is bypassed and
@@ -630,6 +641,18 @@ impl Connector<()> for FlClashmConnector {
                     io::ErrorKind::NotConnected,
                     msg,
                 )));
+            }
+            HttpRouteDecision::Pinned { ip, proxy } => {
+                let (_, port) = uri_host_and_port(details.uri)?;
+                if let Some(ep) = proxy {
+                    dial_socks5_tcp(&ep, &ip.to_string(), port, connect_timeout, &self.cancel)
+                        .map_err(ureq::Error::Io)?
+                } else {
+                    let mut addrs = ResolvedSocketAddrs::from_fn(|_| SocketAddr::new(ip, port));
+                    addrs.push(SocketAddr::new(ip, port));
+                    connect_direct(&addrs, connect_timeout, &self.cancel)
+                        .map_err(ureq::Error::Io)?
+                }
             }
             HttpRouteDecision::Socks5(ep) => {
                 let (host, port) = uri_host_and_port(details.uri)?;

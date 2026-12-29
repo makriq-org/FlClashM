@@ -9,6 +9,7 @@
 
 pub mod node_demand;
 pub mod node_policy;
+mod nodes;
 pub mod platform_policy;
 pub mod store;
 pub mod transport;
@@ -30,7 +31,7 @@ use flclashm_platform::PlatformHost;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch};
 pub use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -89,6 +90,35 @@ pub trait TransportSupervisor: Send + Sync {
 
     /// Starts a single external transport process.
     async fn start(&self, spec: &TransportSpec) -> Result<(), SupervisorError>;
+
+    /// Start without blocking the command lane while the listener comes up.
+    async fn launch_node(
+        &self,
+        spec: &TransportSpec,
+        strategy: Option<&str>,
+    ) -> Result<(), SupervisorError> {
+        if strategy.is_some() {
+            return Err(SupervisorError::PrepareFailed(
+                "strategy override unsupported".into(),
+            ));
+        }
+        self.start(spec).await
+    }
+
+    async fn ready(&self, _spec: &TransportSpec) -> bool {
+        true
+    }
+
+    /// Probe a compiled ByeDPI candidate on an isolated loopback listener.
+    async fn probe_strategy(
+        &self,
+        _spec: &TransportSpec,
+        _strategy: &str,
+        _urls: &[String],
+        _cancel: &CancellationToken,
+    ) -> bool {
+        false
+    }
 
     /// Stops a single external transport process by `node_id`.
     async fn stop(&self, node_id: &str) -> Result<(), SupervisorError>;
@@ -180,6 +210,7 @@ pub trait AsyncPlanCompiler: Send + Sync {
 }
 
 struct SyncCompilerAdapter {
+    gate: Arc<AsyncMutex<()>>,
     inner: Arc<dyn ProfileCompiler>,
 }
 
@@ -194,16 +225,21 @@ impl AsyncPlanCompiler for SyncCompilerAdapter {
         if cancel.is_cancelled() {
             return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
         }
+        let permit = self.gate.clone().lock_owned().await;
         let compiler = Arc::clone(&self.inner);
         let compile_input: CompileInput = if input.is_null() {
             CompileInput::default()
         } else {
-            serde_json::from_value(input.clone())
+            <CompileInput as serde::Deserialize>::deserialize(input)
                 .map_err(|err| CompilerError::InvalidJson(err.to_string()))?
         };
-        tokio::task::spawn_blocking(move || compiler.compile(&compile_input, generation))
-            .await
-            .map_err(|err| CompilerError::ValidationFailed(err.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            // Dropping the async caller cannot cancel a blocking compiler.
+            let _permit = permit;
+            compiler.compile(&compile_input, generation)
+        })
+        .await
+        .map_err(|err| CompilerError::ValidationFailed(err.to_string()))?
     }
 }
 
@@ -304,8 +340,6 @@ struct ExecutionRecord {
     epoch: u64,
     cancel: CancellationToken,
     receipt: Receipt,
-    prior_desired: DesiredDocument,
-    input_value: Option<Value>,
 }
 
 struct SharedState {
@@ -315,20 +349,70 @@ struct SharedState {
     event_seq: u64,
     document: CoordinatorDocument,
     resident_digest: Option<String>,
+    // Unknown can mean either a cold start or a failed cleanup of a live plan.
+    // Only this coordinator's observations can establish a prior connection.
+    has_observed_running: bool,
     observed: RuntimeObservation,
     started_at: Option<i64>,
     suspended: bool,
     policy: PlatformPolicyState,
+    network_pending: bool,
+    network_retry_at_ms: Option<i64>,
+    ui_session: (u64, bool),
+    node_cancel: CancellationToken,
     nodes: NodePolicyTable,
     active_op_id: Option<String>,
     executions: HashMap<String, ExecutionRecord>,
     waiters: HashMap<String, Vec<oneshot::Sender<Result<Receipt, CoordinatorError>>>>,
     snapshot_tx: watch::Sender<RuntimeSnapshot>,
-    host: Arc<dyn PlatformHost>,
+    events: Option<broadcast::Sender<BackendEvent>>,
+    catalog_revision: u64,
     store: Arc<dyn CoordinatorStore>,
 }
 
 impl SharedState {
+    fn check_capacity(&self, stop: bool) -> Result<(), CoordinatorError> {
+        let mut pending = self
+            .executions
+            .values()
+            .filter(|e| e.receipt.status == ReceiptStatus::Accepted);
+        // Cancellation does not release a slot until the worker has finished.
+        let count = pending.clone().count();
+        if count > MAX_ACCEPTED_OPERATIONS
+            || (count == MAX_ACCEPTED_OPERATIONS
+                && (!stop || pending.any(|e| e.method == "stop" && !e.cancel.is_cancelled())))
+        {
+            return Err(CoordinatorError::QueueFull);
+        }
+        Ok(())
+    }
+
+    fn excluded_on_current_network(&self, applied: &AppliedDocument) -> bool {
+        let network = &self.policy.network;
+        plan_excluded_raw(
+            &applied.plan.payload,
+            network.ssid.as_deref(),
+            network.transport.as_deref(),
+        )
+    }
+
+    fn node_commands_available(&self) -> bool {
+        !self.closed
+            && self.active_op_id.is_none()
+            && self.document.desired.running
+            && self.observed.state == RuntimeState::Running
+    }
+
+    fn node_snapshots(&self) -> Vec<flclashm_api::NodeSnapshot> {
+        let mut nodes = self.nodes.snapshots();
+        if !self.node_commands_available() || !self.policy.network.available {
+            for node in &mut nodes {
+                node.can_reselect = false;
+            }
+        }
+        nodes
+    }
+
     fn build_snapshot(&self) -> RuntimeSnapshot {
         let (applied_generation, applied_running) = match &self.document.applied {
             Some(applied) => (applied.plan.generation, applied.running),
@@ -338,7 +422,7 @@ impl SharedState {
             instance_id: self.instance_id.clone(),
             api_version: API_VERSION,
             seq: self.event_seq,
-            nodes: self.nodes.snapshots(),
+            nodes: self.node_snapshots(),
             nodes_generation: applied_generation,
             generation: self.document.generation,
             applied_generation,
@@ -360,7 +444,6 @@ impl SharedState {
     fn save_document(&mut self, mut next: CoordinatorDocument) -> Result<(), StoreError> {
         next.sequence = self.document.sequence.max(self.event_seq).saturating_add(1);
         self.store.save(&next)?;
-        self.event_seq = next.sequence;
         self.document = next;
         Ok(())
     }
@@ -373,11 +456,11 @@ impl SharedState {
             api_version: API_VERSION,
             seq: snap.seq,
             runtime: snap,
-            catalog_revision: 0,
+            catalog_revision: self.catalog_revision,
             resync_required: false,
         };
-        if let Ok(encoded) = serde_json::to_vec(&event) {
-            self.host.emit_event(&encoded);
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
         }
     }
 
@@ -414,7 +497,16 @@ struct RuntimeEnv {
     effects: Arc<dyn PlatformEffects>,
     clock: Arc<dyn Clock>,
     command_lock: AsyncMutex<()>,
+    probe_slot: Arc<tokio::sync::Semaphore>,
+    wake: Arc<tokio::sync::Notify>,
+    shutdown: CancellationToken,
     state: std::sync::Mutex<SharedState>,
+}
+
+impl RuntimeEnv {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 enum ActorMessage {
@@ -470,6 +562,16 @@ impl RuntimeCoordinatorHandle {
         command: RawRuntimeCommand,
     ) -> Result<Receipt, CoordinatorError> {
         let (ack_tx, ack_rx) = oneshot::channel();
+        if matches!(command.method.as_str(), "stop" | "runtime.stop") {
+            self.tx
+                .send(ActorMessage::SubmitRaw {
+                    command: Box::new(command),
+                    ack: ack_tx,
+                })
+                .await
+                .map_err(|_| CoordinatorError::Closed)?;
+            return ack_rx.await.map_err(|_| CoordinatorError::Closed)?;
+        }
         self.tx
             .try_send(ActorMessage::SubmitRaw {
                 command: Box::new(command),
@@ -480,6 +582,15 @@ impl RuntimeCoordinatorHandle {
                 mpsc::error::TrySendError::Closed(_) => CoordinatorError::Closed,
             })?;
         ack_rx.await.map_err(|_| CoordinatorError::Closed)?
+    }
+
+    /// Serialize catalog changes with the runtime snapshot and its sequence.
+    pub fn publish_catalog(&self, revision: u64) {
+        let mut st = self.env.lock();
+        if !st.closed {
+            st.catalog_revision = st.catalog_revision.max(revision);
+            st.publish_snapshot();
+        }
     }
 
     /// Submits an `engine.command` (including `platform.event` and `platform.tick`).
@@ -518,6 +629,17 @@ impl RuntimeCoordinatorHandle {
             .await
             .map_err(|_| CoordinatorError::Closed)?;
         reply_rx.await.map_err(|_| CoordinatorError::Closed)?
+    }
+
+    /// OS observations are ordered by their source sequence, never by durable command IDs.
+    pub async fn platform_event(&self, event: &PlatformEvent) -> Result<bool, CoordinatorError> {
+        let _guard = self.env.command_lock.lock().await;
+        if self.env.shutdown.is_cancelled() {
+            return Err(CoordinatorError::Closed);
+        }
+        apply_platform_event(&self.env, Some(event))
+            .await
+            .map_err(|(_, _, msg)| CoordinatorError::InvalidRequest(msg))
     }
 
     /// Reads the latest known [`Receipt`] for `operation_id`.
@@ -577,7 +699,7 @@ impl RuntimeCoordinatorHandle {
 
     /// Returns the last committed `(RuntimePlan, input JSON)` pair if any.
     pub fn applied(&self) -> Option<(Arc<RuntimePlan>, Value)> {
-        let st = self.env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = self.env.lock();
         let applied = st.document.applied.as_ref()?;
         let plan = RuntimePlan::restore(applied.plan.clone()).ok()?;
         Some((plan, applied.input.clone()))
@@ -585,7 +707,7 @@ impl RuntimeCoordinatorHandle {
 
     /// Returns `(applied_input, desired_input)` JSON values for settings ownership reconciliation.
     pub fn runtime_inputs(&self) -> (Option<Value>, Option<Value>) {
-        let st = self.env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = self.env.lock();
         let applied = st.document.applied.as_ref().map(|a| a.input.clone());
         let desired = st.document.desired.input.clone();
         (applied, desired)
@@ -593,12 +715,10 @@ impl RuntimeCoordinatorHandle {
 
     /// Inspects read-only runtime diagnostics for a single built-in node by name.
     pub fn inspect_node(&self, name: &str) -> Option<NodeDetails> {
-        self.env
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .nodes
-            .inspect_by_name(name)
+        let st = self.env.lock();
+        let mut details = st.nodes.inspect_by_name(name)?;
+        details.can_reselect &= st.node_commands_available() && st.policy.network.available;
+        Some(details)
     }
 
     /// Gracefully shuts down the coordinator actor, stopping platform, engine, and transports.
@@ -616,6 +736,7 @@ impl RuntimeCoordinatorHandle {
 pub struct RuntimeCoordinator {
     env: Arc<RuntimeEnv>,
     rx: mpsc::Receiver<ActorMessage>,
+    event_forwarder: tokio::task::JoinHandle<()>,
 }
 
 impl RuntimeCoordinator {
@@ -626,6 +747,7 @@ impl RuntimeCoordinator {
             host: deps.host,
             store: Arc::new(InMemoryCoordinatorStore::new()),
             compiler: Arc::new(SyncCompilerAdapter {
+                gate: Default::default(),
                 inner: deps.compiler,
             }),
             engine: deps.engine,
@@ -703,6 +825,26 @@ impl RuntimeCoordinator {
         };
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
 
+        // One ordered, bounded stream for catalog and runtime. A slow JNI consumer
+        // receives an explicit resync marker. No callbacks under the state mutex.
+        let (events, mut rx_events) = broadcast::channel::<BackendEvent>(64);
+        let host = config.host;
+        let shutdown = CancellationToken::new();
+        let event_forwarder = tokio::spawn(async move {
+            let mut lost = false;
+            loop {
+                match rx_events.recv().await {
+                    Ok(mut event) => {
+                        event.resync_required = std::mem::take(&mut lost);
+                        if let Ok(encoded) = serde_json::to_vec(&event) {
+                            host.emit_event(&encoded);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => lost = true,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
         let env = Arc::new(RuntimeEnv {
             compiler: config.compiler,
             engine: config.engine,
@@ -711,6 +853,9 @@ impl RuntimeCoordinator {
             effects: config.effects,
             clock: config.clock,
             command_lock: AsyncMutex::new(()),
+            probe_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            shutdown,
             state: std::sync::Mutex::new(SharedState {
                 instance_id,
                 closed: false,
@@ -718,6 +863,7 @@ impl RuntimeCoordinator {
                 event_seq: doc.sequence,
                 document: doc,
                 resident_digest: None,
+                has_observed_running: false,
                 observed: RuntimeObservation {
                     state: initial_observed_state,
                     message: None,
@@ -726,12 +872,17 @@ impl RuntimeCoordinator {
                 started_at: None,
                 suspended: false,
                 policy: PlatformPolicyState::default(),
+                network_pending: false,
+                network_retry_at_ms: None,
+                ui_session: (0, false),
+                node_cancel: CancellationToken::new(),
                 nodes: NodePolicyTable::default(),
                 active_op_id: None,
                 executions: HashMap::new(),
                 waiters: HashMap::new(),
                 snapshot_tx,
-                host: config.host,
+                events: Some(events),
+                catalog_revision: 0,
                 store: config.store,
             }),
         });
@@ -739,8 +890,14 @@ impl RuntimeCoordinator {
         let actor = Self {
             env: Arc::clone(&env),
             rx,
+            event_forwarder,
         };
         tokio::spawn(actor.run());
+        tokio::spawn(maintenance(
+            Arc::downgrade(&env),
+            env.wake.clone(),
+            env.shutdown.clone(),
+        ));
 
         RuntimeCoordinatorHandle {
             tx,
@@ -755,6 +912,7 @@ impl RuntimeCoordinator {
                 break;
             }
         }
+        self.env.shutdown.cancel();
     }
 
     async fn handle_message(&mut self, msg: ActorMessage) -> bool {
@@ -811,6 +969,10 @@ impl RuntimeCoordinator {
             ActorMessage::Shutdown { reply } => {
                 debug!("shutting down runtime coordinator");
                 shutdown_coordinator(&self.env).await;
+                // Drain through the final Stopped event without holding either lock.
+                if let Err(err) = (&mut self.event_forwarder).await {
+                    warn!(%err, "runtime event forwarder failed");
+                }
                 let _ = reply.send(());
                 false
             }
@@ -839,39 +1001,30 @@ fn normalize_runtime_method(raw: &str) -> Result<String, CoordinatorError> {
     }
 }
 
-/// Computes a deterministic recursive canonical JSON string (sorted object keys at every depth).
-pub fn canonical_json_value(value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut out = String::from("{");
-            for (idx, k) in keys.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                if let Ok(encoded_key) = serde_json::to_string(k) {
-                    out.push_str(&encoded_key);
-                }
-                out.push(':');
-                out.push_str(&canonical_json_value(&map[k]));
+/// Serialize in stable key order without changing the order used by the compiler.
+/// Writing directly into the digest avoids a second profile-sized buffer.
+struct Canonical<'a>(&'a Value);
+
+impl serde::Serialize for Canonical<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                serializer.collect_map(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| (key, Canonical(value))),
+                )
             }
-            out.push('}');
-            out
+            Value::Array(items) => serializer.collect_seq(items.iter().map(Canonical)),
+            scalar => scalar.serialize(serializer),
         }
-        Value::Array(items) => {
-            let mut out = String::from("[");
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&canonical_json_value(item));
-            }
-            out.push(']');
-            out
-        }
-        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned()),
     }
+}
+
+pub fn canonical_json_value(value: &Value) -> String {
+    serde_json::to_string(&Canonical(value)).expect("serializing a JSON value cannot fail")
 }
 
 fn parse_and_fingerprint(
@@ -903,12 +1056,13 @@ fn parse_and_fingerprint(
         None => None,
     };
 
-    let canonical_input = parsed_input
-        .as_ref()
-        .map(canonical_json_value)
-        .unwrap_or_default();
-    let fp_payload = format!("v={api_version}|m={method}|i={canonical_input}");
-    let fp = hex::encode(Sha256::digest(fp_payload.as_bytes()));
+    let mut hash = Sha256::new();
+    hash.update(format!("v={api_version}|m={method}|i="));
+    if let Some(value) = &parsed_input {
+        serde_json::to_writer(&mut hash, &Canonical(value))
+            .map_err(|err| CoordinatorError::InvalidRequest(err.to_string()))?;
+    }
+    let fp = hex::encode(hash.finalize());
     Ok((fp, parsed_input))
 }
 
@@ -924,8 +1078,8 @@ fn accept_runtime_command(
         cmd.input_raw.as_deref(),
     )?;
 
-    let exec_record = {
-        let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let (exec_record, prior_desired) = {
+        let mut st = env.lock();
         if st.closed {
             return Err(CoordinatorError::Closed);
         }
@@ -957,22 +1111,6 @@ fn accept_runtime_command(
             return Err(CoordinatorError::Superseded);
         }
 
-        let pending_count = st
-            .executions
-            .values()
-            .filter(|e| e.receipt.status == ReceiptStatus::Accepted)
-            .count();
-        if pending_count >= MAX_ACCEPTED_OPERATIONS {
-            let stop_active = st
-                .active_op_id
-                .as_deref()
-                .and_then(|id| st.executions.get(id))
-                .is_some_and(|e| e.method == "stop");
-            if method != "stop" || stop_active {
-                return Err(CoordinatorError::QueueFull);
-            }
-        }
-
         let effective_method = if method == "toggle" {
             if st.document.desired.running {
                 "stop".to_owned()
@@ -983,6 +1121,7 @@ fn accept_runtime_command(
             method.clone()
         };
 
+        st.check_capacity(effective_method == "stop")?;
         let next_epoch = st.epoch.saturating_add(1);
         let mut next_doc = st.document.clone();
         let prior_desired = next_doc.desired.clone();
@@ -1047,7 +1186,13 @@ fn accept_runtime_command(
         st.save_document(next_doc)?;
 
         // Cancel any previously active / queued operations so they yield immediately.
+        if matches!(effective_method.as_str(), "stop" | "forget") {
+            st.network_pending = false;
+            st.network_retry_at_ms = None;
+        }
         st.epoch = next_epoch;
+        st.node_cancel.cancel();
+        st.node_cancel = CancellationToken::new();
         for existing in st.executions.values() {
             if existing.receipt.status == ReceiptStatus::Accepted {
                 existing.cancel.cancel();
@@ -1061,19 +1206,17 @@ fn accept_runtime_command(
             epoch: next_epoch,
             cancel: CancellationToken::new(),
             receipt: receipt.clone(),
-            prior_desired,
-            input_value: input_val,
         };
         st.active_op_id = Some(cmd.operation_id.clone());
         st.executions.insert(cmd.operation_id, record.clone());
         st.publish_snapshot();
-        record
+        (record, prior_desired)
     };
 
     let worker_env = Arc::clone(env);
     let receipt_out = exec_record.receipt.clone();
     tokio::spawn(async move {
-        execute_runtime_operation(worker_env, exec_record).await;
+        execute_runtime_operation(worker_env, exec_record, prior_desired).await;
     });
     Ok(receipt_out)
 }
@@ -1098,7 +1241,7 @@ fn accept_engine_command(
     )?;
 
     let exec_record = {
-        let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = env.lock();
         if st.closed {
             return Err(CoordinatorError::Closed);
         }
@@ -1120,6 +1263,7 @@ fn accept_engine_command(
             return Ok(existing.clone());
         }
 
+        st.check_capacity(false)?;
         let epoch = st.epoch;
         let mut receipt = Receipt::accepted(&operation_id, "engine.command");
         receipt.fingerprint = Some(fp.clone());
@@ -1136,8 +1280,6 @@ fn accept_engine_command(
             epoch,
             cancel: CancellationToken::new(),
             receipt: receipt.clone(),
-            prior_desired: st.document.desired.clone(),
-            input_value: None,
         };
         st.executions.insert(operation_id, record.clone());
         record
@@ -1155,7 +1297,7 @@ fn check_current(
     env: &RuntimeEnv,
     exec: &ExecutionRecord,
 ) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
-    let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let st = env.lock();
     if st.closed {
         return Err((
             ReceiptStatus::Cancelled,
@@ -1180,7 +1322,11 @@ fn check_current(
     Ok(())
 }
 
-async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) {
+async fn execute_runtime_operation(
+    env: Arc<RuntimeEnv>,
+    exec: ExecutionRecord,
+    prior_desired: DesiredDocument,
+) {
     let _cmd_guard = env.command_lock.lock().await;
 
     let mut hold_attempted = false;
@@ -1196,7 +1342,7 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
 
     let result = match check_current(&env, &exec) {
         Err(err) => Err(err),
-        Ok(()) => perform_runtime_operation(&env, &exec).await,
+        Ok(()) => perform_runtime_operation(&env, &exec, &prior_desired).await,
     };
 
     if hold_attempted {
@@ -1212,7 +1358,7 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
         }
     }
 
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = env.lock();
     let already_closed = st.closed;
     let mut final_receipt = exec.receipt.clone();
     match result {
@@ -1268,7 +1414,18 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
                     && exec.method != "stop"
                     && exec.method != "forget"
                 {
-                    next_doc.desired = exec.prior_desired.clone();
+                    next_doc.desired = prior_desired;
+                } else if st.epoch == exec.epoch
+                    && status == ReceiptStatus::Failed
+                    && exec.method == "apply"
+                {
+                    // A superseded install can leave an uncommitted input in prior_desired.
+                    // Retry the last confirmed profile on Start, never the rejected one.
+                    next_doc.desired.input = next_doc
+                        .applied
+                        .as_ref()
+                        .map(|applied| applied.input.clone())
+                        .or(prior_desired.input);
                 }
                 next_doc.upsert_receipt(final_receipt.clone());
                 if let Err(save_err) = st.save_document(next_doc) {
@@ -1289,101 +1446,21 @@ async fn execute_runtime_operation(env: Arc<RuntimeEnv>, exec: ExecutionRecord) 
     }
     st.notify_waiters(&exec.operation_id, &final_receipt);
     st.retain_bounded_executions(&exec.operation_id);
+    env.wake.notify_one();
 }
 
 async fn perform_runtime_operation(
     env: &RuntimeEnv,
     exec: &ExecutionRecord,
+    prior_desired: &DesiredDocument,
 ) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
-    let (previous_doc, mut next_doc) = {
-        let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.closed {
-            return Err((
-                ReceiptStatus::Cancelled,
-                ErrorCode::Closed,
-                "backend closed".to_owned(),
-            ));
-        }
-        if st.epoch != exec.epoch {
-            return Err((
-                ReceiptStatus::Cancelled,
-                ErrorCode::Superseded,
-                "operation superseded".to_owned(),
-            ));
-        }
-        if exec.cancel.is_cancelled() {
-            return Err((
-                ReceiptStatus::Cancelled,
-                ErrorCode::Cancelled,
-                "operation cancelled".to_owned(),
-            ));
-        }
-        let mut previous = st.document.clone();
-        previous.desired = exec.prior_desired.clone();
-        let mut next = st.document.clone();
-        next.generation = exec.epoch;
-
-        match exec.method.as_str() {
-            "apply" | "connect" | "restart" | "warm" => {
-                if let Some(val) = &exec.input_value {
-                    next.desired.input = Some(val.clone());
-                } else if next.desired.input.is_none() {
-                    next.desired.input = Some(Value::Object(Map::new()));
-                }
-                if exec.method == "connect" {
-                    next.desired.running = true;
-                } else if exec.method == "warm" {
-                    next.desired.running = false;
-                }
-            }
-            "forget" => {
-                next.desired = DesiredDocument::default();
-            }
-            "start" => {
-                next.desired.running = true;
-                if next.desired.input.is_none() {
-                    if let Some(applied) = &previous.applied {
-                        next.desired.input = Some(applied.input.clone());
-                    } else {
-                        next.desired.input = Some(Value::Object(Map::new()));
-                    }
-                }
-            }
-            "stop" => {
-                next.desired.running = false;
-                if let Some(applied) = &previous.applied {
-                    next.desired.input = Some(applied.input.clone());
-                }
-            }
-            "recover" => {
-                if let Some(applied) = &previous.applied {
-                    next.desired.input = Some(applied.input.clone());
-                } else {
-                    next.desired = DesiredDocument::default();
-                }
-            }
-            _ => {}
-        }
-
-        next.pending = Some(PendingDocument {
-            fingerprint: exec.fingerprint.clone(),
-            operation_id: exec.operation_id.clone(),
-            method: exec.method.clone(),
-            node_id: None,
-            generation: exec.epoch,
-        });
-        st.save_document(next.clone())
-            .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err.to_string()))?;
-        st.publish_snapshot();
-        (previous, next)
-    };
-
+    check_current(env, exec)?;
     // STOP and FORGET never compile!
     if exec.method == "stop" || exec.method == "forget" {
         let is_forget = exec.method == "forget";
         cleanup_runtime_inner(env, is_forget).await?;
         check_current(env, exec)?;
-        let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = env.lock();
         if st.epoch != exec.epoch || exec.cancel.is_cancelled() {
             return Err((
                 ReceiptStatus::Cancelled,
@@ -1412,38 +1489,39 @@ async fn perform_runtime_operation(
         return Ok(());
     }
 
+    // Admission already committed the intent and pending receipt atomically.
+    let (previous_doc, mut intent) = {
+        let st = env.lock();
+        if st.epoch != exec.epoch {
+            return Err((
+                ReceiptStatus::Cancelled,
+                ErrorCode::Superseded,
+                "operation superseded".into(),
+            ));
+        }
+        let mut previous = st.document.clone();
+        let next = std::mem::replace(&mut previous.desired, prior_desired.clone());
+        (previous, next)
+    };
+
     // Compile plan when desired input is present.
-    let compiled_plan = if let Some(input_val) = &next_doc.desired.input {
-        let plan_res = env
-            .compiler
-            .compile_plan(input_val, exec.epoch, exec.cancel.clone())
-            .await;
-        match plan_res {
-            Ok(plan) => {
-                if plan.generation() != exec.epoch {
-                    return rollback_and_fail(
-                        env,
-                        exec,
-                        &previous_doc,
-                        (
-                            ReceiptStatus::Failed,
-                            ErrorCode::Failed,
-                            "compiler returned invalid generation".to_owned(),
-                        ),
-                    )
-                    .await;
-                }
-                Some(plan)
-            }
-            Err(err) => {
-                check_current(env, exec)?;
-                return rollback_and_fail(
-                    env,
-                    exec,
-                    &previous_doc,
-                    (ReceiptStatus::Failed, err.error_code(), err.to_string()),
-                )
-                .await;
+    let compiled_plan = if let Some(input_val) = &intent.input {
+        let result = tokio::select! {
+            biased;
+            () = exec.cancel.cancelled() => return check_current(env, exec),
+            result = env.compiler.compile_plan(input_val, exec.epoch, exec.cancel.clone()) => result,
+        };
+        match result {
+            Ok(plan) if plan.generation() == exec.epoch => Some(plan),
+            result => {
+                let (code, message) = match result {
+                    Ok(_) => (
+                        ErrorCode::Failed,
+                        "compiler returned invalid generation".to_owned(),
+                    ),
+                    Err(err) => (err.error_code(), err.to_string()),
+                };
+                return preparation_failed(env, exec, &previous_doc, code, message).await;
             }
         }
     } else {
@@ -1453,26 +1531,25 @@ async fn perform_runtime_operation(
     check_current(env, exec)?;
 
     let (ssid, transport) = {
-        let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = env.lock();
         (
             st.policy.network.ssid.clone(),
             st.policy.network.transport.clone(),
         )
     };
-    let mut suspended = next_doc.desired.running
+    let mut suspended = intent.running
         && compiled_plan.as_ref().is_some_and(|plan| {
             plan_excluded_raw(plan.payload_json(), ssid.as_deref(), transport.as_deref())
         });
-    let mut effective_running = next_doc.desired.running && !suspended;
+    let mut effective_running = intent.running && !suspended;
 
     // Pre-flight validation of the final persisted document size before mutating the live
     // engine/runtime, so oversized inputs cannot diverge live runtime from persisted state.
-    {
-        let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let validation = {
+        let st = env.lock();
         let mut candidate = st.document.clone();
         if let Some(plan) = &compiled_plan {
-            let input_for_applied = next_doc
-                .desired
+            let input_for_applied = intent
                 .input
                 .clone()
                 .unwrap_or_else(|| Value::Object(Map::new()));
@@ -1490,17 +1567,17 @@ async fn perform_runtime_operation(
         let mut ok_receipt = exec.receipt.clone();
         ok_receipt.status = ReceiptStatus::Succeeded;
         candidate.upsert_receipt(ok_receipt);
-        if let Err(err) = candidate
+        candidate
             .validate()
             .and_then(|()| candidate.check_serialized_size())
-        {
-            return Err((ReceiptStatus::Failed, ErrorCode::Failed, err.to_string()));
-        }
+    };
+    if let Err(err) = validation {
+        return preparation_failed(env, exec, &previous_doc, ErrorCode::Failed, err.to_string())
+            .await;
     }
 
     let mut apply_err: Option<(ReceiptStatus, ErrorCode, String)> = None;
     let mut handled_in_place = false;
-    let mut touched = false;
 
     if let Some(plan) = compiled_plan.as_deref()
         && exec.method != "restart"
@@ -1508,7 +1585,7 @@ async fn perform_runtime_operation(
         && prev_applied.running == effective_running
     {
         let is_resident = {
-            let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            let st = env.lock();
             let expected_state = if effective_running {
                 RuntimeState::Running
             } else {
@@ -1538,12 +1615,11 @@ async fn perform_runtime_operation(
                         digest: plan.digest().to_owned(),
                         payload_json: plan.payload_json().to_owned(),
                     };
-                    touched = true;
                     match env.engine.apply_selection(&old_cfg, &next_cfg).await {
                         Ok(true) => {
                             handled_in_place = true;
                             {
-                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut st = env.lock();
                                 st.resident_digest = Some(plan.digest().to_owned());
                             }
                             if let Err(err) = close_or_reset_connections(env, close_on_select).await
@@ -1581,12 +1657,11 @@ async fn perform_runtime_operation(
                         || live_before
                             .as_ref()
                             .is_some_and(|live| selection_drifted_from_live(&next_selected, live));
-                    touched = true;
                     match env.engine.apply_selection(&old_cfg, &next_cfg).await {
                         Ok(true) => {
                             handled_in_place = true;
                             {
-                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut st = env.lock();
                                 st.resident_digest = Some(plan.digest().to_owned());
                             }
                             if selection_changed
@@ -1607,12 +1682,15 @@ async fn perform_runtime_operation(
                         }
                     }
                 } else if live_settings_only(&old_plan, plan) {
-                    touched = true;
                     match env.engine.apply_live_settings(&old_cfg, &next_cfg).await {
+                        // Full installation handles losing the final ingress by
+                        // switching to a stopped resident plan.
+                        Err(EngineError::NoIngress)
+                            if matches!(exec.method.as_str(), "apply" | "recover" | "warm") => {}
                         Ok(true) => {
                             handled_in_place = true;
                             {
-                                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut st = env.lock();
                                 st.resident_digest = Some(plan.digest().to_owned());
                             }
                             if let Err(obs_err) = observe_runtime(env, effective_running).await {
@@ -1631,41 +1709,29 @@ async fn perform_runtime_operation(
     }
 
     if !handled_in_place {
-        touched = true;
-        if let Err(err) = install_plan(env, exec, compiled_plan.as_deref(), effective_running).await
-        {
-            apply_err = Some(err);
+        match install_plan(env, exec, compiled_plan.as_deref(), effective_running).await {
+            Err(err) => apply_err = Some(err),
+            Ok(false) if effective_running => {
+                intent.running = false;
+                suspended = false;
+                effective_running = false;
+            }
+            Ok(_) => {}
         }
-    }
-
-    // Mirror Go coordinator: removing the last proxy ingress during apply/recover/warm
-    // gracefully stops the runtime instead of failing with NoIngress.
-    if effective_running
-        && matches!(exec.method.as_str(), "apply" | "recover" | "warm")
-        && apply_err
-            .as_ref()
-            .is_some_and(|(_, _, msg)| msg.contains("enable a proxy port or turn on VPN"))
-    {
-        next_doc.desired.running = false;
-        suspended = false;
-        effective_running = false;
-        touched = true;
-        apply_err = install_plan(env, exec, compiled_plan.as_deref(), false)
-            .await
-            .err();
     }
 
     if let Some(err) = apply_err {
-        if touched {
-            return rollback_and_fail(env, exec, &previous_doc, err).await;
-        }
-        return Err(err);
+        return rollback_and_fail(env, exec, &previous_doc, err).await;
     }
 
     check_current(env, exec)?;
 
+    let next_selection = compiled_plan
+        .as_deref()
+        .filter(|plan| !plan.transports().is_empty())
+        .map(extract_selected_from_plan);
     let save_err = {
-        let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = env.lock();
         if st.epoch != exec.epoch || exec.cancel.is_cancelled() {
             return Err((
                 ReceiptStatus::Cancelled,
@@ -1674,10 +1740,9 @@ async fn perform_runtime_operation(
             ));
         }
         let mut committed = st.document.clone();
-        committed.desired.running = next_doc.desired.running;
+        committed.desired.running = intent.running;
         if let Some(plan) = compiled_plan {
-            let input_for_applied = next_doc
-                .desired
+            let input_for_applied = intent
                 .input
                 .take()
                 .unwrap_or_else(|| Value::Object(Map::new()));
@@ -1698,6 +1763,9 @@ async fn perform_runtime_operation(
         match st.save_document(committed) {
             Ok(()) => {
                 st.suspended = suspended;
+                if let Some(selected) = next_selection {
+                    st.nodes.set_selected(selected);
+                }
                 None
             }
             Err(err) => Some((ReceiptStatus::Failed, ErrorCode::Failed, err.to_string())),
@@ -1714,7 +1782,7 @@ async fn install_plan(
     exec: &ExecutionRecord,
     plan: Option<&RuntimePlan>,
     running: bool,
-) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
+) -> Result<bool, (ReceiptStatus, ErrorCode, String)> {
     cleanup_runtime(env).await?;
     check_current(env, exec)?;
 
@@ -1732,8 +1800,11 @@ async fn install_plan(
             })?;
         {
             let selected = extract_selected_from_plan(plan);
-            let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = env.lock();
             st.nodes.prepare(plan.transports(), selected);
+            if !running {
+                st.nodes.mark_all_stopped();
+            }
         }
         check_current(env, exec)?;
 
@@ -1747,7 +1818,7 @@ async fn install_plan(
                 )
             })?;
             {
-                let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = env.lock();
                 for spec in plan.transports() {
                     if !is_demand_managed(spec) {
                         st.nodes.mark_running(&spec.node_id);
@@ -1768,7 +1839,7 @@ async fn install_plan(
             .await
             .map_err(map_engine_error)?;
         {
-            let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = env.lock();
             st.resident_digest = Some(plan.digest().to_owned());
         }
         check_current(env, exec)?;
@@ -1794,7 +1865,21 @@ async fn install_plan(
 
         // 4. engine.start + ingress check
         env.engine.start().await.map_err(map_engine_error)?;
-        env.engine.check_ingress().await.map_err(map_engine_error)?;
+        match env.engine.check_ingress().await {
+            Err(EngineError::NoIngress)
+                if matches!(exec.method.as_str(), "apply" | "recover" | "warm") =>
+            {
+                cleanup_runtime(env).await?;
+                observe_runtime(env, false).await?;
+                // Stop leaves the applied configuration in the engine. As for
+                // warm, the attached UI can now prepare its light transports.
+                if let Some(plan) = plan {
+                    env.lock().resident_digest = Some(plan.digest().to_owned());
+                }
+                return Ok(false);
+            }
+            result => result.map_err(map_engine_error)?,
+        }
         check_current(env, exec)?;
 
         // 5. platform.start
@@ -1809,7 +1894,7 @@ async fn install_plan(
         // 6. platformStarted initial screen/awake policy effects
         let (screen_active, awake) = {
             let now_ms = env.clock.now_ms();
-            let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = env.lock();
             st.policy.on_started(now_ms)
         };
         env.effects
@@ -1821,14 +1906,10 @@ async fn install_plan(
             .await
             .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err))?;
         check_current(env, exec)?;
-    } else {
-        env.transports
-            .stop_all()
-            .await
-            .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err.to_string()))?;
     }
 
-    observe_runtime(env, running).await
+    observe_runtime(env, running).await?;
+    Ok(running)
 }
 
 async fn cleanup_runtime(env: &RuntimeEnv) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
@@ -1858,7 +1939,7 @@ async fn cleanup_runtime_inner(
         errors.push(err.to_string());
     }
 
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = env.lock();
     st.resident_digest = None;
     st.nodes.mark_all_stopped();
     st.started_at = None;
@@ -1932,16 +2013,45 @@ async fn observe_runtime(
     }
 
     let now_ms = env.clock.now_ms();
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = env.lock();
     st.observed = RuntimeObservation {
         state: expected,
         message: None,
         reason: None,
     };
+    st.has_observed_running |= expected_running;
     if expected_running && st.started_at.is_none() {
         st.started_at = Some(now_ms.max(1));
     }
     Ok(())
+}
+
+// A superseded install can already have torn down the previous connection.
+// A preparation error alone must never interrupt a still-resident plan.
+async fn preparation_failed(
+    env: &RuntimeEnv,
+    exec: &ExecutionRecord,
+    previous: &CoordinatorDocument,
+    code: ErrorCode,
+    message: String,
+) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
+    check_current(env, exec)?;
+    let error = (ReceiptStatus::Failed, code, message);
+    let restore = previous.desired.running
+        && previous.applied.as_ref().is_some_and(|applied| {
+            let st = env.lock();
+            applied.running
+                && st.has_observed_running
+                && !st.suspended
+                && st.document.desired.running
+                && (st.resident_digest.as_deref() != Some(applied.plan.digest.as_str())
+                    || st.observed.state != RuntimeState::Running)
+                && !st.excluded_on_current_network(applied)
+        });
+    if restore {
+        return rollback_and_fail(env, exec, previous, error).await;
+    }
+    Err(error)
 }
 
 async fn rollback_and_fail(
@@ -1950,20 +2060,21 @@ async fn rollback_and_fail(
     previous: &CoordinatorDocument,
     original_err: (ReceiptStatus, ErrorCode, String),
 ) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
-    let _ = cleanup_runtime(env).await;
-
     let superseded = {
-        let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = env.lock();
         st.closed || st.epoch != exec.epoch
     };
     if superseded {
+        let _ = cleanup_runtime(env).await;
         return Err(original_err);
     }
 
     if let Some(prev_applied) = &previous.applied
         && let Ok(restored_plan) = RuntimePlan::restore(prev_applied.plan.clone())
     {
-        let should_run = prev_applied.running && previous.desired.running;
+        let should_run = prev_applied.running
+            && previous.desired.running
+            && !env.lock().excluded_on_current_network(prev_applied);
         let rollback_exec = ExecutionRecord {
             operation_id: format!("rollback-{}", exec.operation_id),
             fingerprint: String::new(),
@@ -1971,8 +2082,6 @@ async fn rollback_and_fail(
             epoch: exec.epoch,
             cancel: CancellationToken::new(),
             receipt: exec.receipt.clone(),
-            prior_desired: previous.desired.clone(),
-            input_value: None,
         };
         if install_plan(
             env,
@@ -1985,6 +2094,8 @@ async fn rollback_and_fail(
         {
             let _ = cleanup_runtime(env).await;
         }
+    } else {
+        let _ = cleanup_runtime(env).await;
     }
 
     Err(original_err)
@@ -2015,7 +2126,7 @@ async fn execute_engine_command(
         },
     };
 
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = env.lock();
     let already_closed = st.closed;
     let mut final_receipt = exec.receipt.clone();
     match outcome {
@@ -2070,15 +2181,21 @@ async fn execute_platform_command(
         None
     };
 
+    apply_platform_event(env, event.as_ref()).await.map(|_| ())
+}
+
+async fn apply_platform_event(
+    env: &RuntimeEnv,
+    event: Option<&PlatformEvent>,
+) -> Result<bool, (ReceiptStatus, ErrorCode, String)> {
     let now_ms = env.clock.now_ms();
-    let (decision, running) = {
-        let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let decision = {
+        let st = env.lock();
         let running = st.document.desired.running && st.observed.state == RuntimeState::Running;
-        let decision = st.policy.plan(event.as_ref(), running, now_ms);
-        (decision, running)
+        st.policy.plan(event, running, now_ms)
     };
     if decision.ignored {
-        return Ok(());
+        return Ok(false);
     }
 
     if let Some(active) = decision.screen_active {
@@ -2092,7 +2209,6 @@ async fn execute_platform_command(
             .system_dns(dns)
             .await
             .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err))?;
-        let _ = env.engine.update_dns(dns).await;
     }
     if decision.reset_network {
         env.effects
@@ -2106,13 +2222,7 @@ async fn execute_platform_command(
             .await
             .map_err(|err| (ReceiptStatus::Failed, ErrorCode::Failed, err))?;
     }
-    if running && (decision.network_changed || decision.network_recovered) {
-        env.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .nodes
-            .reset_heavy_backoff();
-    }
+
     if decision.probe_health {
         let healthy = env.effects.probe_health().await.unwrap_or(false);
         if !healthy {
@@ -2123,12 +2233,166 @@ async fn execute_platform_command(
         }
     }
 
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
-    let meta_changed = st.policy.commit(event.as_ref(), &decision, now_ms);
+    let mut st = env.lock();
+    let meta_changed = st.policy.commit(event, &decision, now_ms);
+    if event.is_some_and(|ev| ev.kind == flclashm_api::PlatformEventKind::Network) {
+        st.network_pending = true;
+        st.network_retry_at_ms = None;
+        if decision.network_changed || decision.network_recovered || !st.policy.network.available {
+            st.nodes.reset_heavy_backoff();
+            st.node_cancel.cancel();
+            st.node_cancel = CancellationToken::new();
+        }
+    }
+    if event.is_some() {
+        env.wake.notify_one();
+    }
     if meta_changed {
         st.publish_snapshot();
     }
-    Ok(())
+    Ok(true)
+}
+
+fn network_recovery_backoff_ms(failures: u32) -> i64 {
+    2_000i64
+        .saturating_mul(1i64 << failures.saturating_sub(1).min(5))
+        .min(60_000)
+}
+
+// No timer while idle. Commands and OS observations wake this single worker;
+// the command mutex serializes effects, but never blocks admission or Stop.
+async fn maintenance(
+    weak: std::sync::Weak<RuntimeEnv>,
+    wake: Arc<tokio::sync::Notify>,
+    shutdown: CancellationToken,
+) {
+    let mut delay = None;
+    let mut network_recover: Option<(String, u64)> = None;
+    let mut network_failures: u32 = 0;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            () = wake.notified() => {},
+            () = async {
+                if let Some(duration) = delay {
+                    tokio::time::sleep(duration).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
+        }
+        let Some(env) = weak.upgrade() else { return };
+        let _guard = env.command_lock.lock().await;
+        if let Some((op_id, net_seq)) = network_recover.take() {
+            match lookup_receipt(&env, &op_id) {
+                Ok(rc) if rc.status == ReceiptStatus::Accepted => {
+                    network_recover = Some((op_id, net_seq));
+                }
+                Ok(rc) if rc.status == ReceiptStatus::Failed => {
+                    let mut st = env.lock();
+                    if st.network_pending && st.policy.network.seq == net_seq {
+                        network_failures = network_failures.saturating_add(1);
+                        let backoff_ms = network_recovery_backoff_ms(network_failures);
+                        st.network_retry_at_ms =
+                            Some(env.clock.now_ms().saturating_add(backoff_ms));
+                    } else {
+                        network_failures = 0;
+                    }
+                }
+                _ => {
+                    network_failures = 0;
+                }
+            }
+        }
+        let (running, reconcile, retry_wait) = {
+            let mut st = env.lock();
+            if st.closed {
+                return;
+            }
+            if st.active_op_id.is_some() {
+                delay = None;
+                continue;
+            }
+            let running = st.observed.state == RuntimeState::Running && st.document.desired.running;
+            let needs_reconcile = st.network_pending
+                && st.document.desired.running
+                && st.document.applied.as_ref().is_some_and(|applied| {
+                    // A failed suspension and rollback can leave the engine stopped
+                    // while the last committed policy still says "not suspended".
+                    if !(st.suspended || (st.has_observed_running && applied.running)) {
+                        return false;
+                    }
+                    let excluded = st.excluded_on_current_network(applied);
+                    let expected = if excluded {
+                        RuntimeState::Stopped
+                    } else {
+                        RuntimeState::Running
+                    };
+                    st.suspended != excluded || st.observed.state != expected
+                });
+            if !needs_reconcile {
+                st.network_pending = false;
+                st.network_retry_at_ms = None;
+                network_failures = 0;
+            }
+            let retry_wait = if needs_reconcile {
+                let now_ms = env.clock.now_ms();
+                st.network_retry_at_ms
+                    .map(|at| at.saturating_sub(now_ms))
+                    .filter(|&rem| rem > 0)
+                    .map(|rem| Duration::from_millis(rem as u64))
+            } else {
+                None
+            };
+            let reconcile = (needs_reconcile && retry_wait.is_none())
+                .then_some((st.epoch, st.policy.network.seq));
+            (running, reconcile, retry_wait)
+        };
+        if let Some((generation, net_seq)) = reconcile {
+            let op_id = format!("network-{}", generate_instance_id());
+            let result = accept_runtime_command(
+                &env,
+                RawRuntimeCommand {
+                    api_version: API_VERSION,
+                    operation_id: op_id.clone(),
+                    method: "recover".into(),
+                    input_raw: None,
+                    expected_generation: Some(generation),
+                },
+            );
+            if result.is_ok() {
+                network_recover = Some((op_id, net_seq));
+                delay = None;
+            } else {
+                network_failures = network_failures.saturating_add(1);
+                let backoff_ms = network_recovery_backoff_ms(network_failures);
+                env.lock().network_retry_at_ms =
+                    Some(env.clock.now_ms().saturating_add(backoff_ms));
+                delay = Some(Duration::from_millis(backoff_ms as u64));
+            }
+            continue;
+        }
+        delay = nodes::reconcile(&env, running).await;
+        if running {
+            if let Err((_, _, msg)) = apply_platform_event(&env, None).await {
+                warn!(%msg, "platform timer failed");
+            }
+            let st = env.lock();
+            let next = [st.policy.next_probe_ms, st.policy.release_at_ms]
+                .into_iter()
+                .flatten()
+                .min();
+            if let Some(ms) = next {
+                let timer =
+                    Duration::from_millis(ms.saturating_sub(env.clock.now_ms()).max(1000) as u64);
+                delay = Some(delay.map_or(timer, |d| d.min(timer)));
+            }
+        }
+        if let Some(wait) = retry_wait {
+            delay = Some(delay.map_or(wait, |d| d.min(wait)));
+        }
+    }
 }
 
 async fn handle_platform_lost(
@@ -2137,7 +2401,7 @@ async fn handle_platform_lost(
     revoked: bool,
 ) -> Result<(), CoordinatorError> {
     let (generation, wanted, suspended) = {
-        let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = env.lock();
         (st.epoch, st.document.desired.running, st.suspended)
     };
     if !wanted || (suspended && !revoked) {
@@ -2184,7 +2448,7 @@ async fn handle_platform_lost(
 }
 
 fn lookup_receipt(env: &RuntimeEnv, operation_id: &str) -> Result<Receipt, CoordinatorError> {
-    let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let st = env.lock();
     if let Some(exec) = st.executions.get(operation_id) {
         return Ok(exec.receipt.clone());
     }
@@ -2200,7 +2464,7 @@ fn lookup_receipt(env: &RuntimeEnv, operation_id: &str) -> Result<Receipt, Coord
 }
 
 fn cancel_operation(env: &RuntimeEnv, operation_id: &str) -> bool {
-    let st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let st = env.lock();
     let Some(exec) = st.executions.get(operation_id) else {
         return false;
     };
@@ -2224,7 +2488,7 @@ fn await_or_register_waiter(
     operation_id: String,
     reply: oneshot::Sender<Result<Receipt, CoordinatorError>>,
 ) {
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = env.lock();
     if let Some(exec) = st.executions.get(&operation_id) {
         if exec.receipt.status != ReceiptStatus::Accepted {
             let _ = reply.send(Ok(exec.receipt.clone()));
@@ -2247,20 +2511,25 @@ fn await_or_register_waiter(
 }
 
 async fn shutdown_coordinator(env: &Arc<RuntimeEnv>) {
+    env.shutdown.cancel();
     {
-        let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = env.lock();
         st.closed = true;
+        st.node_cancel.cancel();
         for exec in st.executions.values() {
             exec.cancel.cancel();
         }
     }
 
+    // A cancelled, isolated candidate must finish reaping its process before
+    // the next backend can reuse the runtime directory.
+    let _probe = env.probe_slot.acquire().await;
     let _cmd_guard = env.command_lock.lock().await;
     let _ = env.platform.stop().await;
     let _ = env.transports.stop_all().await;
     let _ = env.engine.stop().await;
 
-    let mut st = env.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = env.lock();
     let pending_ids: Vec<String> = st
         .executions
         .iter()
@@ -2296,6 +2565,7 @@ async fn shutdown_coordinator(env: &Arc<RuntimeEnv>) {
         reason: None,
     };
     st.publish_snapshot();
+    st.events.take();
 }
 
 fn plan_requires_vpn(plan: &RuntimePlan) -> bool {
@@ -2356,7 +2626,7 @@ async fn close_or_reset_connections(
 }
 
 fn selection_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
-    fn strip(plan: &RuntimePlan) -> Option<String> {
+    fn strip(plan: &RuntimePlan) -> Option<Value> {
         let mut val: Value = serde_json::from_str(plan.payload_json()).ok()?;
         let obj = val.as_object_mut()?;
         obj.remove("selected-map");
@@ -2366,7 +2636,7 @@ fn selection_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
         if let Some(state) = obj.get_mut("coreState").and_then(Value::as_object_mut) {
             state.remove("current-profile-name");
         }
-        Some(canonical_json_value(&val))
+        Some(val)
     }
     match (strip(previous), strip(next)) {
         (Some(l), Some(r)) => l == r,
@@ -2385,7 +2655,7 @@ fn live_settings_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
         "mixed-port",
         "external-controller",
     ];
-    fn strip(plan: &RuntimePlan) -> Option<String> {
+    fn strip(plan: &RuntimePlan) -> Option<Value> {
         let mut val: Value = serde_json::from_str(plan.payload_json()).ok()?;
         let obj = val.as_object_mut()?;
         obj.remove("excludeSSIDs");
@@ -2406,7 +2676,7 @@ fn live_settings_only(previous: &RuntimePlan, next: &RuntimePlan) -> bool {
                 fields.remove(key);
             }
         }
-        Some(canonical_json_value(&val))
+        Some(val)
     }
     match (strip(previous), strip(next)) {
         (Some(l), Some(r)) => l == r,
@@ -2461,6 +2731,79 @@ mod tests {
         CoordinatorDeps, CoordinatorError, NoopTransportSupervisor, RuntimeCommand,
         RuntimeCoordinator,
     };
+
+    #[test]
+    fn fingerprint_preserves_existing_receipts_and_input_key_order() {
+        use sha2::{Digest, Sha256};
+        let raw = r#"{"z":true,"a":[{"y":"a\nb","x":1},null]}"#;
+        let canonical = r#"v=1|m=apply|i={"a":[{"x":1,"y":"a\nb"},null],"z":true}"#;
+        let (fp, input) = super::parse_and_fingerprint(1, "id", "apply", Some(raw)).unwrap();
+        assert_eq!(fp, hex::encode(Sha256::digest(canonical)));
+        assert_eq!(input.unwrap().to_string(), raw);
+    }
+
+    #[tokio::test]
+    async fn lagging_event_consumer_is_told_to_resync_before_receiving_newer_revisions() {
+        let host = Arc::new(MockPlatformHost::new("/tmp/coord-events"));
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "events".into(),
+            host: host.clone(),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: Arc::new(MockEngineAdapter::new()),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 8,
+        });
+        // The current-thread executor cannot drain the stream before the first yield.
+        for rev in 1..=100 {
+            handle.publish_catalog(rev);
+        }
+        handle.publish_catalog(99);
+        let seq = handle.snapshot().seq;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while host.emitted_events().last().is_none_or(|frame| {
+                serde_json::from_slice::<super::BackendEvent>(frame)
+                    .unwrap()
+                    .seq
+                    != seq
+            }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let events: Vec<super::BackendEvent> = host
+            .emitted_events()
+            .iter()
+            .map(|frame| serde_json::from_slice(frame).unwrap())
+            .collect();
+        assert!(events[0].resync_required);
+        assert!(events.windows(2).all(|pair| {
+            !pair[1].resync_required
+                && pair[0].seq + 1 == pair[1].seq
+                && pair[0].catalog_revision <= pair[1].catalog_revision
+        }));
+        let last = events.last().unwrap();
+        assert_eq!(last.catalog_revision, 100);
+        assert_eq!(last.runtime.seq, seq);
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "start".into(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("start").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Running);
+        handle.shutdown().await.unwrap();
+        let final_event: super::BackendEvent =
+            serde_json::from_slice(host.emitted_events().last().unwrap()).unwrap();
+        assert_eq!(final_event.runtime, handle.snapshot());
+        assert_eq!(final_event.runtime.observed.state, RuntimeState::Stopped);
+    }
 
     #[tokio::test]
     async fn coordinator_runs_apply_start_stop_and_idempotency() {
@@ -2542,14 +2885,24 @@ mod tests {
         handle.shutdown().await.unwrap();
     }
 
+    #[derive(Default)]
     struct BlockingEngine {
         entered: Arc<Notify>,
         release: Arc<Notify>,
         running: std::sync::atomic::AtomicBool,
+        stop_failures: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
     impl EngineAdapter for BlockingEngine {
+        async fn probe_member(&self, proxy: &str, _: &str, _: &str) -> bool {
+            assert_ne!(
+                proxy, "outer",
+                "successful leaf should end the health check"
+            );
+            proxy == "leaf"
+        }
+
         async fn apply_config(&self, _config: &EngineConfig) -> Result<(), EngineError> {
             self.entered.notify_one();
             self.release.notified().await;
@@ -2563,8 +2916,19 @@ mod tests {
         }
 
         async fn stop(&self) -> Result<(), EngineError> {
-            self.running
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            use std::sync::atomic::Ordering::SeqCst;
+            self.running.store(false, SeqCst);
+            if let Ok(remaining) = self
+                .stop_failures
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            {
+                if remaining == 2 {
+                    // Let the next command supersede this install during cleanup.
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                return Err(EngineError::StopFailed("injected cleanup failure".into()));
+            }
             Ok(())
         }
 
@@ -2610,13 +2974,258 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_health_check_stops_at_first_success() {
+        let probes = ["outer", "leaf", "failed"].map(|proxy| super::GroupProbe {
+            proxy: proxy.into(),
+            ..Default::default()
+        });
+        assert!(super::nodes::probe_groups(&BlockingEngine::default(), &probes).await);
+    }
+
+    #[test]
+    fn pending_strategy_scans_take_turns_and_skip_stopped_nodes() {
+        let config = serde_json::json!({
+            "mode":"auto", "fallbackArgs":"-s1", "strategies":["-s1","-s2"],
+            "strategyTest":{"urls":["https://example.org/"]}
+        });
+        let specs = ["a", "b", "c"].map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "nodeId": id, "name": id, "type":"byedpi", "host":"127.0.0.1",
+                "port":2345, "udp":false, "files":{"config":config.to_string()}
+            }))
+            .unwrap()
+        });
+        let mut table = super::NodePolicyTable::default();
+        table.prepare(&specs, Default::default());
+        for id in ["a", "c"] {
+            table.mark_running(id);
+        }
+        for expected in ["a", "c", "a", "c"] {
+            let node = table.next_strategy_node("wifi", 0).unwrap();
+            assert_eq!(node.spec.node_id, expected);
+            node.select_network("wifi".into(), 0);
+            node.selection_pending = true;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_on_cold_start_does_not_launch_persisted_plan() {
+        let store = Arc::new(super::InMemoryCoordinatorStore::new());
+        let open = |engine: Arc<MockEngineAdapter>| {
+            RuntimeCoordinator::open(super::CoordinatorConfig {
+                instance_id: None,
+                host: Arc::new(MockPlatformHost::new("/tmp/coord-cold-invalid")),
+                store: store.clone(),
+                compiler: Arc::new(super::SyncCompilerAdapter {
+                    gate: Default::default(),
+                    inner: Arc::new(DefaultProfileCompiler::default()),
+                }),
+                engine,
+                transports: Arc::new(NoopTransportSupervisor),
+                platform: Arc::new(super::NoopPlatformLifecycle::default()),
+                effects: Arc::new(super::NoopPlatformEffects),
+                clock: Arc::new(super::SystemClock),
+                channel_capacity: 16,
+            })
+            .unwrap()
+        };
+        let first = open(Arc::new(MockEngineAdapter::new()));
+        first
+            .submit(RuntimeCommand {
+                operation_id: "start".into(),
+                method: RuntimeCommandMethod::Start,
+                input: Some(CompileInput::default()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            first.await_operation("start").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        first.shutdown().await.unwrap();
+
+        let engine = Arc::new(MockEngineAdapter::new());
+        let reopened = open(engine.clone());
+        let snapshot = reopened.snapshot();
+        assert!(snapshot.desired_running && snapshot.applied_running);
+        assert_eq!(snapshot.observed.state, RuntimeState::Unknown);
+        reopened
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: "invalid".into(),
+                method: "apply".into(),
+                input_raw: Some(r#"{"version":1,"profile":{"id":"b","text":"rules: ["}}"#.into()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .await_operation("invalid")
+                .await
+                .unwrap()
+                .error_code,
+            Some(ErrorCode::ProfileInvalid)
+        );
+        assert_eq!(engine.applied_generation(), None);
+        assert!(!engine.is_running());
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_after_superseded_install_restores_running_plan() {
+        superseded_install(false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_after_two_cleanup_failures_restores_running_plan() {
+        superseded_install(false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn stop_supersedes_rollback_after_invalid_profile() {
+        superseded_install(true, 0).await;
+    }
+
+    async fn superseded_install(stop_during_rollback: bool, cleanup_failures: usize) {
+        let engine = Arc::new(BlockingEngine::default());
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "inst-restore".to_owned(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-restore")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let submit = |id: &str, method: &str, input: &str| {
+            handle.submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: id.into(),
+                method: method.into(),
+                input_raw: Some(input.into()),
+                expected_generation: None,
+            })
+        };
+        let good = serde_json::to_string(&CompileInput::default()).unwrap();
+        submit("first", "connect", &good).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), engine.entered.notified())
+            .await
+            .unwrap();
+        engine.release.notify_one();
+        assert_eq!(
+            handle.await_operation("first").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Running);
+        engine
+            .stop_failures
+            .store(cleanup_failures, std::sync::atomic::Ordering::SeqCst);
+        submit(
+            "A",
+            "apply",
+            r#"{"version":1,"profile":{"id":"a","text":"rules: ['MATCH,REJECT']"}}"#,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), engine.entered.notified())
+            .await
+            .unwrap();
+        submit(
+            "B",
+            "apply",
+            r#"{"version":1,"profile":{"id":"b","text":"rules: ["}}"#,
+        )
+        .await
+        .unwrap();
+        engine.release.notify_one();
+        // The invalid second profile must restore the original plan.
+        tokio::time::timeout(Duration::from_secs(3), engine.entered.notified())
+            .await
+            .expect("rollback started");
+        if stop_during_rollback {
+            handle
+                .submit(RuntimeCommand {
+                    operation_id: "stop".into(),
+                    method: RuntimeCommandMethod::Stop,
+                    input: None,
+                })
+                .await
+                .unwrap();
+        }
+        engine.release.notify_one();
+        assert_eq!(
+            handle.await_operation("A").await.unwrap().status,
+            ReceiptStatus::Cancelled
+        );
+        let result = handle.await_operation("B").await.unwrap();
+        if stop_during_rollback {
+            assert_eq!(result.error_code, Some(ErrorCode::Superseded));
+            assert_eq!(
+                handle.await_operation("stop").await.unwrap().status,
+                ReceiptStatus::Succeeded
+            );
+            let snapshot = handle.snapshot();
+            assert!(!snapshot.desired_running && !snapshot.applied_running);
+            assert_eq!(snapshot.observed.state, RuntimeState::Stopped);
+        } else {
+            assert_eq!(result.error_code, Some(ErrorCode::ProfileInvalid));
+            let snapshot = handle.snapshot();
+            assert!(snapshot.desired_running && snapshot.applied_running);
+            assert_eq!(snapshot.applied_generation, 1);
+            assert_eq!(snapshot.observed.state, RuntimeState::Running);
+            let (applied, desired) = handle.runtime_inputs();
+            assert_eq!(desired, applied);
+        }
+        assert_eq!(
+            engine.running.load(std::sync::atomic::Ordering::SeqCst),
+            !stop_during_rollback
+        );
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_stops_still_count_towards_queue_capacity() {
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "stop-capacity".into(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-stop-capacity")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: Arc::new(MockEngineAdapter::new()),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let guard = handle.env.command_lock.lock().await;
+        for index in 0..=super::MAX_ACCEPTED_OPERATIONS {
+            let id = format!("stop-{index}");
+            handle
+                .submit(RuntimeCommand {
+                    operation_id: id.clone(),
+                    method: RuntimeCommandMethod::Stop,
+                    input: None,
+                })
+                .await
+                .unwrap();
+            assert!(handle.cancel(id).await.unwrap());
+        }
+        let overflow = handle
+            .submit(RuntimeCommand {
+                operation_id: "overflow".into(),
+                method: RuntimeCommandMethod::Stop,
+                input: None,
+            })
+            .await;
+        assert!(matches!(overflow, Err(CoordinatorError::QueueFull)));
+        drop(guard);
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn newer_stop_supersedes_blocked_apply_without_deadlock() {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let engine = Arc::new(BlockingEngine {
             entered: entered.clone(),
             release: release.clone(),
-            running: std::sync::atomic::AtomicBool::new(false),
+            ..Default::default()
         });
         let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
             instance_id: "inst-sup".to_owned(),
@@ -2640,6 +3249,22 @@ mod tests {
             .await
             .expect("apply entered");
 
+        for index in 1..=super::MAX_ACCEPTED_OPERATIONS {
+            let result = handle
+                .submit_engine_command(
+                    format!("queue-{index}"),
+                    flclashm_api::EngineCommand {
+                        method: "connections.close".into(),
+                        params: None,
+                    },
+                )
+                .await;
+            if index < super::MAX_ACCEPTED_OPERATIONS {
+                assert_eq!(result.unwrap().status, ReceiptStatus::Accepted);
+            } else {
+                assert!(matches!(result, Err(super::CoordinatorError::QueueFull)));
+            }
+        }
         handle
             .submit(RuntimeCommand {
                 operation_id: "preempt-stop".to_owned(),
@@ -2655,6 +3280,13 @@ mod tests {
         assert_eq!(slow_rc.status, ReceiptStatus::Cancelled);
         assert_eq!(slow_rc.error_code, Some(ErrorCode::Superseded));
 
+        for index in 1..super::MAX_ACCEPTED_OPERATIONS {
+            let result = handle
+                .await_operation(format!("queue-{index}"))
+                .await
+                .unwrap();
+            assert_eq!(result.status, ReceiptStatus::Cancelled);
+        }
         let stop_rc = handle.await_operation("preempt-stop").await.unwrap();
         assert_eq!(stop_rc.status, ReceiptStatus::Succeeded);
         handle.shutdown().await.unwrap();
@@ -2712,6 +3344,24 @@ mod tests {
         let bad_rc = handle.await_operation("op-bad-input").await.unwrap();
         assert_eq!(bad_rc.status, ReceiptStatus::Failed);
         assert_eq!(bad_rc.error_code, Some(ErrorCode::ProfileInvalid));
+        assert_eq!(handle.runtime_inputs(), (applied_in, desired_in));
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "start-after-invalid-apply".into(),
+                method: RuntimeCommandMethod::Start,
+                input: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle
+                .await_operation("start-after-invalid-apply")
+                .await
+                .unwrap()
+                .status,
+            ReceiptStatus::Succeeded
+        );
+        assert!(engine.is_running());
 
         // `forget` must clear applied plan and desired state without compiling.
         handle
@@ -2867,7 +3517,7 @@ mod tests {
         let engine = Arc::new(BlockingEngine {
             entered: entered.clone(),
             release: release.clone(),
-            running: std::sync::atomic::AtomicBool::new(false),
+            ..Default::default()
         });
         let store = Arc::new(super::FileCoordinatorStore::new(&dir).unwrap());
         let handle = RuntimeCoordinator::open(super::CoordinatorConfig {
@@ -2875,6 +3525,7 @@ mod tests {
             host: Arc::new(MockPlatformHost::new(&dir)),
             store: store.clone(),
             compiler: Arc::new(super::SyncCompilerAdapter {
+                gate: Default::default(),
                 inner: Arc::new(DefaultProfileCompiler::default()),
             }),
             engine,
@@ -2913,6 +3564,7 @@ mod tests {
             host: Arc::new(MockPlatformHost::new(&dir)),
             store: Arc::new(super::FileCoordinatorStore::new(&dir).unwrap()),
             compiler: Arc::new(super::SyncCompilerAdapter {
+                gate: Default::default(),
                 inner: Arc::new(DefaultProfileCompiler::default()),
             }),
             engine: Arc::new(MockEngineAdapter::new()),
@@ -2972,6 +3624,7 @@ mod tests {
             host: Arc::new(MockPlatformHost::new("/tmp/coord-commit-rollback")),
             store: store.clone(),
             compiler: Arc::new(super::SyncCompilerAdapter {
+                gate: Default::default(),
                 inner: Arc::new(DefaultProfileCompiler::default()),
             }),
             engine: engine.clone(),
@@ -3072,6 +3725,7 @@ mod tests {
             host: Arc::new(MockPlatformHost::new("/tmp/coord-hold-release")),
             store: Arc::new(super::InMemoryCoordinatorStore::new()),
             compiler: Arc::new(super::SyncCompilerAdapter {
+                gate: Default::default(),
                 inner: Arc::new(DefaultProfileCompiler::default()),
             }),
             engine: Arc::new(MockEngineAdapter::new()),
@@ -3238,6 +3892,7 @@ mod tests {
             host: Arc::new(MockPlatformHost::new("/tmp/coord-sel-close")),
             store: Arc::new(super::InMemoryCoordinatorStore::new()),
             compiler: Arc::new(super::SyncCompilerAdapter {
+                gate: Default::default(),
                 inner: Arc::new(DefaultProfileCompiler::default()),
             }),
             engine: engine.clone(),
@@ -3354,6 +4009,233 @@ mod tests {
             &["connections.close".to_owned()]
         );
 
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn leaving_excluded_wifi_recovers_after_failed_suspend_and_rollback() {
+        failed_network_suspend(2).await;
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_restart_vpn_on_excluded_wifi() {
+        failed_network_suspend(1).await;
+    }
+
+    async fn failed_network_suspend(cleanup_failures: usize) {
+        let engine = Arc::new(BlockingEngine::default());
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "failed-suspend".into(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-failed-suspend")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let network = |seq: u64, ssid: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind":"network", "seq":seq, "available":true, "validated":true,
+                "transport":"wifi", "ssid":ssid, "scope":ssid,
+            }))
+            .unwrap()
+        };
+        engine.release.notify_one();
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: super::API_VERSION,
+                operation_id: "connect".into(),
+                method: "connect".into(),
+                input_raw: Some(r#"{"version":1,"settings":{"excludeSSIDs":["Office"]}}"#.into()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("connect").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        let mut updates = handle.subscribe();
+        engine
+            .stop_failures
+            .store(cleanup_failures, std::sync::atomic::Ordering::SeqCst);
+        engine.release.notify_one();
+        handle.platform_event(&network(1, "Office")).await.unwrap();
+        let failed = tokio::time::timeout(
+            Duration::from_secs(3),
+            updates.wait_for(|snap| snap.observed.state == RuntimeState::Stopped),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert!(!failed.suspended && failed.desired_running);
+        assert_eq!(
+            handle
+                .await_operation(failed.operation_id.unwrap())
+                .await
+                .unwrap()
+                .status,
+            ReceiptStatus::Failed
+        );
+
+        engine.release.notify_one();
+        handle.platform_event(&network(2, "Home")).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            updates.wait_for(|snap| {
+                snap.observed.state == RuntimeState::Running && snap.operation_id.is_none()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_recovery_retries_after_transient_failure_and_cancels_on_stop() {
+        let engine = Arc::new(MockEngineAdapter::new());
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "net-retry".into(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-net-retry")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let wait_snap = |pred: fn(&super::RuntimeSnapshot) -> bool| {
+            let h = handle.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(6), async {
+                    while !pred(&h.snapshot()) {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: super::API_VERSION,
+                operation_id: "connect".into(),
+                method: "connect".into(),
+                input_raw: Some(r#"{"version":1,"settings":{"excludeSSIDs":["Office"]}}"#.into()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("connect").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        let net = |seq: u64, ssid: Option<&str>, transport: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind": "network",
+                "seq": seq,
+                "available": true,
+                "validated": true,
+                "ssid": ssid,
+                "transport": transport,
+                "scope": format!("{transport}:{}", ssid.unwrap_or("none")),
+            }))
+            .unwrap()
+        };
+
+        // 1. Enter excluded Wi-Fi -> suspends while desired.running stays true.
+        assert!(
+            handle
+                .platform_event(&net(1, Some("Office"), "wifi"))
+                .await
+                .unwrap()
+        );
+        wait_snap(|s| s.suspended && s.operation_id.is_none()).await;
+        assert!(handle.snapshot().desired_running);
+
+        // 2. Leave excluded Wi-Fi with one transient apply failure -> retries and recovers.
+        engine.set_fail_next_apply(Some("transient handover error".into()));
+        let gen_suspended = handle.snapshot().generation;
+        assert!(
+            handle
+                .platform_event(&net(2, None, "cellular"))
+                .await
+                .unwrap()
+        );
+        let failed_op = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = handle.snapshot();
+                if snap.generation > gen_suspended
+                    && let Some(op_id) = snap.operation_id
+                {
+                    break op_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handle.await_operation(failed_op).await.unwrap().status,
+            ReceiptStatus::Failed
+        );
+        assert!(handle.snapshot().suspended);
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Stopped);
+        wait_snap(|s| !s.suspended && s.observed.state == RuntimeState::Running).await;
+
+        // 3. Re-enter excluded Wi-Fi, leave with failure, then explicit Stop cancels retry.
+        assert!(
+            handle
+                .platform_event(&net(3, Some("Office"), "wifi"))
+                .await
+                .unwrap()
+        );
+        wait_snap(|s| s.suspended && s.operation_id.is_none()).await;
+        engine.set_fail_next_apply(Some("transient error before stop".into()));
+        let gen_before_fail = handle.snapshot().generation;
+        assert!(
+            handle
+                .platform_event(&net(4, None, "cellular"))
+                .await
+                .unwrap()
+        );
+        let failed_op2 = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = handle.snapshot();
+                if snap.generation > gen_before_fail
+                    && let Some(op_id) = snap.operation_id
+                {
+                    break op_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handle.await_operation(failed_op2).await.unwrap().status,
+            ReceiptStatus::Failed
+        );
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "stop-cancels-retry".into(),
+                method: RuntimeCommandMethod::Stop,
+                input: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle
+                .await_operation("stop-cancels-retry")
+                .await
+                .unwrap()
+                .status,
+            ReceiptStatus::Succeeded
+        );
+        let gen_after_stop = handle.snapshot().generation;
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert_eq!(handle.snapshot().generation, gen_after_stop);
+        assert!(!handle.snapshot().desired_running);
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Stopped);
         handle.shutdown().await.unwrap();
     }
 }

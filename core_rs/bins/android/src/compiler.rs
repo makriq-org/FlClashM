@@ -57,6 +57,7 @@ pub struct AndroidProfileCompiler {
     rt: tokio::runtime::Handle,
     validate_via_host: bool,
     refresh_attempts: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    compile_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AndroidProfileCompiler {
@@ -88,6 +89,7 @@ impl AndroidProfileCompiler {
             rt,
             validate_via_host,
             refresh_attempts: Arc::new(Mutex::new(HashMap::new())),
+            compile_gate: Default::default(),
         }
     }
 
@@ -104,6 +106,7 @@ impl AndroidProfileCompiler {
             rt: self.rt.clone(),
             validate_via_host: self.validate_via_host,
             refresh_attempts: Arc::clone(&self.refresh_attempts),
+            compile_gate: self.compile_gate.clone(),
         }
     }
 
@@ -496,15 +499,19 @@ impl AsyncPlanCompiler for AndroidProfileCompiler {
         if cancel.is_cancelled() {
             return Err(CompilerError::ValidationFailed("cancelled".to_owned()));
         }
+        // Stop may supersede an apply while its blocking work is still unwinding.
+        // Fence the next compilation without holding the coordinator's command mutex on Stop.
+        let permit = self.compile_gate.clone().lock_owned().await;
         let compile_input: CompileInput = if input.is_null() {
             CompileInput::default()
         } else {
-            serde_json::from_value(input.clone())
+            <CompileInput as serde::Deserialize>::deserialize(input)
                 .map_err(|err| CompilerError::InvalidJson(err.to_string()))?
         };
 
         let worker = self.with_shared_refresh_state();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             worker.compile_sync(&compile_input, generation, Some(&cancel))
         })
         .await

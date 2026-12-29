@@ -71,39 +71,7 @@ pub fn wake_backoff(failures: u32) -> Duration {
     delay.min(CAP)
 }
 
-/// Snapshot of a single proxy group in the engine's live routing graph.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutingGroup {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub members: Vec<String>,
-    #[serde(default)]
-    pub now: String,
-    #[serde(default)]
-    pub fixed: String,
-    #[serde(default)]
-    pub test_url: String,
-    #[serde(default)]
-    pub expected_status: String,
-    #[serde(default)]
-    pub alive: BTreeMap<String, bool>,
-}
-
-/// Snapshot of the engine's live routing graph used for pure demand evaluation.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutingGraph {
-    #[serde(default)]
-    pub mode: String,
-    #[serde(default)]
-    pub roots: Vec<String>,
-    #[serde(default)]
-    pub groups: BTreeMap<String, RoutingGroup>,
-    #[serde(default)]
-    pub dialer_proxies: BTreeMap<String, String>,
-}
+pub use flclashm_engine::{RoutingGraph, RoutingGroup};
 
 /// Live coordinator state of one heavy node supplied to [`compute_node_demand`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

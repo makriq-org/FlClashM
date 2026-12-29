@@ -910,6 +910,57 @@ struct PlatformActionSpec {
     expect: Option<SnapshotCheck>,
 }
 
+#[tokio::test]
+async fn maintenance_runs_watchdog_and_screen_grace_without_ui_or_tick_commands() {
+    let tmp = TestTempDir::new();
+    let clock = Arc::new(ManualClock::default());
+    let host = Arc::new(TestHost::new());
+    let coord = open_coordinator(
+        Arc::new(FileCoordinatorStore::new(tmp.path()).unwrap()),
+        host.clone(),
+        clock.clone(),
+        tmp.path(),
+    );
+    coord
+        .submit_raw(RawRuntimeCommand {
+            api_version: API_VERSION,
+            operation_id: "connect".into(),
+            method: "connect".into(),
+            input_raw: Some(r#"{"nodes":[]}"#.into()),
+            expected_generation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        coord.await_operation("connect").await.unwrap().status,
+        ReceiptStatus::Succeeded
+    );
+
+    // Advance the policy clock before the worker gets the notification.
+    for (seq, screen_on, elapsed, effect) in [
+        (1, true, 901, "health.probe"),
+        (2, false, 121, "awake.false"),
+    ] {
+        let before = host.call_count(effect);
+        let event = serde_json::from_value(serde_json::json!({
+            "kind": "screen", "seq": seq, "screenOn": screen_on,
+        }))
+        .unwrap();
+        assert!(coord.platform_event(&event).await.unwrap());
+        assert_eq!(host.call_count(effect), before);
+        clock.advance_secs(elapsed);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while host.call_count(effect) == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background effect");
+        assert_eq!(host.call_count(effect), before + 1);
+    }
+    coord.shutdown().await.unwrap();
+}
+
 async fn run_platform_events_fixture(fixture: &CoordinatorFixture) {
     // Part 1: networkScenario
     {

@@ -196,8 +196,51 @@ struct ActiveOpControl {
     committing: bool,
 }
 
+// A validator or host callback can unwind. Never leave close() waiting for
+// an operation that no longer has a worker.
+struct ActiveOperation<'a> {
+    service: &'a BackendService,
+    id: &'a str,
+    cancelled: Arc<AtomicBool>,
+    reset_generation: u64,
+}
+
+impl ActiveOperation<'_> {
+    // Acquire only after downloads and parsing, immediately before the first write.
+    // The guard excludes reset during mutation. The committing flag lasts through
+    // receipt persistence so close cannot return between those two writes.
+    fn begin_commit(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, ()>, crate::subscriptions::SubscriptionError> {
+        let read = self
+            .service
+            .reset_barrier
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.service
+            .enter_irreversible_commit(self.id, &self.cancelled, self.reset_generation)?;
+        Ok(read)
+    }
+}
+
+impl Drop for ActiveOperation<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.service.state)
+            .active_ops
+            .remove(self.id);
+        self.service.op_cv.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServicePhase {
+    Open,
+    Closing,
+    Closed,
+}
+
 struct ServiceState {
-    closed: bool,
+    phase: ServicePhase,
     journal: ApplicationJournal,
     app_receipts: BTreeMap<String, Receipt>,
     app_receipt_order: VecDeque<String>,
@@ -429,7 +472,7 @@ impl BackendService {
             notice_lock: Mutex::new(()),
             op_cv: Condvar::new(),
             state: Mutex::new(ServiceState {
-                closed: false,
+                phase: ServicePhase::Open,
                 journal,
                 app_receipts,
                 app_receipt_order,
@@ -439,6 +482,7 @@ impl BackendService {
                 known_runtime_op_order: VecDeque::new(),
             }),
         };
+        service.runtime.publish_catalog(service.profiles.revision());
         if !options.defer_boot_resume {
             service.run_boot_resume()?;
         }
@@ -581,9 +625,10 @@ impl BackendService {
 
     /// Returns a point-in-time API v1 [`Snapshot`].
     pub fn snapshot(&self) -> Result<Snapshot, ServiceError> {
-        let catalog = self.profiles.snapshot();
+        let event_seq = self.event_sequence.load(Ordering::SeqCst);
         let runtime = self.runtime.snapshot();
-        let seq = self.event_sequence.load(Ordering::SeqCst).max(runtime.seq);
+        let catalog = self.profiles.snapshot();
+        let seq = event_seq.max(runtime.seq);
         Ok(Snapshot {
             api_version: API_VERSION,
             seq,
@@ -839,7 +884,8 @@ impl BackendService {
             at,
             |key, expire| {
                 let guard = lock_unpoisoned(&self.state);
-                guard.journal.subscription_notices.get(key).copied() == Some(expire)
+                guard.phase != ServicePhase::Open
+                    || guard.journal.subscription_notices.get(key).copied() == Some(expire)
             },
             |key, expire, profile_count, profile_ids| {
                 let mut guard = lock_unpoisoned(&self.state);
@@ -853,6 +899,28 @@ impl BackendService {
             },
         )?;
         Ok(())
+    }
+
+    /// Run one maintenance pass on the service worker, even with no attached UI.
+    pub fn maintenance_tick(&self) {
+        if lock_unpoisoned(&self.state).phase != ServicePhase::Open
+            || self.resetting.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let now = self.clock.now();
+        let _ = self.check_notices(now);
+        for (id, revision) in self.subscriptions.due_revisions(now) {
+            if lock_unpoisoned(&self.state).phase != ServicePhase::Open {
+                break;
+            }
+            self.dispatch_application_command(
+                new_id("refresh"),
+                ApplicationCommandMethod::SubscriptionRefresh,
+                Some(json!({"profileId": id, "deviceHeaders": true})),
+                Some(revision),
+            );
+        }
     }
 
     /// Processes a host platform event (including network scenario rules).
@@ -869,7 +937,7 @@ impl BackendService {
             let Some(receipt) = guard.app_receipts.get(operation_id) else {
                 return Err("unknown application operation".to_owned());
             };
-            if receipt.status != ReceiptStatus::Accepted || guard.closed {
+            if receipt.status != ReceiptStatus::Accepted || guard.phase == ServicePhase::Closed {
                 return Ok(receipt.clone());
             }
             guard = self
@@ -886,17 +954,27 @@ impl BackendService {
             .map_err(|err| err.message)
     }
 
-    /// Marks the service closed so further requests fail with `backend_closed`.
+    /// Stop admitting requests immediately. Downloads can finish after close,
+    /// but a profile commit owns the journal until its final receipt is recorded.
     pub fn close(&self) {
-        self.link_session.close();
-        {
-            let mut guard = lock_unpoisoned(&self.state);
-            guard.closed = true;
-            for op in guard.active_ops.values() {
-                op.cancelled.store(true, Ordering::SeqCst);
-            }
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.phase == ServicePhase::Closed {
+            return;
         }
+        guard.phase = ServicePhase::Closing;
+        for op in guard.active_ops.values().filter(|op| !op.committing) {
+            op.cancelled.store(true, Ordering::SeqCst);
+        }
+        guard = self
+            .op_cv
+            .wait_while(guard, |state| {
+                state.active_ops.values().any(|op| op.committing)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.phase = ServicePhase::Closed;
+        drop(guard);
         self.op_cv.notify_all();
+        self.link_session.close();
     }
 
     /// Transport-independent JSON boundary matching Go `service.App.Handle`.
@@ -965,7 +1043,7 @@ impl BackendService {
             ));
         }
 
-        if lock_unpoisoned(&self.state).closed {
+        if lock_unpoisoned(&self.state).phase != ServicePhase::Open {
             return serialize_response(&ResponseEnvelope::<Value>::err(
                 raw_req.operation_id,
                 ApiError {
@@ -1010,7 +1088,7 @@ impl BackendService {
                 self.dispatch_runtime_command(op_id, cmd, request.params)
             }
             ApiMethod::ApplicationCommand(cmd) => {
-                self.dispatch_application_command(op_id, cmd, request.params)
+                self.dispatch_application_command(op_id, cmd, request.params, None)
             }
         }
     }
@@ -1458,29 +1536,19 @@ impl BackendService {
         }
 
         let rt_snap = self.runtime.snapshot();
-        let mapped_method = match command {
-            RuntimeCommandMethod::Toggle => {
-                if rt_snap.desired_running {
-                    "stop"
-                } else {
-                    "connect"
-                }
-            }
-            RuntimeCommandMethod::Start => "connect",
-            RuntimeCommandMethod::Apply => "apply",
-            RuntimeCommandMethod::Restart => "restart",
-            RuntimeCommandMethod::Stop => "stop",
-            RuntimeCommandMethod::Recover => "recover",
-        };
+        let canonical = crate::runtime_delegate::canonical_runtime_method;
+        let mapped_method = canonical(command.as_str(), rt_snap.desired_running);
 
         if let Some(existing) = self.runtime.operation(&op_id) {
             reservation.mark_committed();
-            if command != RuntimeCommandMethod::Toggle
-                && existing
-                    .method
-                    .as_deref()
-                    .is_some_and(|m| m != mapped_method && m != command.as_str())
-            {
+            if existing.method.as_deref().is_none_or(|method| {
+                let prior = canonical(method, rt_snap.desired_running);
+                if command == RuntimeCommandMethod::Toggle {
+                    !matches!(prior, "connect" | "stop")
+                } else {
+                    prior != mapped_method
+                }
+            }) {
                 return rejected(
                     op_id,
                     ErrorCode::Failed,
@@ -1522,7 +1590,7 @@ impl BackendService {
 
         match self
             .runtime
-            .submit_runtime(&op_id, command.as_str(), input, expected_gen)
+            .submit_runtime(&op_id, mapped_method, input, expected_gen)
         {
             Ok(receipt) => {
                 reservation.mark_committed();
@@ -1540,6 +1608,7 @@ impl BackendService {
         op_id: String,
         command: ApplicationCommandMethod,
         params: Option<Value>,
+        scheduled_revision: Option<u64>,
     ) -> ResponseEnvelope<Value> {
         // Capture `reset_generation` BEFORE checking `resetting` so a concurrent
         // `data.reset` that completes before we acquire `self.state` below is always
@@ -1640,6 +1709,9 @@ impl BackendService {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
             let mut guard = lock_unpoisoned(&self.state);
+            if guard.phase != ServicePhase::Open {
+                return rejected(op_id, ErrorCode::Closed, "backend closed");
+            }
             if self.resetting.load(Ordering::SeqCst)
                 || self.reset_generation.load(Ordering::SeqCst) != start_reset_gen
             {
@@ -1694,13 +1766,14 @@ impl BackendService {
             );
         }
 
-        let outcome = self.perform_application_command(
-            command,
-            params_obj,
-            &op_id,
-            &cancel_flag,
-            start_reset_gen,
-        );
+        let active = ActiveOperation {
+            service: self,
+            id: &op_id,
+            cancelled: cancel_flag,
+            reset_generation: start_reset_gen,
+        };
+        let outcome =
+            self.perform_application_command(command, params_obj, &active, scheduled_revision);
         let mut final_receipt = match outcome {
             Ok(mut r) => {
                 r.operation_id = op_id.clone();
@@ -1730,7 +1803,18 @@ impl BackendService {
 
         {
             let mut guard = lock_unpoisoned(&self.state);
-            guard.active_ops.remove(&op_id);
+            // Only irreversible commits can finalize during shutdown. A late
+            // download must never overwrite a reopened service's journal.
+            let may_finalize = match guard.phase {
+                ServicePhase::Open => true,
+                ServicePhase::Closing => {
+                    guard.active_ops.get(&op_id).is_some_and(|op| op.committing)
+                }
+                ServicePhase::Closed => false,
+            };
+            if !may_finalize {
+                return rejected(op_id.clone(), ErrorCode::Closed, "backend closed");
+            }
             if let Some(existing) = guard.app_receipts.get(&op_id)
                 && existing.status == ReceiptStatus::Cancelled
             {
@@ -1767,8 +1851,8 @@ impl BackendService {
                         .collect();
                 }
             }
-            self.op_cv.notify_all();
         }
+        drop(active);
         self.publish_event();
         ok_serialized(op_id, &final_receipt)
     }
@@ -1777,10 +1861,12 @@ impl BackendService {
         &self,
         command: ApplicationCommandMethod,
         params: Value,
-        op_id: &str,
-        cancel_flag: &Arc<AtomicBool>,
-        start_reset_gen: u64,
+        active: &ActiveOperation<'_>,
+        scheduled_revision: Option<u64>,
     ) -> Result<Receipt, CommandFailure> {
+        let op_id = active.id;
+        let cancel_flag = &active.cancelled;
+        let start_reset_gen = active.reset_generation;
         let mut result = Receipt::accepted(op_id, command.as_str());
         let mut should_apply = false;
 
@@ -1799,6 +1885,7 @@ impl BackendService {
                 };
                 let close_before =
                     app_close_connections(self.profiles.setting("appSetting").as_ref());
+                let _read = active.begin_commit()?;
                 let ownership_changed =
                     self.patch_settings_with_ownership_change(&patch, p.expected_revision)?;
                 should_apply = ownership_changed;
@@ -1864,8 +1951,7 @@ impl BackendService {
                     }
                 };
                 let metadata_keys: Vec<String> = metadata.keys().cloned().collect();
-                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                let _read = active.begin_commit()?;
                 let record = if let Some(source) = &p.source {
                     metadata.insert(
                         "lastUpdateDate".to_owned(),
@@ -1923,6 +2009,7 @@ impl BackendService {
                 let p: Params = decode_params(Some(params)).map_err(CommandFailure::failed)?;
                 let uses = self.current_uses_profile(&p.profile_id);
                 let mut stop_op_id: Option<String> = None;
+                let _read = active.begin_commit()?;
                 let changed = self.profiles.delete_with_selection(
                     &p.profile_id,
                     p.expected_revision,
@@ -1954,6 +2041,7 @@ impl BackendService {
                     profile_id: Option<String>,
                 }
                 let p: Params = decode_params(Some(params)).map_err(CommandFailure::failed)?;
+                let _read = active.begin_commit()?;
                 if let Some(pid) = &p.profile_id {
                     let record = self.profiles.get(pid)?;
                     result.profile_id = Some(pid.clone());
@@ -1983,6 +2071,7 @@ impl BackendService {
                     expected_revision: u64,
                 }
                 let p: Params = decode_params(Some(params)).map_err(CommandFailure::failed)?;
+                let _read = active.begin_commit()?;
                 self.profiles.reorder(&p.profile_ids, p.expected_revision)?;
             }
             ApplicationCommandMethod::ProfileValidate => {
@@ -2095,9 +2184,8 @@ impl BackendService {
                 return self.perform_application_command(
                     ApplicationCommandMethod::ProfilePut,
                     nested,
-                    op_id,
-                    cancel_flag,
-                    start_reset_gen,
+                    active,
+                    None,
                 );
             }
             ApplicationCommandMethod::ProfileImportUrl => {
@@ -2142,10 +2230,10 @@ impl BackendService {
                 let record = self.subscriptions.import_with_commit(
                     metadata,
                     send_headers,
+                    Some(Arc::clone(cancel_flag)),
                     check_alive,
                     |meta, src, expected_rev| {
-                        let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                        self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                        let _read = active.begin_commit()?;
                         self.profiles
                             .put(meta, src, expected_rev)
                             .map_err(Into::into)
@@ -2193,10 +2281,11 @@ impl BackendService {
                 let record = self.subscriptions.update_with_commit(
                     &p.profile_id,
                     send_headers,
+                    scheduled_revision,
+                    Some(Arc::clone(cancel_flag)),
                     check_alive,
                     |meta, src, expected_rev| {
-                        let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                        self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                        let _read = active.begin_commit()?;
                         self.profiles
                             .put(meta, src, expected_rev)
                             .map_err(Into::into)
@@ -2237,6 +2326,7 @@ impl BackendService {
                 if id.is_empty() {
                     return Err(CommandFailure::failed("no active profile"));
                 }
+                let _read = active.begin_commit()?;
                 for attempt in 0..8 {
                     let record = self.profiles.metadata(&id)?;
                     let mut selected = extract_string_map(record.metadata.get("selectedMap"));
@@ -2316,6 +2406,7 @@ impl BackendService {
                         .map_err(|err| CommandFailure::failed(err.to_string()))?
                 };
                 let mut stop_op_id: Option<String> = None;
+                let _read = active.begin_commit()?;
                 self.profiles.replace_authoring_transaction(
                     cols,
                     &p.profiles,
@@ -2340,18 +2431,18 @@ impl BackendService {
                 should_apply = true;
             }
             ApplicationCommandMethod::AuthoringImport => {
-                let imported = self.import_authoring(params)?;
+                let imported = self.import_authoring(params, active)?;
                 let pid = imported.profile_id.clone().unwrap_or_default();
                 result = imported;
                 should_apply = self.is_current(&pid);
             }
             ApplicationCommandMethod::AuthoringCopyProxy => {
-                return self.copy_proxy(params, op_id);
+                return self.copy_proxy(params, active);
             }
             ApplicationCommandMethod::ResourcePut
             | ApplicationCommandMethod::ResourceRefresh
             | ApplicationCommandMethod::AuthoringResourceUpdate => {
-                result = self.resource_mutation(command, params, op_id)?;
+                result = self.resource_mutation(command, params, active)?;
                 should_apply = true;
             }
             ApplicationCommandMethod::ProviderExport
@@ -2398,8 +2489,7 @@ impl BackendService {
                     .store
                     .storage_dir()
                     .map(|_| self.host.paths().profiles_dir.as_path());
-                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                let _read = active.begin_commit()?;
                 restore_backup(
                     &self.profiles,
                     &self.blobs,
@@ -2517,6 +2607,7 @@ impl BackendService {
                         .reset_barrier
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
+                    self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
                     {
                         let mut guard = lock_unpoisoned(&self.state);
                         self.reset_generation.fetch_add(1, Ordering::SeqCst);
@@ -2602,7 +2693,8 @@ impl BackendService {
         start_reset_gen: u64,
     ) -> Result<(), crate::subscriptions::SubscriptionError> {
         let mut guard = lock_unpoisoned(&self.state);
-        if cancel_flag.load(Ordering::SeqCst)
+        if guard.phase != ServicePhase::Open
+            || cancel_flag.load(Ordering::SeqCst)
             || guard
                 .app_receipts
                 .get(op_id)
@@ -2724,8 +2816,9 @@ impl BackendService {
         &self,
         command: ApplicationCommandMethod,
         params: Value,
-        op_id: &str,
+        active: &ActiveOperation<'_>,
     ) -> Result<Receipt, CommandFailure> {
+        let op_id = active.id;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -2886,6 +2979,7 @@ impl BackendService {
             patch.insert("icons".to_owned(), Value::Array(icons));
         }
 
+        let _read = active.begin_commit()?;
         self.profiles.put_resource(&p.collection, &id, patch, rev)?;
         let mut receipt = Receipt::accepted(op_id, command.as_str());
         receipt.revision = Some(rev + 1);
@@ -3017,7 +3111,12 @@ impl BackendService {
         Ok(receipt)
     }
 
-    fn copy_proxy(&self, params: Value, op_id: &str) -> Result<Receipt, CommandFailure> {
+    fn copy_proxy(
+        &self,
+        params: Value,
+        active: &ActiveOperation<'_>,
+    ) -> Result<Receipt, CommandFailure> {
+        let op_id = active.id;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -3072,6 +3171,7 @@ impl BackendService {
             .entry("customProxies".to_owned())
             .or_default()
             .push(row);
+        let _read = active.begin_commit()?;
         self.profiles
             .replace_authoring(snapshot.collections, snapshot.revision)?;
 
@@ -3080,7 +3180,11 @@ impl BackendService {
         Ok(receipt)
     }
 
-    fn import_authoring(&self, params: Value) -> Result<Receipt, CommandFailure> {
+    fn import_authoring(
+        &self,
+        params: Value,
+        active: &ActiveOperation<'_>,
+    ) -> Result<Receipt, CommandFailure> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -3634,6 +3738,7 @@ impl BackendService {
         });
 
         let selected = p.select.then_some(id.as_str());
+        let _read = active.begin_commit()?;
         self.profiles
             .import_authoring(records, collections, snapshot.revision, selected)?;
 
@@ -3863,6 +3968,9 @@ impl BackendService {
     }
 
     fn persist_journal_locked(&self, guard: &mut ServiceState) -> Result<(), StorageError> {
+        if guard.phase == ServicePhase::Closed {
+            return Err(StorageError::Backend("backend closed".to_owned()));
+        }
         guard.journal.receipts = guard
             .app_receipt_order
             .iter()
@@ -3872,6 +3980,9 @@ impl BackendService {
     }
 
     fn publish_event(&self) {
+        if self.runtime.publish_catalog(self.profiles.revision()) {
+            return;
+        }
         let seq = self.event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let event = BackendEvent {
             api_version: API_VERSION,

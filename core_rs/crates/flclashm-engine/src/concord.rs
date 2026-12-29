@@ -293,6 +293,7 @@ pub struct ConcordEngineAdapter {
     last_dns: StdMutex<Vec<String>>,
     self_weak: StdRwLock<Weak<Self>>,
     current_raw_config: StdRwLock<Map<String, Value>>,
+    routing_base: std::sync::Mutex<Option<crate::RoutingGraph>>,
     current_core_state: StdRwLock<Value>,
     current_test_url: StdRwLock<String>,
     proxy_descriptions: StdRwLock<HashMap<String, String>>,
@@ -361,6 +362,7 @@ impl ConcordEngineAdapter {
             last_dns: StdMutex::new(Vec::new()),
             self_weak: StdRwLock::new(Weak::new()),
             current_raw_config: StdRwLock::new(Map::new()),
+            routing_base: std::sync::Mutex::new(None),
             current_core_state: StdRwLock::new(Value::Null),
             current_test_url: StdRwLock::new("https://www.gstatic.com/generate_204".to_owned()),
             proxy_descriptions: StdRwLock::new(HashMap::new()),
@@ -1082,6 +1084,10 @@ impl ConcordEngineAdapter {
         self.tun_active.store(false, Ordering::SeqCst);
         self.tun_started_at_ms.store(0, Ordering::SeqCst);
         self.internal_socks_port.store(0, Ordering::SeqCst);
+        self.routing_base
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         self.current_raw_config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1281,6 +1287,10 @@ impl EngineAdapter for ConcordEngineAdapter {
             .current_raw_config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = raw_config;
+        self.routing_base
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         *self
             .current_core_state
             .write()
@@ -1403,6 +1413,105 @@ impl EngineAdapter for ConcordEngineAdapter {
             self.check_ingress().await?;
         }
         Ok(true)
+    }
+
+    fn routing_snapshot(&self) -> (crate::RoutingGraph, Vec<Vec<String>>) {
+        let config = self
+            .current_raw_config
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        // A plan can contain hundreds of thousands of rules. Only the group
+        // choices, health, mode and connection chains can change between applies.
+        let mut graph = self
+            .routing_base
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(|| {
+                let mut graph = crate::RoutingGraph {
+                    roots: self
+                        .engine
+                        .rules()
+                        .into_iter()
+                        .filter(|r| !r.disabled)
+                        .map(|r| r.target)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                };
+                for profile in config
+                    .get("proxies")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let (Some(name), Some(dialer)) =
+                        (profile["name"].as_str(), profile["dialer-proxy"].as_str())
+                    {
+                        graph
+                            .dialer_proxies
+                            .insert(name.to_owned(), dialer.to_owned());
+                    }
+                }
+                graph
+            })
+            .clone();
+        graph.mode = config
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("rule")
+            .to_owned();
+        drop(config);
+        let alive: HashMap<_, _> = self
+            .engine
+            .node_states(None)
+            .into_iter()
+            .map(|s| (s.name, s.health.alive))
+            .collect();
+        for (name, view) in self.engine.proxy_views().proxies {
+            let ProxyView::Group(group) = view else {
+                continue;
+            };
+            let kind = match group.kind {
+                "URLTest" | "Smart" => "url-test",
+                "LoadBalance" | "Relay" => "load-balance",
+                kind => kind,
+            };
+            let members: Vec<_> = group
+                .all
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
+            graph.groups.insert(
+                name.to_string(),
+                crate::RoutingGroup {
+                    kind: kind.to_owned(),
+                    now: group.now.unwrap_or_default(),
+                    fixed: group.fixed.unwrap_or_default(),
+                    test_url: group.test_url,
+                    expected_status: group.expected_status.unwrap_or_default(),
+                    alive: members
+                        .iter()
+                        .filter_map(|m| alive.get(m.as_str()).map(|a| (m.clone(), *a)))
+                        .collect(),
+                    members,
+                },
+            );
+        }
+        let connections = self
+            .engine
+            .connections()
+            .into_iter()
+            .map(|rec| rec.chains.iter().map(|hop| hop.to_string()).collect())
+            .collect();
+        (graph, connections)
+    }
+
+    async fn probe_member(&self, proxy: &str, url: &str, status: &str) -> bool {
+        self.delay_test(proxy, url, Duration::from_secs(5), Some(status))
+            .await
+            .is_ok_and(|r| r.value > 0)
     }
 
     async fn live_selections(&self) -> Option<BTreeMap<String, String>> {

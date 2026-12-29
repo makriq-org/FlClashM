@@ -383,6 +383,31 @@ fn map_coordinator_err(err: CoordinatorError) -> RuntimeDelegateError {
 }
 
 impl RuntimeDelegate for CoordinatorRuntimeDelegate {
+    fn publish_catalog(&self, revision: u64) -> bool {
+        self.coordinator.publish_catalog(revision);
+        true
+    }
+
+    fn restart_node(&self, name: &str) -> Result<(), RuntimeDelegateError> {
+        let handle = self.coordinator.clone();
+        let name = name.to_owned();
+        self.block_sync(async move { handle.restart_node(&name).await })
+            .map_err(map_coordinator_err)
+    }
+
+    fn reselect_node(&self, name: &str) -> Result<(), RuntimeDelegateError> {
+        let handle = self.coordinator.clone();
+        let name = name.to_owned();
+        self.block_sync(async move { handle.reselect_node(&name).await })
+            .map_err(map_coordinator_err)
+    }
+
+    fn set_ui_session(&self, attached: bool, sequence: u64) -> Result<(), RuntimeDelegateError> {
+        let handle = self.coordinator.clone();
+        self.block_sync(async move { handle.set_ui_session(attached, sequence).await })
+            .map_err(map_coordinator_err)
+    }
+
     fn snapshot(&self) -> RuntimeSnapshot {
         self.coordinator.snapshot()
     }
@@ -600,6 +625,49 @@ impl PlatformEffects for AndroidPlatformEffects {
     }
 }
 
+struct AndroidStrategyTester(RustlsHttpClient);
+
+#[async_trait]
+impl flclashm_coordinator::transport::StrategyTester for AndroidStrategyTester {
+    async fn test(
+        &self,
+        node: &flclashm_compiler::TransportSpec,
+        urls: &[String],
+        cancel: &CancellationToken,
+    ) -> bool {
+        let endpoint = Socks5Endpoint {
+            addr: ([127, 0, 0, 1], node.port).into(),
+            username: node.metadata.get("service-auth-user").cloned(),
+            password: node.metadata.get("service-auth-password").cloned(),
+        };
+        let client = self.0.with_same_tls_and_route(None);
+        let resolvers: Vec<String> = node
+            .files
+            .values()
+            .find_map(|body| serde_json::from_str::<Value>(body).ok())
+            .and_then(|v| serde_json::from_value(v["strategyTest"]["resolvers"].clone()).ok())
+            .unwrap_or_default();
+        let urls = urls.to_vec();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _guard = CancelOnDrop(cancelled.clone());
+        let task = tokio::task::spawn_blocking(move || {
+            urls.into_iter().all(|url| {
+                client.probe_strategy_url(&endpoint, &url, &resolvers, cancelled.clone())
+            })
+        });
+        tokio::select! {
+            () = cancel.cancelled() => false,
+            result = task => result.unwrap_or(false),
+        }
+    }
+}
+
 struct AndroidSubscriptionNotifier {
     broker: Arc<AndroidPlatformBroker>,
     rt: tokio::runtime::Handle,
@@ -670,6 +738,7 @@ struct OpenBackend {
     tunnel_http_client: RustlsHttpClient,
     shutdown_token: CancellationToken,
     log_task: tokio::task::JoinHandle<()>,
+    maintenance_task: tokio::task::JoinHandle<()>,
 }
 
 /// Top-level runtime owned by the `:remote` (or `:validator`) Android process.
@@ -1457,14 +1526,17 @@ impl AndroidBackendRuntime {
             );
         });
 
-        let transports = Arc::new(ProcessTransportSupervisor::new(ProcessSupervisorConfig {
-            host: Arc::clone(&host_dyn),
-            abi,
-            executables,
-            physical_dns: Some(physical_dns),
-            log_sink: Some(log_sink),
-            readiness_timeout: Duration::from_secs(10),
-        }));
+        let transports = Arc::new(
+            ProcessTransportSupervisor::new(ProcessSupervisorConfig {
+                host: Arc::clone(&host_dyn),
+                abi,
+                executables,
+                physical_dns: Some(physical_dns),
+                log_sink: Some(log_sink),
+                readiness_timeout: Duration::from_secs(10),
+            })
+            .with_strategy_tester(Arc::new(AndroidStrategyTester(base_http))),
+        );
 
         let coord_store = Arc::new(
             FileCoordinatorStore::new(&backend_dir)
@@ -1609,6 +1681,7 @@ impl AndroidBackendRuntime {
         }));
 
         let engine_for_inspect = Arc::clone(&engine);
+        let node_inspector = coordinator.clone();
         svc_opts.inspect_proxy = Some(Arc::new(move |name: &str| {
             if name.is_empty() {
                 return Err("proxy name is required".to_owned());
@@ -1629,6 +1702,13 @@ impl AndroidBackendRuntime {
                 history.drain(..drain_count);
             }
             item.remove("extra");
+            if let Some(node) = node_inspector.inspect_node(name) {
+                item.insert("displayType".into(), Value::from(node.display_type.clone()));
+                item.insert(
+                    "node".into(),
+                    serde_json::to_value(node).map_err(|e| e.to_string())?,
+                );
+            }
             item.insert(
                 "activeConnections".to_owned(),
                 Value::from(engine_for_inspect.active_connections_for_proxy(name)),
@@ -1665,6 +1745,24 @@ impl AndroidBackendRuntime {
             }
         });
 
+        let shutdown_token = CancellationToken::new();
+        let stop = shutdown_token.clone();
+        let worker = Arc::clone(&service);
+        let maintenance_task = self.rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
+                let service = Arc::clone(&worker);
+                if tokio::task::spawn_blocking(move || service.maintenance_tick())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let open_backend = Arc::new(OpenBackend {
             sdk: options.sdk,
             host,
@@ -1673,7 +1771,8 @@ impl AndroidBackendRuntime {
             service,
             compiler,
             tunnel_http_client,
-            shutdown_token: CancellationToken::new(),
+            shutdown_token,
+            maintenance_task,
             log_task,
         });
 
@@ -1724,7 +1823,11 @@ impl AndroidBackendRuntime {
         if let Some(backend) = existing {
             backend.shutdown_token.cancel();
             backend.log_task.abort();
-            backend.service.close();
+            // A profile commit may need the coordinator to submit its final apply.
+            // Keep the async executor available until its receipt is durable.
+            let service = backend.service.clone();
+            let _ = tokio::task::spawn_blocking(move || service.close()).await;
+            backend.maintenance_task.abort();
             let _ = backend.coordinator.shutdown().await;
             backend.engine.shutdown().await;
             backend.host.set_tun_callbacks(None);
@@ -1736,22 +1839,31 @@ impl AndroidBackendRuntime {
             .current_backend()
             .ok_or_else(|| "backend is not ready".to_owned())?;
         let seq = self.host_event_seq.fetch_add(1, Ordering::Relaxed);
+        let instance = backend.coordinator.snapshot().instance_id;
         match event.kind {
             PlatformEventKind::Service => {
                 backend
                     .coordinator
-                    .platform_lost(format!("platform-service-{seq}"), false)
+                    .platform_lost(format!("platform-service-{instance}-{seq}"), false)
                     .await
                     .map_err(|err| err.to_string())?;
             }
             PlatformEventKind::Revoked => {
                 backend
                     .coordinator
-                    .platform_lost(format!("platform-revoked-{seq}"), true)
+                    .platform_lost(format!("platform-revoked-{instance}-{seq}"), true)
                     .await
                     .map_err(|err| err.to_string())?;
             }
             PlatformEventKind::Network | PlatformEventKind::Screen => {
+                if !backend
+                    .coordinator
+                    .platform_event(&event)
+                    .await
+                    .map_err(|err| err.to_string())?
+                {
+                    return Ok(());
+                }
                 if event.kind == PlatformEventKind::Network {
                     let transport = match event
                         .transport
@@ -1786,19 +1898,6 @@ impl AndroidBackendRuntime {
                     snap.dozing = event.dozing;
                     backend.host.update_network(snap);
                 }
-
-                let params = serde_json::to_value(&event).map_err(|err| err.to_string())?;
-                let _ = backend
-                    .coordinator
-                    .submit_engine_command(
-                        format!("platform-event-{seq}"),
-                        EngineCommand {
-                            method: "platform.event".to_owned(),
-                            params: Some(params),
-                        },
-                    )
-                    .await
-                    .map_err(|err| err.to_string())?;
 
                 let svc = Arc::clone(&backend.service);
                 let ev_clone = event.clone();

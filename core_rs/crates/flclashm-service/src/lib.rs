@@ -15,6 +15,7 @@ pub mod profiles;
 pub mod runtime_delegate;
 pub mod service;
 pub mod store;
+mod strategy;
 pub mod subscriptions;
 
 pub use authoring::{
@@ -970,6 +971,7 @@ mod tests {
     }
 
     struct FailingRuntimeStore {
+        before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         inner: InMemoryStore,
         fail_save_runtime: std::sync::atomic::AtomicBool,
         fail_save_journal: std::sync::atomic::AtomicBool,
@@ -981,6 +983,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: InMemoryStore::new(),
+                before_commit: Mutex::new(None),
                 fail_save_runtime: std::sync::atomic::AtomicBool::new(false),
                 fail_save_journal: std::sync::atomic::AtomicBool::new(false),
                 fail_journal_on_call: std::sync::atomic::AtomicUsize::new(0),
@@ -1010,6 +1013,9 @@ mod tests {
             new_sources: &[(String, String)],
             prune: bool,
         ) -> Result<(), StorageError> {
+            if let Some(hook) = self.before_commit.lock().unwrap().take() {
+                hook();
+            }
             self.inner.commit_catalog(doc, expected, new_sources, prune)
         }
         fn load_journal(&self) -> Result<ApplicationJournal, StorageError> {
@@ -1256,6 +1262,293 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         assert_eq!(subs.due(now), vec!["p-tz".to_owned()]);
+    }
+
+    #[test]
+    fn maintenance_refreshes_due_profiles_without_ui_and_stops_on_close() {
+        #[derive(Default)]
+        struct Counter(std::sync::atomic::AtomicUsize);
+        impl HttpClient for Counter {
+            fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"rules: ['MATCH,REJECT']".to_vec(),
+                })
+            }
+        }
+        let http = Arc::new(Counter::default());
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let mut opts = ServiceOptions::new(
+            "maintenance",
+            Arc::new(MockPlatformHost::new("/tmp/service-maintenance")),
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::new(InMemoryStore::new()),
+        );
+        opts.http_client = Some(http.clone());
+        opts.clock = Some(clock.clone());
+        let service = BackendService::open_with_options(opts).unwrap();
+        let response = service.handle_raw(
+            &serde_json::to_vec(&json!({
+                "apiVersion": 1, "operationId": "initial", "method": "profile.import.url",
+                "params": {"metadata": {"id": "test", "url": "https://example.invalid/sub",
+                    "autoUpdate": true, "autoUpdateDuration": 3600000000_i64}}
+            }))
+            .unwrap(),
+        );
+        let receipt: ResponseEnvelope<Receipt> = serde_json::from_slice(&response).unwrap();
+        assert_eq!(receipt.result.unwrap().status, ReceiptStatus::Succeeded);
+        service.maintenance_tick();
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        clock.advance_seconds(86401);
+        service.maintenance_tick();
+        service.maintenance_tick();
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        service.close();
+        clock.advance_seconds(86401);
+        service.maintenance_tick();
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn provider_host_change_pauses_scheduled_requests_until_reenabled() {
+        use crate::Clock;
+        struct MoveHost;
+        impl HttpClient for MoveHost {
+            fn get(&self, _: &crate::HttpRequest) -> Result<crate::HttpResponse, crate::HttpError> {
+                Ok(crate::HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([("flclashm-newdomain".into(), "NEW.example".into())]),
+                    body: b"rules: ['MATCH,DIRECT']".to_vec(),
+                })
+            }
+        }
+        let repo = Arc::new(
+            crate::ProfileRepository::open(Arc::new(InMemoryStore::new()), Arc::new(|_| Ok(())))
+                .unwrap(),
+        );
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let subs = crate::Subscriptions::new(
+            repo.clone(),
+            Arc::new(MoveHost),
+            clock.clone(),
+            "FlClashM",
+            None,
+        );
+        let profile = subs
+            .import(
+                json!({
+                    "id": "test", "url": "https://old.example:444/sub?key=abc", "autoUpdate":true
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            profile.metadata["url"],
+            "https://new.example:444/sub?key=abc"
+        );
+        clock.advance_seconds(86401);
+        assert!(subs.due(clock.now()).is_empty());
+        repo.update_metadata(
+            "test",
+            json!({"autoUpdate":true}).as_object().unwrap().clone(),
+            profile.revision,
+        )
+        .unwrap();
+        assert_eq!(subs.due(clock.now()), ["test"]);
+        // Canonical casing of the same host is not another migration.
+        subs.update("test", true).unwrap();
+        clock.advance_seconds(86401);
+        assert_eq!(subs.due(clock.now()), ["test"]);
+    }
+
+    #[test]
+    fn download_cancellation_tracks_consent_but_ignores_unrelated_settings() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let repo =
+            crate::ProfileRepository::open(Arc::new(InMemoryStore::new()), Arc::new(|_| Ok(())))
+                .unwrap();
+        let profile = repo
+            .put(
+                json!({"id":"p","url":"https://example.invalid/sub"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                "rules: ['MATCH,DIRECT']",
+                0,
+            )
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _watch = repo.watch_download("p", profile.revision, &cancel).unwrap();
+        let patch = |settings: Value| {
+            repo.update_settings(settings.as_object().unwrap(), repo.revision())
+                .unwrap();
+        };
+        patch(json!({"themeProps":{"themeMode":"dark"}}));
+        assert!(!cancel.load(Ordering::SeqCst));
+        patch(json!({"sendDeviceHeaders":false}));
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
+    struct PausedRefresh {
+        pause_at: usize,
+        attempts: std::sync::atomic::AtomicUsize,
+        requests: std::sync::atomic::AtomicUsize,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl HttpClient for PausedRefresh {
+        fn get(
+            &self,
+            request: &crate::HttpRequest,
+        ) -> Result<crate::HttpResponse, crate::HttpError> {
+            self.get_cancellable(request, None)
+        }
+
+        fn get_cancellable(
+            &self,
+            _: &crate::HttpRequest,
+            cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ) -> Result<crate::HttpResponse, crate::HttpError> {
+            if self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == self.pause_at
+            {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+                return Err(crate::HttpError::Cancelled);
+            }
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: b"rules: ['MATCH,REJECT']".to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn maintenance_cancels_disabled_subscriptions_in_transport_and_queue() {
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let mut opts = ServiceOptions::new(
+            "schedule",
+            Arc::new(MockPlatformHost::new("/tmp/service-schedule")),
+            Arc::new(DefaultProfileCompiler::default()),
+            Arc::new(InMemoryStore::new()),
+        );
+        let http = Arc::new(PausedRefresh {
+            pause_at: 0,
+            attempts: Default::default(),
+            requests: Default::default(),
+            entered,
+            resume: Mutex::new(paused),
+        });
+        opts.http_client = Some(http.clone());
+        opts.clock = Some(clock.clone());
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let put = |op: &str, params: Value| {
+            let raw = service.handle_raw(
+                &serde_json::to_vec(&json!({
+                    "apiVersion":1, "operationId":op, "method":"profile.put", "params":params
+                }))
+                .unwrap(),
+            );
+            let receipt = serde_json::from_slice::<ResponseEnvelope<Receipt>>(&raw)
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Succeeded, "{receipt:?}");
+            receipt.revision.unwrap()
+        };
+        let create = |id: &str| {
+            put(
+                id,
+                json!({
+                    "metadata":{"id":id, "url":format!("https://example.invalid/{id}"),"autoUpdate":true},
+                    "source":"rules: ['MATCH,DIRECT']"
+                }),
+            )
+        };
+        let first = create("first");
+        let second = create("second");
+        clock.advance_seconds(86401);
+        let worker = service.clone();
+        let task = thread::spawn(move || worker.maintenance_tick());
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        for (id, revision) in [("first", first), ("second", second)] {
+            put(
+                &format!("disable-{id}"),
+                json!({
+                    "metadata":{"id":id,"autoUpdate":false}, "expectedRevision":revision
+                }),
+            );
+        }
+        resume.send(()).unwrap();
+        task.join().unwrap();
+        assert_eq!(http.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(http.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn closing_during_background_refresh_preserves_reopened_services_journal() {
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(crate::FixedClock::from_rfc3339("2026-12-24T10:00:00Z").unwrap());
+        let options = |id: &str| {
+            ServiceOptions::new(
+                id,
+                Arc::new(MockPlatformHost::new("/tmp/service-reopen")),
+                Arc::new(DefaultProfileCompiler::default()),
+                store.clone(),
+            )
+        };
+        let mut opts = options("first");
+        opts.clock = Some(clock.clone());
+        let http = Arc::new(PausedRefresh {
+            pause_at: 1,
+            attempts: Default::default(),
+            requests: Default::default(),
+            entered,
+            resume: Mutex::new(paused),
+        });
+        opts.http_client = Some(http.clone());
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let imported = service.handle_raw(br#"{"apiVersion":1,"operationId":"import","method":"profile.import.url","params":{"metadata":{"id":"test","url":"https://example.invalid/sub","autoUpdate":true,"autoUpdateDuration":3600000000}}}"#);
+        let receipt: ResponseEnvelope<Receipt> = serde_json::from_slice(&imported).unwrap();
+        assert_eq!(receipt.result.unwrap().status, ReceiptStatus::Succeeded);
+        clock.advance_seconds(86401);
+        let worker = service.clone();
+        let task = thread::spawn(move || worker.maintenance_tick());
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.close();
+
+        let next = BackendService::open_with_options(options("second")).unwrap();
+        let raw = next.handle_raw(br#"{"apiVersion":1,"operationId":"after-reopen","method":"settings.patch","params":{"patch":{"themeProps":{"themeMode":"dark"}}}}"#);
+        let receipt: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+        let committed = receipt.result.unwrap();
+        assert_eq!(committed.status, ReceiptStatus::Succeeded);
+        resume.send(()).unwrap();
+        task.join().unwrap();
+        // Close must signal the in-flight HTTP client so the background refresh is cancelled.
+        assert_eq!(http.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        next.close();
+        let reopened = BackendService::open_with_options(options("third")).unwrap();
+        assert_eq!(reopened.await_operation("after-reopen").unwrap(), committed);
     }
 
     #[test]
@@ -1757,22 +2050,177 @@ mod tests {
         assert!(runtime_conflict.is_err());
     }
 
+    struct FastHttp;
+    impl crate::http::HttpClient for FastHttp {
+        fn get(
+            &self,
+            _request: &crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+            Ok(crate::http::HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
+            })
+        }
+    }
+
+    fn start_closing(service: &Arc<BackendService>) -> thread::JoinHandle<()> {
+        let worker = service.clone();
+        let closing = thread::spawn(move || worker.close());
+        // Observe the admission barrier without depending on the worker thread timing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let raw = service.handle_raw(br#"{"apiVersion":1,"operationId":"query","method":"operation.get","params":{"operationId":"query"}}"#);
+            let response: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+            if response
+                .error
+                .is_some_and(|err| err.code == TransportErrorCode::BackendClosed)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        closing
+    }
+
+    #[test]
+    fn closing_during_delete_waits_for_catalog_and_final_receipt() {
+        let store = Arc::new(FailingRuntimeStore::new());
+        let open = |instance| {
+            BackendService::open(
+                instance,
+                Arc::new(MockPlatformHost::new("/tmp/service-close-delete")),
+                Arc::new(DefaultProfileCompiler::default()),
+                store.clone(),
+            )
+            .unwrap()
+        };
+        let service = Arc::new(open("first"));
+        let put: ResponseEnvelope<Receipt> = serde_json::from_slice(&service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"put","method":"profile.put","params":{"metadata":{"id":"p"},"source":"rules: ['MATCH,DIRECT']"}}"#
+        )).unwrap();
+        let request = serde_json::to_vec(&json!({
+            "apiVersion":1,"operationId":"delete","method":"profile.delete",
+            "params":{"profileId":"p","expectedRevision":put.result.unwrap().revision.unwrap()}
+        }))
+        .unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *store.before_commit.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let worker = service.clone();
+        let delete = thread::spawn(move || worker.handle_raw(&request));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let closing = start_closing(&service);
+        resume.send(()).unwrap();
+        closing.join().unwrap();
+        let reopened = open("second");
+        let receipt = reopened.await_operation("delete").unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Succeeded);
+        assert!(reopened.snapshot().unwrap().catalog.profiles.is_empty());
+        let response: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&delete.join().unwrap()).unwrap();
+        assert_eq!(response.result, Some(receipt));
+    }
+
+    #[test]
+    fn close_cancels_proxy_copy_before_catalog_commit() {
+        let store = Arc::new(InMemoryStore::new());
+        let mut opts = ServiceOptions::new(
+            "copy",
+            Arc::new(MockPlatformHost::new("/tmp/service-close-copy")),
+            Arc::new(DefaultProfileCompiler::default()),
+            store.clone(),
+        );
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(paused);
+        opts.read_proxy_definition = Some(Arc::new(move |name| {
+            entered.send(()).unwrap();
+            paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(
+                json!({"name":name,"type":"http","server":"example.org","port":8080})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+        }));
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let revision = store.load_catalog().unwrap().revision;
+        let worker = service.clone();
+        let copy = thread::spawn(move || {
+            worker.handle_raw(
+            br#"{"apiVersion":1,"operationId":"copy","method":"authoring.copyProxy","params":{"name":"proxy"}}"#
+        )
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.close();
+        resume.send(()).unwrap();
+        copy.join().unwrap();
+        assert_eq!(store.load_catalog().unwrap().revision, revision);
+    }
+
+    #[test]
+    fn closing_during_import_commit_preserves_selection_and_final_receipt_on_reopen() {
+        let store = Arc::new(InMemoryStore::new());
+        let options = |id: &str| {
+            ServiceOptions::new(
+                id,
+                Arc::new(MockPlatformHost::new("/tmp/service-close-commit")),
+                Arc::new(DefaultProfileCompiler::default()),
+                store.clone(),
+            )
+        };
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(paused);
+        let mut opts = options("first");
+        opts.http_client = Some(Arc::new(FastHttp));
+        opts.validate_source = Some(Arc::new(move |_| {
+            entered.send(()).unwrap();
+            paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(())
+        }));
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let request = br#"{"apiVersion":1,"operationId":"import","method":"profile.import.url","params":{"metadata":{"id":"p","url":"https://example.invalid/sub"},"select":true}}"#;
+        let worker = service.clone();
+        let import = thread::spawn(move || worker.handle_raw(request));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let closing = start_closing(&service);
+        resume.send(()).unwrap();
+        closing.join().unwrap();
+        let reopened = BackendService::open_with_options(options("second")).unwrap();
+        let receipt = reopened.await_operation("import").unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Succeeded);
+        assert_eq!(receipt.profile_id.as_deref(), Some("p"));
+        assert_eq!(
+            receipt.revision,
+            Some(reopened.profile_source("p").unwrap().revision)
+        );
+        assert_eq!(
+            reopened.snapshot().unwrap().catalog.settings["currentProfileId"],
+            "p"
+        );
+        assert!(receipt.runtime_operation_id.is_some());
+        for raw in [import.join().unwrap(), reopened.handle_raw(request)] {
+            let response: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(response.result.as_ref(), Some(&receipt));
+        }
+    }
+
     #[test]
     fn operation_cancel_during_irreversible_profile_commit_is_rejected_by_blocking_validator() {
-        struct FastHttp;
-        impl crate::http::HttpClient for FastHttp {
-            fn get(
-                &self,
-                _request: &crate::http::HttpRequest,
-            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
-                Ok(crate::http::HttpResponse {
-                    status: 200,
-                    headers: BTreeMap::new(),
-                    body: b"rules: ['MATCH,DIRECT']\n".to_vec(),
-                })
-            }
-        }
-
         let in_validator = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let release_validator = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let iv = Arc::clone(&in_validator);

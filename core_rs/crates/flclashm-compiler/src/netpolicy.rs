@@ -10,7 +10,7 @@ use crate::defaults::text;
 
 /// Returns `true` if `ip` is a globally routable public IPv4/IPv6 address,
 /// matching Go `netpolicy.PublicIP`.
-pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+pub fn is_public_ip(ip: IpAddr) -> bool {
     let ip = unmap_ip(ip);
     match ip {
         IpAddr::V4(v4) => {
@@ -49,7 +49,7 @@ pub(crate) fn unmap_ip(ip: IpAddr) -> IpAddr {
 
 /// Validates that `address` is a public HTTP(S) URL without credentials or fragment,
 /// matching Go `netpolicy.ValidateURL`.
-pub(crate) fn validate_public_url(address: &str) -> Result<String, CompilerError> {
+pub fn validate_public_url(address: &str) -> Result<String, CompilerError> {
     let u = Url::parse(address).map_err(|_| {
         CompilerError::ValidationFailed(
             "public HTTP(S) URL without credentials or fragment is required".to_owned(),

@@ -54,6 +54,7 @@ pub type PhysicalDnsProvider = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
 pub type TransportLogSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Configuration for [`ProcessTransportSupervisor`].
+#[derive(Clone)]
 pub struct ProcessSupervisorConfig {
     pub host: Arc<dyn PlatformHost>,
     pub abi: String,
@@ -81,7 +82,8 @@ impl ProcessSupervisorConfig {
 }
 
 struct ManagedProcess {
-    spec: TransportSpec,
+    node_id: String,
+    kind: TransportKind,
     child: Arc<AsyncMutex<Option<Child>>>,
     exited: Arc<AtomicBool>,
     exit_logged: Arc<AtomicBool>,
@@ -117,7 +119,7 @@ impl ManagedProcess {
             && !self.exit_logged.swap(true, Ordering::SeqCst)
             && let Some(sink) = &self.log_sink
         {
-            sink(self.spec.kind.as_str(), &line);
+            sink(self.kind.as_str(), &line);
         }
         self.exit_notify.notify_waiters();
         self.reaper_handle.abort();
@@ -137,15 +139,33 @@ impl ManagedProcess {
 /// Real `tokio::process::Command` supervisor for all 6 FlClashM external transports.
 pub struct ProcessTransportSupervisor {
     config: ProcessSupervisorConfig,
-    prepared: AsyncMutex<BTreeMap<String, TransportSpec>>,
+    tester: Option<Arc<dyn StrategyTester>>,
+    prepared: AsyncMutex<BTreeMap<String, (String, TransportKind)>>,
     processes: AsyncMutex<HashMap<String, ManagedProcess>>,
 }
 
+/// Tests only the compiler-provided URLs through the supplied authenticated probe.
+#[async_trait]
+pub trait StrategyTester: Send + Sync {
+    async fn test(
+        &self,
+        spec: &TransportSpec,
+        urls: &[String],
+        cancel: &crate::CancellationToken,
+    ) -> bool;
+}
+
 impl ProcessTransportSupervisor {
+    pub fn with_strategy_tester(mut self, tester: Arc<dyn StrategyTester>) -> Self {
+        self.tester = Some(tester);
+        self
+    }
+
     /// Creates a new [`ProcessTransportSupervisor`].
     pub fn new(config: ProcessSupervisorConfig) -> Self {
         Self {
             config,
+            tester: None,
             prepared: AsyncMutex::new(BTreeMap::new()),
             processes: AsyncMutex::new(HashMap::new()),
         }
@@ -336,43 +356,25 @@ impl ProcessTransportSupervisor {
                         message: "ByeDPI requires service credentials".to_owned(),
                     });
                 }
-                let (strategy, sni_override) =
-                    if let Some(s) = strategy_override.filter(|s| !s.is_empty()) {
-                        (s.to_owned(), None)
-                    } else {
-                        let cfg_path = dir.join("config.json");
-                        if cfg_path.exists() {
-                            let raw = std::fs::read_to_string(&cfg_path).map_err(|err| {
-                                SupervisorError::StartFailed {
-                                    node_id: spec.node_id.clone(),
-                                    message: err.to_string(),
-                                }
-                            })?;
-                            let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
-                                SupervisorError::StartFailed {
-                                    node_id: spec.node_id.clone(),
-                                    message: err.to_string(),
-                                }
-                            })?;
-                            let resolved = parsed
-                                .get("args")
-                                .and_then(Value::as_str)
-                                .or_else(|| parsed.get("fallbackArgs").and_then(Value::as_str))
-                                .unwrap_or("")
-                                .to_owned();
-                            let sni = parsed
-                                .get("strategyTest")
-                                .and_then(Value::as_object)
-                                .and_then(|st| st.get("sni"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned);
-                            (resolved, sni)
-                        } else {
-                            (String::new(), None)
-                        }
-                    };
-                if let Some(sni) = &sni_override
+                let config = spec
+                    .files
+                    .iter()
+                    .find(|(path, _)| path.ends_with("/config.json"))
+                    .map(|(_, body)| serde_json::from_str::<Value>(body))
+                    .transpose()
+                    .map_err(|err| SupervisorError::StartFailed {
+                        node_id: spec.node_id.clone(),
+                        message: err.to_string(),
+                    })?
+                    .unwrap_or(Value::Null);
+                let strategy = strategy_override
+                    .or_else(|| config["args"].as_str())
+                    .or_else(|| config["fallbackArgs"].as_str())
+                    .unwrap_or("");
+                let sni_override = config["strategyTest"]["sni"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                if let Some(sni) = sni_override
                     && (sni.chars().any(|c| c.is_control() || c.is_whitespace())
                         || sni.contains(['/', '@', ':', '\\']))
                 {
@@ -401,8 +403,8 @@ impl ProcessTransportSupervisor {
                 }
                 // Split the trusted strategy template FIRST, then substitute `{sni}` inside
                 // each individual argv token without re-splitting to prevent CLI injection.
-                let mut strategy_args = split_cli_args(&strategy);
-                if let Some(sni) = &sni_override {
+                let mut strategy_args = split_cli_args(strategy);
+                if let Some(sni) = sni_override {
                     for arg in &mut strategy_args {
                         if arg.contains("{sni}") {
                             *arg = arg.replace("{sni}", sni);
@@ -414,56 +416,13 @@ impl ProcessTransportSupervisor {
             }
         }
     }
-}
 
-impl Drop for ProcessTransportSupervisor {
-    fn drop(&mut self) {
-        for proc in self.processes.get_mut().values() {
-            proc.kill_nonblocking();
-        }
-    }
-}
-
-#[async_trait]
-impl TransportSupervisor for ProcessTransportSupervisor {
-    async fn prepare(&self, specs: &[TransportSpec]) -> Result<(), SupervisorError> {
-        let mut prepared = self.prepared.lock().await;
-        prepared.clear();
-
-        for spec in specs {
-            if prepared.contains_key(&spec.node_id) {
-                return Err(SupervisorError::PrepareFailed(format!(
-                    "duplicate transport node id: {}",
-                    spec.node_id
-                )));
-            }
-            let dir = self.node_directory(spec)?;
-            tokio::fs::create_dir_all(&dir).await.map_err(|err| {
-                SupervisorError::PrepareFailed(format!("create node dir {}: {err}", dir.display()))
-            })?;
-
-            let prefix = format!("built-in-proxies/{}/{}/", spec.kind.as_str(), spec.node_id);
-            for (key, body) in &spec.files {
-                let Some(name) = key.strip_prefix(&prefix) else {
-                    return Err(SupervisorError::PrepareFailed(format!(
-                        "invalid compiler artifact path: {key}"
-                    )));
-                };
-                if !ALLOWED_ARTIFACT_NAMES.contains(&name) || body.len() > MAX_ARTIFACT_BYTES {
-                    return Err(SupervisorError::PrepareFailed(format!(
-                        "invalid compiler artifact path or size: {key}"
-                    )));
-                }
-                write_private(&dir.join(name), body.as_bytes()).map_err(|err| {
-                    SupervisorError::PrepareFailed(format!("write artifact {name}: {err}"))
-                })?;
-            }
-            prepared.insert(spec.node_id.clone(), spec.clone());
-        }
-        Ok(())
-    }
-
-    async fn start(&self, spec: &TransportSpec) -> Result<(), SupervisorError> {
+    async fn launch(
+        &self,
+        spec: &TransportSpec,
+        wait: bool,
+        strategy: Option<&str>,
+    ) -> Result<(), SupervisorError> {
         let dir = self.node_directory(spec)?;
         tokio::fs::create_dir_all(&dir)
             .await
@@ -494,7 +453,7 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         // Render dynamic DNS config files when required by the transport.
         self.render_dynamic_dns(spec, &dir).await?;
 
-        let args = self.build_arguments(spec, &dir, None)?;
+        let args = self.build_arguments(spec, &dir, strategy)?;
 
         let mut procs = self.processes.lock().await;
         if let Some(existing) = procs.get(&spec.node_id) {
@@ -621,7 +580,8 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         procs.insert(
             spec.node_id.clone(),
             ManagedProcess {
-                spec: spec.clone(),
+                node_id: spec.node_id.clone(),
+                kind: spec.kind,
                 child: child_arc,
                 exited,
                 exit_logged,
@@ -634,7 +594,8 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         );
         drop(procs);
 
-        if !self.config.readiness_timeout.is_zero()
+        if wait
+            && !self.config.readiness_timeout.is_zero()
             && let Err(err) = self.wait_ready(spec, self.config.readiness_timeout).await
         {
             let _ = self.stop(&spec.node_id).await;
@@ -642,6 +603,112 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         }
 
         Ok(())
+    }
+}
+
+impl Drop for ProcessTransportSupervisor {
+    fn drop(&mut self) {
+        for proc in self.processes.get_mut().values() {
+            proc.kill_nonblocking();
+        }
+    }
+}
+
+#[async_trait]
+impl TransportSupervisor for ProcessTransportSupervisor {
+    async fn prepare(&self, specs: &[TransportSpec]) -> Result<(), SupervisorError> {
+        let mut prepared = self.prepared.lock().await;
+        prepared.clear();
+
+        for spec in specs {
+            if prepared.contains_key(&spec.node_id) {
+                return Err(SupervisorError::PrepareFailed(format!(
+                    "duplicate transport node id: {}",
+                    spec.node_id
+                )));
+            }
+            let dir = self.node_directory(spec)?;
+            tokio::fs::create_dir_all(&dir).await.map_err(|err| {
+                SupervisorError::PrepareFailed(format!("create node dir {}: {err}", dir.display()))
+            })?;
+
+            let prefix = format!("built-in-proxies/{}/{}/", spec.kind.as_str(), spec.node_id);
+            for (key, body) in &spec.files {
+                let Some(name) = key.strip_prefix(&prefix) else {
+                    return Err(SupervisorError::PrepareFailed(format!(
+                        "invalid compiler artifact path: {key}"
+                    )));
+                };
+                if !ALLOWED_ARTIFACT_NAMES.contains(&name) || body.len() > MAX_ARTIFACT_BYTES {
+                    return Err(SupervisorError::PrepareFailed(format!(
+                        "invalid compiler artifact path or size: {key}"
+                    )));
+                }
+                write_private(&dir.join(name), body.as_bytes()).map_err(|err| {
+                    SupervisorError::PrepareFailed(format!("write artifact {name}: {err}"))
+                })?;
+            }
+            prepared.insert(spec.node_id.clone(), (spec.name.clone(), spec.kind));
+        }
+        Ok(())
+    }
+
+    async fn start(&self, spec: &TransportSpec) -> Result<(), SupervisorError> {
+        self.launch(spec, true, None).await
+    }
+
+    async fn launch_node(
+        &self,
+        spec: &TransportSpec,
+        strategy: Option<&str>,
+    ) -> Result<(), SupervisorError> {
+        self.launch(spec, false, strategy).await
+    }
+
+    async fn probe_strategy(
+        &self,
+        spec: &TransportSpec,
+        strategy: &str,
+        urls: &[String],
+        cancel: &crate::CancellationToken,
+    ) -> bool {
+        let Some(tester) = &self.tester else {
+            return false;
+        };
+        if spec.kind != TransportKind::Byedpi || urls.is_empty() || cancel.is_cancelled() {
+            return false;
+        }
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+            return false;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return false;
+        };
+        let mut candidate = spec.clone();
+        candidate.port = addr.port();
+        candidate.node_id.push_str("-probe");
+        // A separate supervisor owns the probe so it cannot replace the serving process.
+        let mut config = self.config.clone();
+        config.log_sink = None;
+        let probe = Self::new(config);
+        drop(listener);
+        let passed = tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            result = async {
+                probe.launch(&candidate, true, Some(strategy)).await.is_ok()
+                    && tester.test(&candidate, urls, cancel).await
+            } => result,
+        };
+        let stopped = probe.stop(&candidate.node_id).await.is_ok();
+        if let Ok(dir) = probe.node_directory(&candidate) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        stopped && passed
+    }
+
+    async fn ready(&self, spec: &TransportSpec) -> bool {
+        self.is_listening(spec).await
     }
 
     async fn stop(&self, node_id: &str) -> Result<(), SupervisorError> {
@@ -659,7 +726,7 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         };
         for proc in all {
             if let Err(err) = proc.stop_and_reap().await {
-                warn!(node_id = %proc.spec.node_id, error = %err, "failed to stop supervised transport");
+                warn!(node_id = %proc.node_id, error = %err, "failed to stop supervised transport");
             }
         }
         Ok(())
@@ -735,20 +802,21 @@ impl TransportSupervisor for ProcessTransportSupervisor {
         let prepared = self.prepared.lock().await;
         let procs = self.processes.lock().await;
         let mut out = Vec::with_capacity(prepared.len());
-        for spec in prepared.values() {
-            let (state, awake) = match procs.get(&spec.node_id) {
+        for (id, (name, kind)) in prepared.iter() {
+            let (state, awake) = match procs.get(id) {
                 None => (RuntimeState::Stopped, false),
                 Some(p) if p.exited.load(Ordering::SeqCst) => (RuntimeState::Degraded, true),
                 Some(_) => (RuntimeState::Running, true),
             };
             out.push(NodeSnapshot {
-                node_id: spec.node_id.clone(),
-                name: spec.name.clone(),
-                kind: Some(spec.kind.as_str().to_owned()),
+                node_id: id.clone(),
+                name: name.clone(),
+                kind: Some(kind.as_str().to_owned()),
                 state,
                 awake,
                 strategy_verified: false,
                 selection_pending: false,
+                can_reselect: false,
             });
         }
         out

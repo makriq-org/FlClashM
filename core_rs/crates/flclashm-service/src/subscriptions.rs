@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -131,6 +132,8 @@ impl Subscriptions {
         &self,
         id: &str,
         send_device_headers: bool,
+        scheduled_revision: Option<u64>,
+        cancel: Option<Arc<AtomicBool>>,
         before_fetch: F,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -138,7 +141,15 @@ impl Subscriptions {
         F: Fn() -> Result<(), SubscriptionError>,
         C: FnOnce(Map<String, Value>, &str, u64) -> Result<ProfileRecord, SubscriptionError>,
     {
-        self.run_update(id, None, send_device_headers, Some(&before_fetch), commit)
+        self.run_update(
+            id,
+            None,
+            send_device_headers,
+            scheduled_revision,
+            cancel,
+            Some(&before_fetch),
+            commit,
+        )
     }
 
     /// Refreshes an existing subscription profile by ID.
@@ -147,9 +158,15 @@ impl Subscriptions {
         id: &str,
         send_device_headers: bool,
     ) -> Result<ProfileRecord, SubscriptionError> {
-        self.run_update(id, None, send_device_headers, None, |meta, src, rev| {
-            self.repository.put(meta, src, rev).map_err(Into::into)
-        })
+        self.run_update(
+            id,
+            None,
+            send_device_headers,
+            None,
+            None,
+            None,
+            |meta, src, rev| self.repository.put(meta, src, rev).map_err(Into::into),
+        )
     }
 
     /// Imports a new subscription profile from `metadata` (must include `"url"`).
@@ -164,6 +181,8 @@ impl Subscriptions {
             Some(metadata),
             send_device_headers,
             None,
+            None,
+            None,
             |meta, src, rev| self.repository.put(meta, src, rev).map_err(Into::into),
         )
     }
@@ -174,6 +193,7 @@ impl Subscriptions {
         &self,
         metadata: Map<String, Value>,
         send_device_headers: bool,
+        cancel: Option<Arc<AtomicBool>>,
         before_fetch: F,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -186,16 +206,24 @@ impl Subscriptions {
             &id,
             Some(metadata),
             send_device_headers,
+            None,
+            cancel,
             Some(&before_fetch),
             commit,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper shared by import and update entrypoints"
+    )]
     fn run_update<C>(
         &self,
         id: &str,
         new_metadata: Option<Map<String, Value>>,
         send_device_headers: bool,
+        scheduled_revision: Option<u64>,
+        cancel: Option<Arc<AtomicBool>>,
         before_fetch: Option<&dyn Fn() -> Result<(), SubscriptionError>>,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -215,6 +243,14 @@ impl Subscriptions {
             id: id.to_owned(),
         };
 
+        let cancel =
+            cancel.or_else(|| scheduled_revision.map(|_| Arc::new(AtomicBool::new(false))));
+        let watch = match (scheduled_revision, &cancel) {
+            (Some(revision), Some(flag)) => {
+                Some(self.repository.watch_download(id, revision, flag)?)
+            }
+            _ => None,
+        };
         let profile = match new_metadata {
             Some(meta) => match self.repository.metadata(id) {
                 Ok(_) => return Err(SubscriptionError::conflict("profile already exists")),
@@ -277,10 +313,6 @@ impl Subscriptions {
             }
         }
 
-        if let Some(check) = before_fetch {
-            check()?;
-        }
-
         let age_secret = profile
             .metadata
             .get("ageSecretKey")
@@ -290,15 +322,18 @@ impl Subscriptions {
             verify_age_secret_key(secret).map_err(SubscriptionError::failed)?;
         }
 
-        let request_url = parsed.to_string();
+        let request = HttpRequest {
+            url: parsed.to_string(),
+            headers: req_headers,
+            timeout: Duration::from_secs(120),
+            max_body_bytes: MAX_PROFILE_BYTES,
+        };
+        if let Some(check) = before_fetch {
+            check()?;
+        }
         let response = self
             .client
-            .get(&HttpRequest {
-                url: request_url,
-                headers: req_headers,
-                timeout: Duration::from_secs(120),
-                max_body_bytes: MAX_PROFILE_BYTES,
-            })
+            .get_cancellable(&request, cancel)
             .map_err(|err| match err {
                 HttpError::BodyTooLarge => {
                     SubscriptionError::failed("subscription exceeds size limit")
@@ -306,10 +341,14 @@ impl Subscriptions {
                 HttpError::Transport(_) => {
                     SubscriptionError::download_failed("subscription download failed")
                 }
-                HttpError::Cancelled => {
-                    SubscriptionError::download_failed("subscription download cancelled")
-                }
+                HttpError::Cancelled => SubscriptionError {
+                    message: "subscription download cancelled".to_owned(),
+                    error_code: ErrorCode::Cancelled,
+                    details: BTreeMap::new(),
+                },
             })?;
+        // Unregister before commit so this update's own put() cannot trip our cancel flag.
+        drop(watch);
 
         if !(200..300).contains(&response.status) {
             return Err(SubscriptionError::http_error(response.status));
@@ -377,10 +416,16 @@ impl Subscriptions {
             } else {
                 domain.to_owned()
             };
+            let previous_host = parsed.host_str().map(str::to_owned);
             parsed
                 .set_host(Some(&normalized))
                 .map_err(|_| SubscriptionError::failed("invalid subscription replacement host"))?;
-            metadata.insert("url".to_owned(), Value::String(parsed.to_string()));
+            // The provider may migrate the URL, but it cannot authorize
+            // scheduled disclosure of the path, query and device headers to a new host.
+            if parsed.host_str() != previous_host.as_deref() {
+                metadata.insert("autoUpdate".to_owned(), Value::Bool(false));
+                metadata.insert("url".to_owned(), Value::String(parsed.to_string()));
+            }
         }
 
         let missing_label = metadata.get("label").is_none_or(Value::is_null);
@@ -429,6 +474,13 @@ impl Subscriptions {
 
     /// Returns IDs of auto-update-enabled URL profiles whose interval has elapsed at `now`.
     pub fn due(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.due_revisions(now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub(crate) fn due_revisions(&self, now: DateTime<Utc>) -> Vec<(String, u64)> {
         let state = self.repository.snapshot();
         let mut ids = Vec::new();
         for profile in state.profiles {
@@ -468,7 +520,7 @@ impl Subscriptions {
                 }
             }
             if let Some(id) = profile.metadata.get("id").and_then(Value::as_str) {
-                ids.push(id.to_owned());
+                ids.push((id.to_owned(), profile.revision));
             }
         }
         ids

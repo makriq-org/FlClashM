@@ -758,6 +758,8 @@ impl Receipt {
 pub enum RuntimeState {
     #[default]
     Stopped,
+    Sleeping,
+    Starting,
     Running,
     Unknown,
     Degraded,
@@ -789,6 +791,8 @@ pub struct NodeSnapshot {
     pub strategy_verified: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub selection_pending: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_reselect: bool,
 }
 
 /// Coordinator runtime snapshot embedded inside [`Snapshot`] and [`BackendEvent`].

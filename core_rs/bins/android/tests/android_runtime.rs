@@ -20,6 +20,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 struct MockKotlinHost {
+    event_seqs: Arc<Mutex<Vec<u64>>>,
     vpn_running: Arc<AtomicBool>,
     calls: Arc<Mutex<Vec<String>>>,
 }
@@ -32,6 +33,8 @@ impl MockKotlinHost {
         let rt_weak = Arc::downgrade(runtime);
         let vpn_flag = Arc::clone(&vpn_running);
         let calls_log = Arc::clone(&calls);
+        let event_seqs = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&event_seqs);
 
         runtime.set_event_listener(Some(Arc::new(move |raw: &str| {
             let Ok(envelope) = serde_json::from_str::<Value>(raw) else {
@@ -40,6 +43,13 @@ impl MockKotlinHost {
             let Some(msg) = envelope.get("data") else {
                 return;
             };
+            if msg["type"] == "backend" {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(msg["data"]["seq"].as_u64().unwrap());
+                return;
+            }
             if msg.get("type").and_then(Value::as_str) != Some("backendPlatform") {
                 return;
             }
@@ -138,7 +148,11 @@ impl MockKotlinHost {
             });
         })));
 
-        Self { vpn_running, calls }
+        Self {
+            vpn_running,
+            calls,
+            event_seqs,
+        }
     }
 }
 
@@ -1821,4 +1835,312 @@ fn migrates_go_backend_v1_with_html_escaped_plan_and_rejects_package_cache_trave
         !err.to_string().contains("com.evil.outside"),
         "unexpected error: {err}"
     );
+}
+
+mod migration_regressions {
+    use super::*;
+    use std::path::Path;
+    use std::time::Instant;
+
+    const PROFILE: &str = "ipv6: false\ndns: {enable: false}\nrules: ['MATCH,REJECT']\n";
+
+    fn open(home: &Path) -> Arc<AndroidBackendRuntime> {
+        open_with_host(home).0
+    }
+
+    fn open_with_host(home: &Path) -> (Arc<AndroidBackendRuntime>, MockKotlinHost) {
+        let rt = Arc::new(AndroidBackendRuntime::new());
+        let host = MockKotlinHost::attach(&rt, home.to_path_buf());
+        let opts = json!({
+            "home": home, "sdk": 35, "abi": "x86_64", "package": "com.makriq.flclash.rust.dev",
+            "executables": {"olcrtc": home.join("rtc-stub")}, "validateViaHost": false
+        });
+        assert_eq!(invoke(&rt, "backend.open", opts), true);
+        (rt, host)
+    }
+
+    fn import(rt: &AndroidBackendRuntime, profile: &str) {
+        let patch = backend_command_settled(
+            rt,
+            "patch",
+            "settings.patch",
+            json!({
+                "patch": {
+                    "excludeSSIDs": ["Office"],
+                    "patchClashConfig": {
+                        "mixed-port": 0, "ipv6": false,
+                        "dns": {"enable": false, "nameserver-policy": {}, "fallback-filter":{"geoip":false,"geosite":[]}}
+                    },
+                    "vpnProps": { "enable": true, "ipv6": false }
+                }
+            }),
+        );
+        assert_eq!(patch["status"], "succeeded", "{patch}");
+        let token = backend_query(rt, "create", "blob.create", json!({}))["token"].clone();
+        backend_query(
+            rt,
+            "append",
+            "blob.append",
+            json!({
+                "token":token, "offset":0, "data":BASE64_STANDARD.encode(profile)
+            }),
+        );
+        let result = backend_command_settled(
+            rt,
+            "import",
+            "profile.import.file",
+            json!({
+                "token":token, "metadata":{"id":"fixture","label":"Test"}, "select":true
+            }),
+        );
+        assert_eq!(result["status"], "succeeded", "{result}");
+    }
+
+    fn start(rt: &AndroidBackendRuntime, id: &str) -> Value {
+        let receipt = backend_command_settled(rt, id, "runtime.start", json!({}));
+        assert_eq!(receipt["status"], "succeeded", "{receipt}");
+        receipt
+    }
+
+    fn snapshot(rt: &AndroidBackendRuntime) -> Value {
+        backend_query(rt, "read", "snapshot", json!({}))["runtime"].clone()
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ready()
+    }
+
+    #[test]
+    fn replay_start_returns_original_receipt() {
+        let dir = TempDir::new().unwrap();
+        let rt = open(dir.path());
+        import(&rt, PROFILE);
+        let original = start(&rt, "start");
+        let replay = invoke(
+            &rt,
+            "backend",
+            json!({"apiVersion":1,"operationId":"start","method":"runtime.start","params":{}}),
+        );
+        invoke(&rt, "shutdown", Value::Null);
+        assert_eq!(replay["result"], original, "{replay}");
+
+        let reopened = open(dir.path());
+        let replay = invoke(
+            &reopened,
+            "backend",
+            json!({"apiVersion":1,"operationId":"start","method":"runtime.start","params":{}}),
+        );
+        assert_eq!(replay["result"], original);
+        let conflict = invoke(
+            &reopened,
+            "backend",
+            json!({"apiVersion":1,"operationId":"start","method":"runtime.stop","params":{}}),
+        );
+        assert!(conflict["error"].is_object(), "{conflict}");
+        invoke(&reopened, "shutdown", Value::Null);
+    }
+
+    #[test]
+    fn revocation_stops_each_fresh_backend_even_when_event_numbers_repeat() {
+        let dir = TempDir::new().unwrap();
+        for session in 1..=2 {
+            let rt = open(dir.path());
+            if session == 1 {
+                import(&rt, PROFILE);
+            }
+            start(&rt, &format!("start-{session}"));
+            assert_eq!(snapshot(&rt)["desiredRunning"], true);
+            invoke(&rt, "backend.host.event", json!({"kind":"revoked","seq":1}));
+            let stopped = wait_until(|| snapshot(&rt)["desiredRunning"] == false);
+            invoke(&rt, "shutdown", Value::Null);
+            assert!(
+                stopped,
+                "session {session} retained the intent to run after revoke"
+            );
+        }
+        let rt = open(dir.path());
+        assert_eq!(snapshot(&rt)["desiredRunning"], false);
+        invoke(&rt, "shutdown", Value::Null);
+    }
+
+    #[test]
+    fn fresh_screen_event_after_reopen_is_not_a_replay() {
+        let dir = TempDir::new().unwrap();
+        for on in [false, true] {
+            let rt = open(dir.path());
+            invoke(
+                &rt,
+                "backend.host.event",
+                json!({"kind":"screen","seq":1,"screenOn":on}),
+            );
+            invoke(&rt, "shutdown", Value::Null);
+        }
+    }
+
+    #[test]
+    fn network_change_suspends_running_vpn_on_excluded_ssid() {
+        let dir = TempDir::new().unwrap();
+        let rt = open(dir.path());
+        import(&rt, PROFILE);
+        start(&rt, "start");
+        invoke(
+            &rt,
+            "backend.host.event",
+            json!({"kind":"screen","seq":1,"screenOn":false}),
+        );
+        invoke(
+            &rt,
+            "backend.host.event",
+            json!({"kind":"network","seq":2,"ssid":"Office","scope":"wifi:Office","transport":"wifi","available":true,"validated":true}),
+        );
+        let suspended = wait_until(|| {
+            let s = snapshot(&rt);
+            s["suspended"] == true && s["desiredRunning"] == true && s["appliedRunning"] == false
+        });
+        let last = snapshot(&rt);
+        assert_eq!(last["networkSsid"], "Office");
+        assert!(suspended, "{last}");
+        let change = |seq: u64, ssid: &str| {
+            invoke(
+                &rt,
+                "backend.host.event",
+                json!({
+                    "kind":"network", "seq":seq, "ssid":ssid, "scope":ssid,
+                    "transport":"wifi", "available":true, "validated":true
+                }),
+            );
+        };
+        change(3, "Home");
+        assert!(wait_until(|| snapshot(&rt)["appliedRunning"] == true));
+        change(4, "Office");
+        assert!(wait_until(|| snapshot(&rt)["suspended"] == true));
+        let stopped = backend_command_settled(&rt, "stop", "runtime.stop", json!({}));
+        assert_eq!(stopped["status"], "succeeded");
+        change(5, "Home");
+        let s = snapshot(&rt);
+        assert_eq!(s["desiredRunning"], false);
+        assert_eq!(s["appliedRunning"], false);
+        invoke(&rt, "shutdown", Value::Null);
+    }
+
+    #[test]
+    fn missing_node_actions_never_succeed() {
+        let dir = TempDir::new().unwrap();
+        let rt = open(dir.path());
+        let mut unexpected = Vec::new();
+        for name in ["node.restart", "node.reselect"] {
+            let response = invoke(
+                &rt,
+                "backend",
+                json!({"apiVersion":1,"operationId":name,"method":name,"params":{"name":"missing"}}),
+            );
+            if response["error"].is_null() {
+                let receipt = wait_receipt(&rt, response["result"].clone());
+                if receipt["status"] == "succeeded" {
+                    unexpected.push(name);
+                }
+            }
+        }
+        invoke(&rt, "shutdown", Value::Null);
+        assert!(
+            unexpected.is_empty(),
+            "unexpected success for {unexpected:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reachable_heavy_transport_is_launched_on_demand() {
+        use std::os::unix::fs::PermissionsExt;
+        // A failing stand-in proves the attempt without real networking. Check it first with always-on.
+        for always in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let stub = dir.path().join("rtc-stub");
+            let marker = dir.path().join("rtc-stub.invoked");
+            fs::write(&stub, "#!/bin/sh\n: > \"$0.invoked\"\nexit 1\n").unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+            let rt = open(dir.path());
+            invoke(
+                &rt,
+                "backend.host.event",
+                json!({"kind":"network","seq":1,"ssid":"Home","scope":"wifi:Home","transport":"wifi","available":true,"validated":true}),
+            );
+            assert!(wait_until(|| snapshot(&rt)["networkSsid"] == "Home"));
+            let yaml = format!(
+                "ipv6: false\ndns: {{enable: false}}\nproxies:\n  - name: rtc\n    type: olcrtc\n    provider: jitsi\n    room: https://meet.example.org/room\n    encryption-key: '{}'\n    dns-server: 1.1.1.1:53\n    always-on: {always}\nrules: ['MATCH,rtc']\n",
+                "ab".repeat(32)
+            );
+            import(&rt, &yaml);
+            let result = backend_command_settled(&rt, "start", "runtime.start", json!({}));
+            let launched = wait_until(|| marker.exists());
+            let last = snapshot(&rt);
+            invoke(&rt, "shutdown", Value::Null);
+            assert!(
+                launched,
+                "always-on={always}, receipt={result}, runtime={last}"
+            );
+        }
+    }
+    #[test]
+    fn compile_error_keeps_existing_vpn_up_without_a_restart() {
+        let dir = TempDir::new().unwrap();
+        let (rt, host) = open_with_host(dir.path());
+        import(&rt, PROFILE);
+        start(&rt, "start");
+        let before = snapshot(&rt);
+        host.calls.lock().unwrap().clear();
+        let invalid = backend_command_settled(
+            &rt,
+            "bad-script",
+            "settings.patch",
+            json!({
+                "patch":{"scriptProps":{"currentId":"test","scripts":[{"id":"test","content":"function main() { throw new Error('test failure'); }"}]}}
+            }),
+        );
+        let calls = host.calls.lock().unwrap().clone();
+        let after = snapshot(&rt);
+        assert_eq!(before["appliedGeneration"], after["appliedGeneration"]);
+        assert_eq!(after["appliedRunning"], true);
+        invoke(&rt, "shutdown", Value::Null);
+        assert_eq!(invalid["status"], "failed", "{invalid}");
+        assert!(
+            !calls
+                .iter()
+                .any(|name| name == "vpn.stop" || name == "vpn.start"),
+            "unexpected lifecycle calls {calls:?} after {invalid}"
+        );
+    }
+
+    #[test]
+    fn runtime_and_catalog_events_share_a_monotonic_sequence() {
+        let dir = TempDir::new().unwrap();
+        let (rt, host) = open_with_host(dir.path());
+        import(&rt, PROFILE);
+        start(&rt, "start");
+        backend_command_settled(
+            &rt,
+            "theme",
+            "settings.patch",
+            json!({"patch":{"themeProps":{"themeMode":"dark"}}}),
+        );
+        let seq = backend_query(&rt, "seq", "snapshot", json!({}))["seq"]
+            .as_u64()
+            .unwrap();
+        assert!(wait_until(
+            || host.event_seqs.lock().unwrap().last() == Some(&seq)
+        ));
+        let values = host.event_seqs.lock().unwrap().clone();
+        invoke(&rt, "shutdown", Value::Null);
+        assert!(
+            values.len() >= 2 && values.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+            "event sequence {values:?}"
+        );
+    }
 }
