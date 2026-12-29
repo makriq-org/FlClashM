@@ -1406,6 +1406,17 @@ async fn execute_runtime_operation(
                     && exec.method != "forget"
                 {
                     next_doc.desired = prior_desired;
+                } else if st.epoch == exec.epoch
+                    && status == ReceiptStatus::Failed
+                    && exec.method == "apply"
+                {
+                    // A superseded install can leave an uncommitted input in prior_desired.
+                    // Retry the last confirmed profile on Start, never the rejected one.
+                    next_doc.desired.input = next_doc
+                        .applied
+                        .as_ref()
+                        .map(|applied| applied.input.clone())
+                        .or(prior_desired.input);
                 }
                 next_doc.upsert_receipt(final_receipt.clone());
                 if let Err(save_err) = st.save_document(next_doc) {
@@ -3151,6 +3162,8 @@ mod tests {
             assert!(snapshot.desired_running && snapshot.applied_running);
             assert_eq!(snapshot.applied_generation, 1);
             assert_eq!(snapshot.observed.state, RuntimeState::Running);
+            let (applied, desired) = handle.runtime_inputs();
+            assert_eq!(desired, applied);
         }
         assert_eq!(
             engine.running.load(std::sync::atomic::Ordering::SeqCst),
@@ -3320,6 +3333,24 @@ mod tests {
         let bad_rc = handle.await_operation("op-bad-input").await.unwrap();
         assert_eq!(bad_rc.status, ReceiptStatus::Failed);
         assert_eq!(bad_rc.error_code, Some(ErrorCode::ProfileInvalid));
+        assert_eq!(handle.runtime_inputs(), (applied_in, desired_in));
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "start-after-invalid-apply".into(),
+                method: RuntimeCommandMethod::Start,
+                input: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle
+                .await_operation("start-after-invalid-apply")
+                .await
+                .unwrap()
+                .status,
+            ReceiptStatus::Succeeded
+        );
+        assert!(engine.is_running());
 
         // `forget` must clear applied plan and desired state without compiling.
         handle
