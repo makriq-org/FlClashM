@@ -312,6 +312,111 @@ impl ProcessTransportSupervisor {
         }
     }
 
+    fn build_arguments(
+        &self,
+        spec: &TransportSpec,
+        dir: &Path,
+        strategy_override: Option<&str>,
+    ) -> Result<Vec<String>, SupervisorError> {
+        match spec.kind {
+            TransportKind::Naiveproxy => {
+                Ok(vec![dir.join("config.json").to_string_lossy().into_owned()])
+            }
+            TransportKind::Olcrtc => {
+                Ok(vec![dir.join("config.yaml").to_string_lossy().into_owned()])
+            }
+            TransportKind::Stormdns => Ok(vec![
+                "-config".to_owned(),
+                dir.join("client_config.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+                "-resolvers".to_owned(),
+                dir.join("client_resolvers.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]),
+            TransportKind::Qwdtt | TransportKind::Soar => Ok(vec![
+                "-config".to_owned(),
+                dir.join("config.json").to_string_lossy().into_owned(),
+            ]),
+            TransportKind::Byedpi => {
+                let user = spec
+                    .metadata
+                    .get("service-auth-user")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let pass = spec
+                    .metadata
+                    .get("service-auth-password")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if user.is_empty() || pass.is_empty() {
+                    return Err(SupervisorError::StartFailed {
+                        node_id: spec.node_id.clone(),
+                        message: "ByeDPI requires service credentials".to_owned(),
+                    });
+                }
+                let config = spec
+                    .files
+                    .iter()
+                    .find(|(path, _)| path.ends_with("/config.json"))
+                    .map(|(_, body)| serde_json::from_str::<Value>(body))
+                    .transpose()
+                    .map_err(|err| SupervisorError::StartFailed {
+                        node_id: spec.node_id.clone(),
+                        message: err.to_string(),
+                    })?
+                    .unwrap_or(Value::Null);
+                let strategy = strategy_override
+                    .or_else(|| config["args"].as_str())
+                    .or_else(|| config["fallbackArgs"].as_str())
+                    .unwrap_or("");
+                let sni_override = config["strategyTest"]["sni"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                if let Some(sni) = sni_override
+                    && (sni.chars().any(|c| c.is_control() || c.is_whitespace())
+                        || sni.contains(['/', '@', ':', '\\']))
+                {
+                    return Err(SupervisorError::StartFailed {
+                        node_id: spec.node_id.clone(),
+                        message: "invalid ByeDPI SNI hostname".to_owned(),
+                    });
+                }
+                let auth_file = dir.join("auth.txt");
+                write_private(&auth_file, format!("{user}\n{pass}\n").as_bytes()).map_err(
+                    |err| SupervisorError::StartFailed {
+                        node_id: spec.node_id.clone(),
+                        message: err.to_string(),
+                    },
+                )?;
+                let mut args = vec![
+                    "--ip".to_owned(),
+                    "127.0.0.1".to_owned(),
+                    "--port".to_owned(),
+                    spec.port.to_string(),
+                    "--auth-file".to_owned(),
+                    auth_file.to_string_lossy().into_owned(),
+                ];
+                if !spec.udp {
+                    args.push("--no-udp".to_owned());
+                }
+                // Split the trusted strategy template FIRST, then substitute `{sni}` inside
+                // each individual argv token without re-splitting to prevent CLI injection.
+                let mut strategy_args = split_cli_args(strategy);
+                if let Some(sni) = sni_override {
+                    for arg in &mut strategy_args {
+                        if arg.contains("{sni}") {
+                            *arg = arg.replace("{sni}", sni);
+                        }
+                    }
+                }
+                args.extend(strategy_args);
+                Ok(args)
+            }
+        }
+    }
+
     async fn launch(
         &self,
         spec: &TransportSpec,
@@ -499,111 +604,6 @@ impl ProcessTransportSupervisor {
 
         Ok(())
     }
-
-    fn build_arguments(
-        &self,
-        spec: &TransportSpec,
-        dir: &Path,
-        strategy_override: Option<&str>,
-    ) -> Result<Vec<String>, SupervisorError> {
-        match spec.kind {
-            TransportKind::Naiveproxy => {
-                Ok(vec![dir.join("config.json").to_string_lossy().into_owned()])
-            }
-            TransportKind::Olcrtc => {
-                Ok(vec![dir.join("config.yaml").to_string_lossy().into_owned()])
-            }
-            TransportKind::Stormdns => Ok(vec![
-                "-config".to_owned(),
-                dir.join("client_config.toml")
-                    .to_string_lossy()
-                    .into_owned(),
-                "-resolvers".to_owned(),
-                dir.join("client_resolvers.txt")
-                    .to_string_lossy()
-                    .into_owned(),
-            ]),
-            TransportKind::Qwdtt | TransportKind::Soar => Ok(vec![
-                "-config".to_owned(),
-                dir.join("config.json").to_string_lossy().into_owned(),
-            ]),
-            TransportKind::Byedpi => {
-                let user = spec
-                    .metadata
-                    .get("service-auth-user")
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let pass = spec
-                    .metadata
-                    .get("service-auth-password")
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if user.is_empty() || pass.is_empty() {
-                    return Err(SupervisorError::StartFailed {
-                        node_id: spec.node_id.clone(),
-                        message: "ByeDPI requires service credentials".to_owned(),
-                    });
-                }
-                let config = spec
-                    .files
-                    .iter()
-                    .find(|(path, _)| path.ends_with("/config.json"))
-                    .map(|(_, body)| serde_json::from_str::<Value>(body))
-                    .transpose()
-                    .map_err(|err| SupervisorError::StartFailed {
-                        node_id: spec.node_id.clone(),
-                        message: err.to_string(),
-                    })?
-                    .unwrap_or(Value::Null);
-                let strategy = strategy_override
-                    .or_else(|| config["args"].as_str())
-                    .or_else(|| config["fallbackArgs"].as_str())
-                    .unwrap_or("");
-                let sni_override = config["strategyTest"]["sni"]
-                    .as_str()
-                    .filter(|s| !s.is_empty());
-                if let Some(sni) = sni_override
-                    && (sni.chars().any(|c| c.is_control() || c.is_whitespace())
-                        || sni.contains(['/', '@', ':', '\\']))
-                {
-                    return Err(SupervisorError::StartFailed {
-                        node_id: spec.node_id.clone(),
-                        message: "invalid ByeDPI SNI hostname".to_owned(),
-                    });
-                }
-                let auth_file = dir.join("auth.txt");
-                write_private(&auth_file, format!("{user}\n{pass}\n").as_bytes()).map_err(
-                    |err| SupervisorError::StartFailed {
-                        node_id: spec.node_id.clone(),
-                        message: err.to_string(),
-                    },
-                )?;
-                let mut args = vec![
-                    "--ip".to_owned(),
-                    "127.0.0.1".to_owned(),
-                    "--port".to_owned(),
-                    spec.port.to_string(),
-                    "--auth-file".to_owned(),
-                    auth_file.to_string_lossy().into_owned(),
-                ];
-                if !spec.udp {
-                    args.push("--no-udp".to_owned());
-                }
-                // Split the trusted strategy template FIRST, then substitute `{sni}` inside
-                // each individual argv token without re-splitting to prevent CLI injection.
-                let mut strategy_args = split_cli_args(strategy);
-                if let Some(sni) = sni_override {
-                    for arg in &mut strategy_args {
-                        if arg.contains("{sni}") {
-                            *arg = arg.replace("{sni}", sni);
-                        }
-                    }
-                }
-                args.extend(strategy_args);
-                Ok(args)
-            }
-        }
-    }
 }
 
 impl Drop for ProcessTransportSupervisor {
@@ -700,7 +700,11 @@ impl TransportSupervisor for ProcessTransportSupervisor {
                     && tester.test(&candidate, urls, cancel).await
             } => result,
         };
-        probe.stop(&candidate.node_id).await.is_ok() && passed
+        let stopped = probe.stop(&candidate.node_id).await.is_ok();
+        if let Ok(dir) = probe.node_directory(&candidate) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        stopped && passed
     }
 
     async fn ready(&self, spec: &TransportSpec) -> bool {

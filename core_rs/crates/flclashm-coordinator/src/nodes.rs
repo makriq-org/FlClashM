@@ -34,11 +34,11 @@ impl RuntimeCoordinatorHandle {
     pub async fn restart_node(&self, name: &str) -> Result<(), CoordinatorError> {
         let _guard = self.env.command_lock.lock().await;
         let (id, token) = {
-            let st = self.env.lock();
-            (
-                active_node(&st, name)?.spec.node_id.clone(),
-                st.node_cancel.clone(),
-            )
+            let mut st = self.env.lock();
+            let id = active_node(&st, name)?.spec.node_id.clone();
+            st.node_cancel.cancel();
+            st.node_cancel = CancellationToken::new();
+            (id, st.node_cancel.clone())
         };
         self.env.transports.stop(&id).await.map_err(node_error)?;
         launch(&self.env, &id, &token).await?;
@@ -60,6 +60,7 @@ impl RuntimeCoordinatorHandle {
         st.node_cancel = CancellationToken::new();
         let node = st.nodes.nodes.get_mut(&id).unwrap();
         node.cache = StrategyCache::default();
+        node.probe_attempts = 0;
         node.selection_pending = true;
         st.publish_snapshot();
         self.env.wake.notify_one();
@@ -334,6 +335,9 @@ fn schedule_strategy(env: &Arc<RuntimeEnv>, token: &CancellationToken) {
             .transports
             .probe_strategy(&spec, &candidate, &urls, &token)
             .await;
+        if token.is_cancelled() {
+            return;
+        }
         let _guard = env.command_lock.lock().await;
         if token.is_cancelled() {
             return;
@@ -344,9 +348,13 @@ fn schedule_strategy(env: &Arc<RuntimeEnv>, token: &CancellationToken) {
             let Some(node) = st.nodes.nodes.get_mut(id) else {
                 return;
             };
+            if !node.awake || node.starting || node.observed != RuntimeState::Running {
+                return;
+            }
             let now = env.clock.now_ms();
             let restart = passed && node.strategy != candidate;
             if passed {
+                node.probe_attempts = 0;
                 node.cache.verified = !restart;
                 node.cache.failures = 0;
                 node.cache.checked_at_ms = now;
@@ -354,8 +362,10 @@ fn schedule_strategy(env: &Arc<RuntimeEnv>, token: &CancellationToken) {
                 node.selection_pending = restart;
             } else {
                 node.cache.verified = false;
-                node.cache.next_index += 1;
-                if node.cache.next_index >= count {
+                node.cache.next_index = (node.cache.next_index + 1) % count;
+                node.probe_attempts = node.probe_attempts.saturating_add(1);
+                if node.probe_attempts >= count {
+                    node.probe_attempts = 0;
                     node.cache.next_index = 0;
                     node.cache.failures = node.cache.failures.saturating_add(1);
                     node.cache.last_failure_at_ms = now;

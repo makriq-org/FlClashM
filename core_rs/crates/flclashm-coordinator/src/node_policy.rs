@@ -134,6 +134,7 @@ pub struct NodeRuntime {
     pub(crate) selection: Option<AutoStrategy>,
     // Keep serving strategy unchanged until the replacement listener is ready.
     pub(crate) pending_strategy: Option<String>,
+    pub(crate) probe_attempts: usize,
     previous_networks: Vec<(String, StrategyCache)>,
     pub cache: StrategyCache,
     pub scope: String,
@@ -177,6 +178,7 @@ impl NodeRuntime {
                 .unwrap_or_default(),
             selection,
             pending_strategy: None,
+            probe_attempts: 0,
             previous_networks: Vec::new(),
             cache: StrategyCache::default(),
             scope: String::new(),
@@ -206,6 +208,7 @@ impl NodeRuntime {
             }
         }
         self.scope = scope;
+        self.probe_attempts = 0;
         self.cache = StrategyCache {
             next_index: cached.map_or(0, |c| c.next_index),
             ..Default::default()
