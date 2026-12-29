@@ -201,6 +201,26 @@ struct ActiveOpControl {
 struct ActiveOperation<'a> {
     service: &'a BackendService,
     id: &'a str,
+    cancelled: Arc<AtomicBool>,
+    reset_generation: u64,
+}
+
+impl ActiveOperation<'_> {
+    // Acquire only after downloads and parsing, immediately before the first write.
+    // The guard excludes reset during mutation. The committing flag lasts through
+    // receipt persistence so close cannot return between those two writes.
+    fn begin_commit(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, ()>, crate::subscriptions::SubscriptionError> {
+        let read = self
+            .service
+            .reset_barrier
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.service
+            .enter_irreversible_commit(self.id, &self.cancelled, self.reset_generation)?;
+        Ok(read)
+    }
 }
 
 impl Drop for ActiveOperation<'_> {
@@ -1749,15 +1769,11 @@ impl BackendService {
         let active = ActiveOperation {
             service: self,
             id: &op_id,
+            cancelled: cancel_flag,
+            reset_generation: start_reset_gen,
         };
-        let outcome = self.perform_application_command(
-            command,
-            params_obj,
-            &op_id,
-            &cancel_flag,
-            start_reset_gen,
-            scheduled_revision,
-        );
+        let outcome =
+            self.perform_application_command(command, params_obj, &active, scheduled_revision);
         let mut final_receipt = match outcome {
             Ok(mut r) => {
                 r.operation_id = op_id.clone();
@@ -1845,11 +1861,12 @@ impl BackendService {
         &self,
         command: ApplicationCommandMethod,
         params: Value,
-        op_id: &str,
-        cancel_flag: &Arc<AtomicBool>,
-        start_reset_gen: u64,
+        active: &ActiveOperation<'_>,
         scheduled_revision: Option<u64>,
     ) -> Result<Receipt, CommandFailure> {
+        let op_id = active.id;
+        let cancel_flag = &active.cancelled;
+        let start_reset_gen = active.reset_generation;
         let mut result = Receipt::accepted(op_id, command.as_str());
         let mut should_apply = false;
 
@@ -1868,6 +1885,7 @@ impl BackendService {
                 };
                 let close_before =
                     app_close_connections(self.profiles.setting("appSetting").as_ref());
+                let _read = active.begin_commit()?;
                 let ownership_changed =
                     self.patch_settings_with_ownership_change(&patch, p.expected_revision)?;
                 should_apply = ownership_changed;
@@ -1933,8 +1951,7 @@ impl BackendService {
                     }
                 };
                 let metadata_keys: Vec<String> = metadata.keys().cloned().collect();
-                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                let _read = active.begin_commit()?;
                 let record = if let Some(source) = &p.source {
                     metadata.insert(
                         "lastUpdateDate".to_owned(),
@@ -1992,6 +2009,7 @@ impl BackendService {
                 let p: Params = decode_params(Some(params)).map_err(CommandFailure::failed)?;
                 let uses = self.current_uses_profile(&p.profile_id);
                 let mut stop_op_id: Option<String> = None;
+                let _read = active.begin_commit()?;
                 let changed = self.profiles.delete_with_selection(
                     &p.profile_id,
                     p.expected_revision,
@@ -2023,6 +2041,7 @@ impl BackendService {
                     profile_id: Option<String>,
                 }
                 let p: Params = decode_params(Some(params)).map_err(CommandFailure::failed)?;
+                let _read = active.begin_commit()?;
                 if let Some(pid) = &p.profile_id {
                     let record = self.profiles.get(pid)?;
                     result.profile_id = Some(pid.clone());
@@ -2052,6 +2071,7 @@ impl BackendService {
                     expected_revision: u64,
                 }
                 let p: Params = decode_params(Some(params)).map_err(CommandFailure::failed)?;
+                let _read = active.begin_commit()?;
                 self.profiles.reorder(&p.profile_ids, p.expected_revision)?;
             }
             ApplicationCommandMethod::ProfileValidate => {
@@ -2164,9 +2184,7 @@ impl BackendService {
                 return self.perform_application_command(
                     ApplicationCommandMethod::ProfilePut,
                     nested,
-                    op_id,
-                    cancel_flag,
-                    start_reset_gen,
+                    active,
                     None,
                 );
             }
@@ -2215,8 +2233,7 @@ impl BackendService {
                     Some(Arc::clone(cancel_flag)),
                     check_alive,
                     |meta, src, expected_rev| {
-                        let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                        self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                        let _read = active.begin_commit()?;
                         self.profiles
                             .put(meta, src, expected_rev)
                             .map_err(Into::into)
@@ -2268,8 +2285,7 @@ impl BackendService {
                     Some(Arc::clone(cancel_flag)),
                     check_alive,
                     |meta, src, expected_rev| {
-                        let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                        self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                        let _read = active.begin_commit()?;
                         self.profiles
                             .put(meta, src, expected_rev)
                             .map_err(Into::into)
@@ -2310,6 +2326,7 @@ impl BackendService {
                 if id.is_empty() {
                     return Err(CommandFailure::failed("no active profile"));
                 }
+                let _read = active.begin_commit()?;
                 for attempt in 0..8 {
                     let record = self.profiles.metadata(&id)?;
                     let mut selected = extract_string_map(record.metadata.get("selectedMap"));
@@ -2389,6 +2406,7 @@ impl BackendService {
                         .map_err(|err| CommandFailure::failed(err.to_string()))?
                 };
                 let mut stop_op_id: Option<String> = None;
+                let _read = active.begin_commit()?;
                 self.profiles.replace_authoring_transaction(
                     cols,
                     &p.profiles,
@@ -2413,18 +2431,18 @@ impl BackendService {
                 should_apply = true;
             }
             ApplicationCommandMethod::AuthoringImport => {
-                let imported = self.import_authoring(params)?;
+                let imported = self.import_authoring(params, active)?;
                 let pid = imported.profile_id.clone().unwrap_or_default();
                 result = imported;
                 should_apply = self.is_current(&pid);
             }
             ApplicationCommandMethod::AuthoringCopyProxy => {
-                return self.copy_proxy(params, op_id);
+                return self.copy_proxy(params, active);
             }
             ApplicationCommandMethod::ResourcePut
             | ApplicationCommandMethod::ResourceRefresh
             | ApplicationCommandMethod::AuthoringResourceUpdate => {
-                result = self.resource_mutation(command, params, op_id)?;
+                result = self.resource_mutation(command, params, active)?;
                 should_apply = true;
             }
             ApplicationCommandMethod::ProviderExport
@@ -2471,8 +2489,7 @@ impl BackendService {
                     .store
                     .storage_dir()
                     .map(|_| self.host.paths().profiles_dir.as_path());
-                let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
-                self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
+                let _read = active.begin_commit()?;
                 restore_backup(
                     &self.profiles,
                     &self.blobs,
@@ -2590,6 +2607,7 @@ impl BackendService {
                         .reset_barrier
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
+                    self.enter_irreversible_commit(op_id, cancel_flag, start_reset_gen)?;
                     {
                         let mut guard = lock_unpoisoned(&self.state);
                         self.reset_generation.fetch_add(1, Ordering::SeqCst);
@@ -2798,8 +2816,9 @@ impl BackendService {
         &self,
         command: ApplicationCommandMethod,
         params: Value,
-        op_id: &str,
+        active: &ActiveOperation<'_>,
     ) -> Result<Receipt, CommandFailure> {
+        let op_id = active.id;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -2960,6 +2979,7 @@ impl BackendService {
             patch.insert("icons".to_owned(), Value::Array(icons));
         }
 
+        let _read = active.begin_commit()?;
         self.profiles.put_resource(&p.collection, &id, patch, rev)?;
         let mut receipt = Receipt::accepted(op_id, command.as_str());
         receipt.revision = Some(rev + 1);
@@ -3091,7 +3111,12 @@ impl BackendService {
         Ok(receipt)
     }
 
-    fn copy_proxy(&self, params: Value, op_id: &str) -> Result<Receipt, CommandFailure> {
+    fn copy_proxy(
+        &self,
+        params: Value,
+        active: &ActiveOperation<'_>,
+    ) -> Result<Receipt, CommandFailure> {
+        let op_id = active.id;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -3146,6 +3171,7 @@ impl BackendService {
             .entry("customProxies".to_owned())
             .or_default()
             .push(row);
+        let _read = active.begin_commit()?;
         self.profiles
             .replace_authoring(snapshot.collections, snapshot.revision)?;
 
@@ -3154,7 +3180,11 @@ impl BackendService {
         Ok(receipt)
     }
 
-    fn import_authoring(&self, params: Value) -> Result<Receipt, CommandFailure> {
+    fn import_authoring(
+        &self,
+        params: Value,
+        active: &ActiveOperation<'_>,
+    ) -> Result<Receipt, CommandFailure> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -3708,6 +3738,7 @@ impl BackendService {
         });
 
         let selected = p.select.then_some(id.as_str());
+        let _read = active.begin_commit()?;
         self.profiles
             .import_authoring(records, collections, snapshot.revision, selected)?;
 

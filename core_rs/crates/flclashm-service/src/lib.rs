@@ -971,6 +971,7 @@ mod tests {
     }
 
     struct FailingRuntimeStore {
+        before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         inner: InMemoryStore,
         fail_save_runtime: std::sync::atomic::AtomicBool,
         fail_save_journal: std::sync::atomic::AtomicBool,
@@ -982,6 +983,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: InMemoryStore::new(),
+                before_commit: Mutex::new(None),
                 fail_save_runtime: std::sync::atomic::AtomicBool::new(false),
                 fail_save_journal: std::sync::atomic::AtomicBool::new(false),
                 fail_journal_on_call: std::sync::atomic::AtomicUsize::new(0),
@@ -1011,6 +1013,9 @@ mod tests {
             new_sources: &[(String, String)],
             prune: bool,
         ) -> Result<(), StorageError> {
+            if let Some(hook) = self.before_commit.lock().unwrap().take() {
+                hook();
+            }
             self.inner.commit_catalog(doc, expected, new_sources, prune)
         }
         fn load_journal(&self) -> Result<ApplicationJournal, StorageError> {
@@ -2059,6 +2064,109 @@ mod tests {
         }
     }
 
+    fn start_closing(service: &Arc<BackendService>) -> thread::JoinHandle<()> {
+        let worker = service.clone();
+        let closing = thread::spawn(move || worker.close());
+        // Observe the admission barrier without depending on the worker thread timing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let raw = service.handle_raw(br#"{"apiVersion":1,"operationId":"query","method":"operation.get","params":{"operationId":"query"}}"#);
+            let response: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
+            if response
+                .error
+                .is_some_and(|err| err.code == TransportErrorCode::BackendClosed)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        closing
+    }
+
+    #[test]
+    fn closing_during_delete_waits_for_catalog_and_final_receipt() {
+        let store = Arc::new(FailingRuntimeStore::new());
+        let open = |instance| {
+            BackendService::open(
+                instance,
+                Arc::new(MockPlatformHost::new("/tmp/service-close-delete")),
+                Arc::new(DefaultProfileCompiler::default()),
+                store.clone(),
+            )
+            .unwrap()
+        };
+        let service = Arc::new(open("first"));
+        let put: ResponseEnvelope<Receipt> = serde_json::from_slice(&service.handle_raw(
+            br#"{"apiVersion":1,"operationId":"put","method":"profile.put","params":{"metadata":{"id":"p"},"source":"rules: ['MATCH,DIRECT']"}}"#
+        )).unwrap();
+        let request = serde_json::to_vec(&json!({
+            "apiVersion":1,"operationId":"delete","method":"profile.delete",
+            "params":{"profileId":"p","expectedRevision":put.result.unwrap().revision.unwrap()}
+        }))
+        .unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *store.before_commit.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let worker = service.clone();
+        let delete = thread::spawn(move || worker.handle_raw(&request));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let closing = start_closing(&service);
+        resume.send(()).unwrap();
+        closing.join().unwrap();
+        let reopened = open("second");
+        let receipt = reopened.await_operation("delete").unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Succeeded);
+        assert!(reopened.snapshot().unwrap().catalog.profiles.is_empty());
+        let response: ResponseEnvelope<Receipt> =
+            serde_json::from_slice(&delete.join().unwrap()).unwrap();
+        assert_eq!(response.result, Some(receipt));
+    }
+
+    #[test]
+    fn close_cancels_proxy_copy_before_catalog_commit() {
+        let store = Arc::new(InMemoryStore::new());
+        let mut opts = ServiceOptions::new(
+            "copy",
+            Arc::new(MockPlatformHost::new("/tmp/service-close-copy")),
+            Arc::new(DefaultProfileCompiler::default()),
+            store.clone(),
+        );
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(paused);
+        opts.read_proxy_definition = Some(Arc::new(move |name| {
+            entered.send(()).unwrap();
+            paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(
+                json!({"name":name,"type":"http","server":"example.org","port":8080})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+        }));
+        let service = Arc::new(BackendService::open_with_options(opts).unwrap());
+        let revision = store.load_catalog().unwrap().revision;
+        let worker = service.clone();
+        let copy = thread::spawn(move || {
+            worker.handle_raw(
+            br#"{"apiVersion":1,"operationId":"copy","method":"authoring.copyProxy","params":{"name":"proxy"}}"#
+        )
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.close();
+        resume.send(()).unwrap();
+        copy.join().unwrap();
+        assert_eq!(store.load_catalog().unwrap().revision, revision);
+    }
+
     #[test]
     fn closing_during_import_commit_preserves_selection_and_final_receipt_on_reopen() {
         let store = Arc::new(InMemoryStore::new());
@@ -2089,22 +2197,7 @@ mod tests {
         let worker = service.clone();
         let import = thread::spawn(move || worker.handle_raw(request));
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        let worker = service.clone();
-        let closing = thread::spawn(move || worker.close());
-        // Observe the admission barrier without depending on the worker thread timing.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let raw = service.handle_raw(br#"{"apiVersion":1,"operationId":"query","method":"operation.get","params":{"operationId":"import"}}"#);
-            let response: ResponseEnvelope<Receipt> = serde_json::from_slice(&raw).unwrap();
-            if response
-                .error
-                .is_some_and(|err| err.code == TransportErrorCode::BackendClosed)
-            {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
-        }
+        let closing = start_closing(&service);
         resume.send(()).unwrap();
         closing.join().unwrap();
         let reopened = BackendService::open_with_options(options("second")).unwrap();
