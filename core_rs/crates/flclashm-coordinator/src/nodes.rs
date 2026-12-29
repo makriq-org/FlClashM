@@ -122,6 +122,18 @@ async fn launch(
     result
 }
 
+pub(super) async fn probe_groups(engine: &dyn EngineAdapter, probes: &[GroupProbe]) -> bool {
+    for probe in probes.iter().rev() {
+        if engine
+            .probe_member(&probe.proxy, &probe.test_url, &probe.expected_status)
+            .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Probe from the leaf to the outer group. Dropping the receiver on sleep,
 // restart or timeout also aborts the in-flight network request.
 fn check_groups(env: &RuntimeEnv, node: &mut NodeRuntime, token: &CancellationToken) -> bool {
@@ -148,10 +160,7 @@ fn check_groups(env: &RuntimeEnv, node: &mut NodeRuntime, token: &CancellationTo
             () = tx.closed() => {},
             () = async {
                 loop {
-                    let mut passed = false;
-                    for probe in probes.iter().rev() {
-                        passed |= engine.probe_member(&probe.proxy, &probe.test_url, &probe.expected_status).await;
-                    }
+                    let passed = probe_groups(engine.as_ref(), &probes).await;
                     if explicit || passed {
                         let _ = tx.send(true);
                         return;

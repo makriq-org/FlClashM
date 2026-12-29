@@ -2845,6 +2845,14 @@ mod tests {
 
     #[async_trait]
     impl EngineAdapter for BlockingEngine {
+        async fn probe_member(&self, proxy: &str, _: &str, _: &str) -> bool {
+            assert_ne!(
+                proxy, "outer",
+                "successful leaf should end the health check"
+            );
+            proxy == "leaf"
+        }
+
         async fn apply_config(&self, _config: &EngineConfig) -> Result<(), EngineError> {
             self.entered.notify_one();
             self.release.notified().await;
@@ -2902,6 +2910,15 @@ mod tests {
                 ..EngineDiagnostics::default()
             })
         }
+    }
+
+    #[tokio::test]
+    async fn group_health_check_stops_at_first_success() {
+        let probes = ["outer", "leaf", "failed"].map(|proxy| super::GroupProbe {
+            proxy: proxy.into(),
+            ..Default::default()
+        });
+        assert!(super::nodes::probe_groups(&BlockingEngine::default(), &probes).await);
     }
 
     #[tokio::test]
