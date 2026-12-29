@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -132,6 +133,7 @@ impl Subscriptions {
         id: &str,
         send_device_headers: bool,
         scheduled_revision: Option<u64>,
+        cancel: Option<Arc<AtomicBool>>,
         before_fetch: F,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -144,6 +146,7 @@ impl Subscriptions {
             None,
             send_device_headers,
             scheduled_revision,
+            cancel,
             Some(&before_fetch),
             commit,
         )
@@ -159,6 +162,7 @@ impl Subscriptions {
             id,
             None,
             send_device_headers,
+            None,
             None,
             None,
             |meta, src, rev| self.repository.put(meta, src, rev).map_err(Into::into),
@@ -178,6 +182,7 @@ impl Subscriptions {
             send_device_headers,
             None,
             None,
+            None,
             |meta, src, rev| self.repository.put(meta, src, rev).map_err(Into::into),
         )
     }
@@ -188,6 +193,7 @@ impl Subscriptions {
         &self,
         metadata: Map<String, Value>,
         send_device_headers: bool,
+        cancel: Option<Arc<AtomicBool>>,
         before_fetch: F,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -201,17 +207,23 @@ impl Subscriptions {
             Some(metadata),
             send_device_headers,
             None,
+            cancel,
             Some(&before_fetch),
             commit,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper shared by import and update entrypoints"
+    )]
     fn run_update<C>(
         &self,
         id: &str,
         new_metadata: Option<Map<String, Value>>,
         send_device_headers: bool,
         scheduled_revision: Option<u64>,
+        cancel: Option<Arc<AtomicBool>>,
         before_fetch: Option<&dyn Fn() -> Result<(), SubscriptionError>>,
         commit: C,
     ) -> Result<ProfileRecord, SubscriptionError>
@@ -231,9 +243,14 @@ impl Subscriptions {
             id: id.to_owned(),
         };
 
-        let cancel = scheduled_revision
-            .map(|revision| self.repository.watch_download(id, revision))
-            .transpose()?;
+        let cancel =
+            cancel.or_else(|| scheduled_revision.map(|_| Arc::new(AtomicBool::new(false))));
+        let watch = match (scheduled_revision, &cancel) {
+            (Some(revision), Some(flag)) => {
+                Some(self.repository.watch_download(id, revision, flag)?)
+            }
+            _ => None,
+        };
         let profile = match new_metadata {
             Some(meta) => match self.repository.metadata(id) {
                 Ok(_) => return Err(SubscriptionError::conflict("profile already exists")),
@@ -324,10 +341,14 @@ impl Subscriptions {
                 HttpError::Transport(_) => {
                     SubscriptionError::download_failed("subscription download failed")
                 }
-                HttpError::Cancelled => {
-                    SubscriptionError::download_failed("subscription download cancelled")
-                }
+                HttpError::Cancelled => SubscriptionError {
+                    message: "subscription download cancelled".to_owned(),
+                    error_code: ErrorCode::Cancelled,
+                    details: BTreeMap::new(),
+                },
             })?;
+        // Unregister before commit so this update's own put() cannot trip our cancel flag.
+        drop(watch);
 
         if !(200..300).contains(&response.status) {
             return Err(SubscriptionError::http_error(response.status));

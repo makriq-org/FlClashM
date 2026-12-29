@@ -1363,7 +1363,7 @@ mod tests {
 
     #[test]
     fn download_cancellation_tracks_consent_but_ignores_unrelated_settings() {
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let repo =
             crate::ProfileRepository::open(Arc::new(InMemoryStore::new()), Arc::new(|_| Ok(())))
                 .unwrap();
@@ -1377,7 +1377,8 @@ mod tests {
                 0,
             )
             .unwrap();
-        let cancel = repo.watch_download("p", profile.revision).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _watch = repo.watch_download("p", profile.revision, &cancel).unwrap();
         let patch = |settings: Value| {
             repo.update_settings(settings.as_object().unwrap(), repo.revision())
                 .unwrap();
@@ -1513,13 +1514,14 @@ mod tests {
         };
         let mut opts = options("first");
         opts.clock = Some(clock.clone());
-        opts.http_client = Some(Arc::new(PausedRefresh {
+        let http = Arc::new(PausedRefresh {
             pause_at: 1,
             attempts: Default::default(),
             requests: Default::default(),
             entered,
             resume: Mutex::new(paused),
-        }));
+        });
+        opts.http_client = Some(http.clone());
         let service = Arc::new(BackendService::open_with_options(opts).unwrap());
         let imported = service.handle_raw(br#"{"apiVersion":1,"operationId":"import","method":"profile.import.url","params":{"metadata":{"id":"test","url":"https://example.invalid/sub","autoUpdate":true,"autoUpdateDuration":3600000000}}}"#);
         let receipt: ResponseEnvelope<Receipt> = serde_json::from_slice(&imported).unwrap();
@@ -1537,6 +1539,8 @@ mod tests {
         assert_eq!(committed.status, ReceiptStatus::Succeeded);
         resume.send(()).unwrap();
         task.join().unwrap();
+        // Close must signal the in-flight HTTP client so the background refresh is cancelled.
+        assert_eq!(http.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
         next.close();
         let reopened = BackendService::open_with_options(options("third")).unwrap();
         assert_eq!(reopened.await_operation("after-reopen").unwrap(), committed);

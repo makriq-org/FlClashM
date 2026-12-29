@@ -61,6 +61,19 @@ struct DownloadWatch {
     cancelled: Weak<AtomicBool>,
 }
 
+pub(crate) struct DownloadWatchGuard<'a> {
+    repo: &'a ProfileRepository,
+    cancelled: Weak<AtomicBool>,
+}
+
+impl Drop for DownloadWatchGuard<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.repo.state)
+            .downloads
+            .retain(|watch| !Weak::ptr_eq(&watch.cancelled, &self.cancelled));
+    }
+}
+
 struct RepoState {
     downloads: Vec<DownloadWatch>,
     doc: CatalogDocument,
@@ -110,7 +123,8 @@ impl ProfileRepository {
         &self,
         id: &str,
         expected: u64,
-    ) -> Result<Arc<AtomicBool>, StorageError> {
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<DownloadWatchGuard<'_>, StorageError> {
         let mut guard = lock_unpoisoned(&self.state);
         let actual = guard
             .doc
@@ -121,16 +135,19 @@ impl ProfileRepository {
         if actual != expected {
             return Err(StorageError::Conflict { expected, actual });
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
         guard
             .downloads
             .retain(|watch| watch.cancelled.strong_count() > 0);
+        let weak = Arc::downgrade(cancelled);
         guard.downloads.push(DownloadWatch {
             id: id.to_owned(),
             revision: expected,
-            cancelled: Arc::downgrade(&cancelled),
+            cancelled: weak.clone(),
         });
-        Ok(cancelled)
+        Ok(DownloadWatchGuard {
+            repo: self,
+            cancelled: weak,
+        })
     }
 
     /// Returns metadata for `id` without reading its source file.

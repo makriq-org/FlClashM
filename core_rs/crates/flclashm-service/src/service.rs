@@ -2212,6 +2212,7 @@ impl BackendService {
                 let record = self.subscriptions.import_with_commit(
                     metadata,
                     send_headers,
+                    Some(Arc::clone(cancel_flag)),
                     check_alive,
                     |meta, src, expected_rev| {
                         let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
@@ -2264,6 +2265,7 @@ impl BackendService {
                     &p.profile_id,
                     send_headers,
                     scheduled_revision,
+                    Some(Arc::clone(cancel_flag)),
                     check_alive,
                     |meta, src, expected_rev| {
                         let _read = self.reset_barrier.read().unwrap_or_else(|e| e.into_inner());
