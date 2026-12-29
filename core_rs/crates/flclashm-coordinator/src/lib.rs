@@ -2921,6 +2921,32 @@ mod tests {
         assert!(super::nodes::probe_groups(&BlockingEngine::default(), &probes).await);
     }
 
+    #[test]
+    fn pending_strategy_scans_take_turns_and_skip_stopped_nodes() {
+        let config = serde_json::json!({
+            "mode":"auto", "fallbackArgs":"-s1", "strategies":["-s1","-s2"],
+            "strategyTest":{"urls":["https://example.org/"]}
+        });
+        let specs = ["a", "b", "c"].map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "nodeId": id, "name": id, "type":"byedpi", "host":"127.0.0.1",
+                "port":2345, "udp":false, "files":{"config":config.to_string()}
+            }))
+            .unwrap()
+        });
+        let mut table = super::NodePolicyTable::default();
+        table.prepare(&specs, Default::default());
+        for id in ["a", "c"] {
+            table.mark_running(id);
+        }
+        for expected in ["a", "c", "a", "c"] {
+            let node = table.next_strategy_node("wifi", 0).unwrap();
+            assert_eq!(node.spec.node_id, expected);
+            node.select_network("wifi".into(), 0);
+            node.selection_pending = true;
+        }
+    }
+
     #[tokio::test]
     async fn invalid_profile_after_superseded_install_restores_running_plan() {
         superseded_install(false).await;

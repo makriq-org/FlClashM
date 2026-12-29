@@ -299,22 +299,7 @@ fn schedule_strategy(env: &Arc<RuntimeEnv>, token: &CancellationToken) {
         }
         let scope = st.policy.network.scope.clone().unwrap_or_default();
         let now = env.clock.now_ms();
-        let Some(node) = st.nodes.nodes.values_mut().find(|n| {
-            if n.selection.is_none() || n.starting || n.observed != RuntimeState::Running {
-                return false;
-            }
-            let cache = &n.cache;
-            n.scope != scope
-                || n.selection_pending
-                || if cache.verified {
-                    now.saturating_sub(cache.checked_at_ms) >= 86_400_000
-                } else {
-                    cache.failures == 0
-                        || now.saturating_sub(cache.last_failure_at_ms)
-                            >= strategy_retry_backoff(cache.failures, Duration::from_secs(300))
-                                .as_millis() as i64
-                }
-        }) else {
+        let Some(node) = st.nodes.next_strategy_node(&scope, now) else {
             return;
         };
         node.select_network(scope, now);

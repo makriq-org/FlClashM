@@ -276,6 +276,7 @@ pub struct ReconcilePlan {
 pub struct NodePolicyTable {
     pub(crate) nodes: BTreeMap<String, NodeRuntime>,
     order: Vec<String>,
+    strategy_cursor: usize,
     selected: BTreeMap<String, String>,
 }
 
@@ -284,6 +285,7 @@ impl NodePolicyTable {
     pub fn prepare(&mut self, specs: &[TransportSpec], selected: BTreeMap<String, String>) {
         self.nodes.clear();
         self.order.clear();
+        self.strategy_cursor = 0;
         self.selected = selected;
         for spec in specs {
             if !self.nodes.contains_key(&spec.node_id) {
@@ -292,6 +294,32 @@ impl NodePolicyTable {
                     .insert(spec.node_id.clone(), NodeRuntime::from_spec(spec.clone()));
             }
         }
+    }
+
+    /// Give each eligible node one probe per turn, even during long failed scans.
+    pub(crate) fn next_strategy_node(&mut self, scope: &str, now: i64) -> Option<&mut NodeRuntime> {
+        let count = self.order.len();
+        let index = (self.strategy_cursor..count)
+            .chain(0..self.strategy_cursor)
+            .find(|&index| {
+                let n = &self.nodes[&self.order[index]];
+                if n.selection.is_none() || n.starting || n.observed != RuntimeState::Running {
+                    return false;
+                }
+                let cache = &n.cache;
+                n.scope != scope
+                    || n.selection_pending
+                    || if cache.verified {
+                        now.saturating_sub(cache.checked_at_ms) >= 86_400_000
+                    } else {
+                        cache.failures == 0
+                            || now.saturating_sub(cache.last_failure_at_ms)
+                                >= strategy_retry_backoff(cache.failures, Duration::from_secs(300))
+                                    .as_millis() as i64
+                    }
+            })?;
+        self.strategy_cursor = (index + 1) % count;
+        self.nodes.get_mut(&self.order[index])
     }
 
     /// Updates user proxy selections (`selected-map`).
