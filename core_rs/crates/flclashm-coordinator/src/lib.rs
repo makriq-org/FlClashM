@@ -354,6 +354,7 @@ struct SharedState {
     suspended: bool,
     policy: PlatformPolicyState,
     network_pending: bool,
+    network_retry_at_ms: Option<i64>,
     ui_session: (u64, bool),
     node_cancel: CancellationToken,
     nodes: NodePolicyTable,
@@ -859,6 +860,7 @@ impl RuntimeCoordinator {
                 suspended: false,
                 policy: PlatformPolicyState::default(),
                 network_pending: false,
+                network_retry_at_ms: None,
                 ui_session: (0, false),
                 node_cancel: CancellationToken::new(),
                 nodes: NodePolicyTable::default(),
@@ -1166,6 +1168,10 @@ fn accept_runtime_command(
         st.save_document(next_doc)?;
 
         // Cancel any previously active / queued operations so they yield immediately.
+        if matches!(effective_method.as_str(), "stop" | "forget") {
+            st.network_pending = false;
+            st.network_retry_at_ms = None;
+        }
         st.epoch = next_epoch;
         st.node_cancel.cancel();
         st.node_cancel = CancellationToken::new();
@@ -2166,6 +2172,7 @@ async fn apply_platform_event(
     let meta_changed = st.policy.commit(event, &decision, now_ms);
     if event.is_some_and(|ev| ev.kind == flclashm_api::PlatformEventKind::Network) {
         st.network_pending = true;
+        st.network_retry_at_ms = None;
         if decision.network_changed || decision.network_recovered || !st.policy.network.available {
             st.nodes.reset_heavy_backoff();
             st.node_cancel.cancel();
@@ -2181,6 +2188,12 @@ async fn apply_platform_event(
     Ok(true)
 }
 
+fn network_recovery_backoff_ms(failures: u32) -> i64 {
+    2_000i64
+        .saturating_mul(1i64 << failures.saturating_sub(1).min(5))
+        .min(60_000)
+}
+
 // No timer while idle. Commands and OS observations wake this single worker;
 // the command mutex serializes effects, but never blocks admission or Stop.
 async fn maintenance(
@@ -2189,6 +2202,8 @@ async fn maintenance(
     shutdown: CancellationToken,
 ) {
     let mut delay = None;
+    let mut network_recover: Option<(String, u64)> = None;
+    let mut network_failures: u32 = 0;
     loop {
         tokio::select! {
             biased;
@@ -2204,7 +2219,28 @@ async fn maintenance(
         }
         let Some(env) = weak.upgrade() else { return };
         let _guard = env.command_lock.lock().await;
-        let (running, reconcile) = {
+        if let Some((op_id, net_seq)) = network_recover.take() {
+            match lookup_receipt(&env, &op_id) {
+                Ok(rc) if rc.status == ReceiptStatus::Accepted => {
+                    network_recover = Some((op_id, net_seq));
+                }
+                Ok(rc) if rc.status == ReceiptStatus::Failed => {
+                    let mut st = env.lock();
+                    if st.network_pending && st.policy.network.seq == net_seq {
+                        network_failures = network_failures.saturating_add(1);
+                        let backoff_ms = network_recovery_backoff_ms(network_failures);
+                        st.network_retry_at_ms =
+                            Some(env.clock.now_ms().saturating_add(backoff_ms));
+                    } else {
+                        network_failures = 0;
+                    }
+                }
+                _ => {
+                    network_failures = 0;
+                }
+            }
+        }
+        let (running, reconcile, retry_wait) = {
             let mut st = env.lock();
             if st.closed {
                 return;
@@ -2214,7 +2250,7 @@ async fn maintenance(
                 continue;
             }
             let running = st.observed.state == RuntimeState::Running && st.document.desired.running;
-            let reconcile = st.network_pending
+            let needs_reconcile = st.network_pending
                 && st.document.desired.running
                 && st.document.applied.as_ref().is_some_and(|applied| {
                     let network = &st.policy.network;
@@ -2225,27 +2261,46 @@ async fn maintenance(
                             network.transport.as_deref(),
                         )
                 });
-            st.network_pending = false;
-            (running, reconcile.then_some(st.epoch))
+            if !needs_reconcile {
+                st.network_pending = false;
+                st.network_retry_at_ms = None;
+                network_failures = 0;
+            }
+            let retry_wait = if needs_reconcile {
+                let now_ms = env.clock.now_ms();
+                st.network_retry_at_ms
+                    .map(|at| at.saturating_sub(now_ms))
+                    .filter(|&rem| rem > 0)
+                    .map(|rem| Duration::from_millis(rem as u64))
+            } else {
+                None
+            };
+            let reconcile = (needs_reconcile && retry_wait.is_none())
+                .then_some((st.epoch, st.policy.network.seq));
+            (running, reconcile, retry_wait)
         };
-        if let Some(generation) = reconcile {
+        if let Some((generation, net_seq)) = reconcile {
+            let op_id = format!("network-{}", generate_instance_id());
             let result = accept_runtime_command(
                 &env,
                 RawRuntimeCommand {
                     api_version: API_VERSION,
-                    operation_id: format!("network-{}", generate_instance_id()),
+                    operation_id: op_id.clone(),
                     method: "recover".into(),
                     input_raw: None,
                     expected_generation: Some(generation),
                 },
             );
-            if result.is_err() {
-                env.state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .network_pending = true;
+            if result.is_ok() {
+                network_recover = Some((op_id, net_seq));
+                delay = None;
+            } else {
+                network_failures = network_failures.saturating_add(1);
+                let backoff_ms = network_recovery_backoff_ms(network_failures);
+                env.lock().network_retry_at_ms =
+                    Some(env.clock.now_ms().saturating_add(backoff_ms));
+                delay = Some(Duration::from_millis(backoff_ms as u64));
             }
-            delay = Some(HEAVY_DEMAND_CHECK_INTERVAL);
             continue;
         }
         delay = nodes::reconcile(&env, running).await;
@@ -2263,6 +2318,9 @@ async fn maintenance(
                     Duration::from_millis(ms.saturating_sub(env.clock.now_ms()).max(1000) as u64);
                 delay = Some(delay.map_or(timer, |d| d.min(timer)));
             }
+        }
+        if let Some(wait) = retry_wait {
+            delay = Some(delay.map_or(wait, |d| d.min(wait)));
         }
     }
 }
@@ -3579,6 +3637,153 @@ mod tests {
             &["connections.close".to_owned()]
         );
 
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_recovery_retries_after_transient_failure_and_cancels_on_stop() {
+        let engine = Arc::new(MockEngineAdapter::new());
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "net-retry".into(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-net-retry")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let wait_snap = |pred: fn(&super::RuntimeSnapshot) -> bool| {
+            let h = handle.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(6), async {
+                    while !pred(&h.snapshot()) {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        handle
+            .submit_raw(super::RawRuntimeCommand {
+                api_version: super::API_VERSION,
+                operation_id: "connect".into(),
+                method: "connect".into(),
+                input_raw: Some(r#"{"version":1,"settings":{"excludeSSIDs":["Office"]}}"#.into()),
+                expected_generation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.await_operation("connect").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        let net = |seq: u64, ssid: Option<&str>, transport: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind": "network",
+                "seq": seq,
+                "available": true,
+                "validated": true,
+                "ssid": ssid,
+                "transport": transport,
+                "scope": format!("{transport}:{}", ssid.unwrap_or("none")),
+            }))
+            .unwrap()
+        };
+
+        // 1. Enter excluded Wi-Fi -> suspends while desired.running stays true.
+        assert!(
+            handle
+                .platform_event(&net(1, Some("Office"), "wifi"))
+                .await
+                .unwrap()
+        );
+        wait_snap(|s| s.suspended && s.operation_id.is_none()).await;
+        assert!(handle.snapshot().desired_running);
+
+        // 2. Leave excluded Wi-Fi with one transient apply failure -> retries and recovers.
+        engine.set_fail_next_apply(Some("transient handover error".into()));
+        let gen_suspended = handle.snapshot().generation;
+        assert!(
+            handle
+                .platform_event(&net(2, None, "cellular"))
+                .await
+                .unwrap()
+        );
+        let failed_op = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = handle.snapshot();
+                if snap.generation > gen_suspended
+                    && let Some(op_id) = snap.operation_id
+                {
+                    break op_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handle.await_operation(failed_op).await.unwrap().status,
+            ReceiptStatus::Failed
+        );
+        assert!(handle.snapshot().suspended);
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Stopped);
+        wait_snap(|s| !s.suspended && s.observed.state == RuntimeState::Running).await;
+
+        // 3. Re-enter excluded Wi-Fi, leave with failure, then explicit Stop cancels retry.
+        assert!(
+            handle
+                .platform_event(&net(3, Some("Office"), "wifi"))
+                .await
+                .unwrap()
+        );
+        wait_snap(|s| s.suspended && s.operation_id.is_none()).await;
+        engine.set_fail_next_apply(Some("transient error before stop".into()));
+        let gen_before_fail = handle.snapshot().generation;
+        assert!(
+            handle
+                .platform_event(&net(4, None, "cellular"))
+                .await
+                .unwrap()
+        );
+        let failed_op2 = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = handle.snapshot();
+                if snap.generation > gen_before_fail
+                    && let Some(op_id) = snap.operation_id
+                {
+                    break op_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handle.await_operation(failed_op2).await.unwrap().status,
+            ReceiptStatus::Failed
+        );
+        handle
+            .submit(RuntimeCommand {
+                operation_id: "stop-cancels-retry".into(),
+                method: RuntimeCommandMethod::Stop,
+                input: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle
+                .await_operation("stop-cancels-retry")
+                .await
+                .unwrap()
+                .status,
+            ReceiptStatus::Succeeded
+        );
+        let gen_after_stop = handle.snapshot().generation;
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert_eq!(handle.snapshot().generation, gen_after_stop);
+        assert!(!handle.snapshot().desired_running);
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Stopped);
         handle.shutdown().await.unwrap();
     }
 }
