@@ -1477,20 +1477,24 @@ async fn perform_runtime_operation(
 
     // Compile plan when desired input is present.
     let compiled_plan = if let Some(input_val) = &intent.input {
-        let plan = tokio::select! {
+        let result = tokio::select! {
             biased;
             () = exec.cancel.cancelled() => return check_current(env, exec),
-            result = env.compiler.compile_plan(input_val, exec.epoch, exec.cancel.clone()) =>
-                result.map_err(|err| (ReceiptStatus::Failed, err.error_code(), err.to_string()))?,
+            result = env.compiler.compile_plan(input_val, exec.epoch, exec.cancel.clone()) => result,
         };
-        if plan.generation() != exec.epoch {
-            return Err((
-                ReceiptStatus::Failed,
-                ErrorCode::Failed,
-                "compiler returned invalid generation".to_owned(),
-            ));
+        match result {
+            Ok(plan) if plan.generation() == exec.epoch => Some(plan),
+            result => {
+                let (code, message) = match result {
+                    Ok(_) => (
+                        ErrorCode::Failed,
+                        "compiler returned invalid generation".to_owned(),
+                    ),
+                    Err(err) => (err.error_code(), err.to_string()),
+                };
+                return preparation_failed(env, exec, &previous_doc, code, message).await;
+            }
         }
-        Some(plan)
     } else {
         None
     };
@@ -1512,7 +1516,7 @@ async fn perform_runtime_operation(
 
     // Pre-flight validation of the final persisted document size before mutating the live
     // engine/runtime, so oversized inputs cannot diverge live runtime from persisted state.
-    {
+    let validation = {
         let st = env.lock();
         let mut candidate = st.document.clone();
         if let Some(plan) = &compiled_plan {
@@ -1534,12 +1538,13 @@ async fn perform_runtime_operation(
         let mut ok_receipt = exec.receipt.clone();
         ok_receipt.status = ReceiptStatus::Succeeded;
         candidate.upsert_receipt(ok_receipt);
-        if let Err(err) = candidate
+        candidate
             .validate()
             .and_then(|()| candidate.check_serialized_size())
-        {
-            return Err((ReceiptStatus::Failed, ErrorCode::Failed, err.to_string()));
-        }
+    };
+    if let Err(err) = validation {
+        return preparation_failed(env, exec, &previous_doc, ErrorCode::Failed, err.to_string())
+            .await;
     }
 
     let mut apply_err: Option<(ReceiptStatus, ErrorCode, String)> = None;
@@ -1989,6 +1994,40 @@ async fn observe_runtime(
         st.started_at = Some(now_ms.max(1));
     }
     Ok(())
+}
+
+// A superseded install can already have torn down the previous connection.
+// A preparation error alone must never interrupt a still-resident plan.
+async fn preparation_failed(
+    env: &RuntimeEnv,
+    exec: &ExecutionRecord,
+    previous: &CoordinatorDocument,
+    code: ErrorCode,
+    message: String,
+) -> Result<(), (ReceiptStatus, ErrorCode, String)> {
+    check_current(env, exec)?;
+    let error = (ReceiptStatus::Failed, code, message);
+    let restore = previous.desired.running
+        && previous.applied.as_ref().is_some_and(|applied| {
+            let st = env.lock();
+            let network = &st.policy.network;
+            // Unknown on cold start: no live plan has been displaced here.
+            applied.running
+                && st.observed.state != RuntimeState::Unknown
+                && !st.suspended
+                && st.document.desired.running
+                && (st.resident_digest.as_deref() != Some(applied.plan.digest.as_str())
+                    || st.observed.state != RuntimeState::Running)
+                && !plan_excluded_raw(
+                    &applied.plan.payload,
+                    network.ssid.as_deref(),
+                    network.transport.as_deref(),
+                )
+        });
+    if restore {
+        return rollback_and_fail(env, exec, previous, error).await;
+    }
+    Err(error)
 }
 
 async fn rollback_and_fail(
@@ -2797,6 +2836,7 @@ mod tests {
         handle.shutdown().await.unwrap();
     }
 
+    #[derive(Default)]
     struct BlockingEngine {
         entered: Arc<Notify>,
         release: Arc<Notify>,
@@ -2862,6 +2902,107 @@ mod tests {
                 ..EngineDiagnostics::default()
             })
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_after_superseded_install_restores_running_plan() {
+        superseded_install(false).await;
+    }
+
+    #[tokio::test]
+    async fn stop_supersedes_rollback_after_invalid_profile() {
+        superseded_install(true).await;
+    }
+
+    async fn superseded_install(stop_during_rollback: bool) {
+        let engine = Arc::new(BlockingEngine::default());
+        let handle = RuntimeCoordinator::spawn(CoordinatorDeps {
+            instance_id: "inst-restore".to_owned(),
+            host: Arc::new(MockPlatformHost::new("/tmp/coord-restore")),
+            compiler: Arc::new(DefaultProfileCompiler::default()),
+            engine: engine.clone(),
+            transports: Arc::new(NoopTransportSupervisor),
+            channel_capacity: 16,
+        });
+        let submit = |id: &str, method: &str, input: &str| {
+            handle.submit_raw(super::RawRuntimeCommand {
+                api_version: flclashm_api::API_VERSION,
+                operation_id: id.into(),
+                method: method.into(),
+                input_raw: Some(input.into()),
+                expected_generation: None,
+            })
+        };
+        let good = serde_json::to_string(&CompileInput::default()).unwrap();
+        submit("first", "connect", &good).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), engine.entered.notified())
+            .await
+            .unwrap();
+        engine.release.notify_one();
+        assert_eq!(
+            handle.await_operation("first").await.unwrap().status,
+            ReceiptStatus::Succeeded
+        );
+        assert_eq!(handle.snapshot().observed.state, RuntimeState::Running);
+        submit(
+            "A",
+            "apply",
+            r#"{"version":1,"profile":{"id":"a","text":"rules: ['MATCH,REJECT']"}}"#,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), engine.entered.notified())
+            .await
+            .unwrap();
+        submit(
+            "B",
+            "apply",
+            r#"{"version":1,"profile":{"id":"b","text":"rules: ["}}"#,
+        )
+        .await
+        .unwrap();
+        engine.release.notify_one();
+        // The failed second profile should cause a third install of the original plan.
+        tokio::time::timeout(Duration::from_secs(3), engine.entered.notified())
+            .await
+            .expect("rollback started");
+        if stop_during_rollback {
+            handle
+                .submit(RuntimeCommand {
+                    operation_id: "stop".into(),
+                    method: RuntimeCommandMethod::Stop,
+                    input: None,
+                })
+                .await
+                .unwrap();
+        }
+        engine.release.notify_one();
+        assert_eq!(
+            handle.await_operation("A").await.unwrap().status,
+            ReceiptStatus::Cancelled
+        );
+        let result = handle.await_operation("B").await.unwrap();
+        if stop_during_rollback {
+            assert_eq!(result.error_code, Some(ErrorCode::Superseded));
+            assert_eq!(
+                handle.await_operation("stop").await.unwrap().status,
+                ReceiptStatus::Succeeded
+            );
+            let snapshot = handle.snapshot();
+            assert!(!snapshot.desired_running && !snapshot.applied_running);
+            assert_eq!(snapshot.observed.state, RuntimeState::Stopped);
+        } else {
+            assert_eq!(result.error_code, Some(ErrorCode::ProfileInvalid));
+            let snapshot = handle.snapshot();
+            assert!(snapshot.desired_running && snapshot.applied_running);
+            assert_eq!(snapshot.applied_generation, 1);
+            assert_eq!(snapshot.observed.state, RuntimeState::Running);
+        }
+        assert_eq!(
+            engine.running.load(std::sync::atomic::Ordering::SeqCst),
+            !stop_during_rollback
+        );
+        handle.shutdown().await.unwrap();
     }
 
     #[tokio::test]
